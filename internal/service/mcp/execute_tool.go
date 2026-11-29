@@ -762,6 +762,16 @@ func classifyExecuteToolError(input executeInput, err error) *executeToolError {
 			out.Code = executeErrorResourceNotFound
 		case http.StatusConflict:
 			out.Code = executeErrorConflict
+			// A conflict is not proof that this launch succeeded. In particular,
+			// a caller may have lost an earlier response after the run was created.
+			if (input.Action == executeActionStart || input.Action == executeActionEnqueue) && input.DAGRunID != "" {
+				out.Message += " Read the exact DAG and DAG-run ID with dagu_read target=run and inspect its status and logs before any further launch. Do not replay this request or use a new run ID to bypass the conflict. If the run cannot be verified, the launch outcome remains unresolved."
+				out.Details = map[string]any{
+					"reconciliationRequired": true,
+					"runUri": runURI(input.Name, input.DAGRunID),
+					"logsUri": runLogsURI(input.Name, input.DAGRunID),
+				}
+			}
 		default:
 			out.Code = executeErrorResourceUnavailable
 		}
