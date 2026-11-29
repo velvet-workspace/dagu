@@ -2631,6 +2631,33 @@ auth:
 	assert.Contains(t, err.Error(), "read auth.basic.password_file:")
 }
 
+
+// Distributed dag.enqueue consults the worker's service-scoped queue config.
+func TestLoad_WorkerQueueConfig(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			configFile := filepath.Join(t.TempDir(), "config.yaml")
+			require.NoError(t, os.WriteFile(configFile, []byte(fmt.Sprintf(`
+queues:
+  enabled: %t
+  config:
+    - name: refill
+      max_concurrency: 2
+`, enabled)), 0600))
+			cfg := testLoad(t, WithConfigFile(configFile), WithService(ServiceWorker))
+			assert.Equal(t, enabled, cfg.Queues.Enabled)
+			require.Len(t, cfg.Queues.Config, 1)
+			assert.Equal(t, "refill", cfg.Queues.Config[0].Name)
+			assert.Equal(t, 2, cfg.Queues.Config[0].MaxActiveRuns)
+			if enabled {
+				require.NotNil(t, cfg.FindQueueConfig("refill"))
+			} else {
+				assert.Nil(t, cfg.FindQueueConfig("refill"))
+			}
+		})
+	}
+}
+
 func TestLoad_MetricsAccess(t *testing.T) {
 	t.Run("MetricsAccessPublic", func(t *testing.T) {
 		cfg := loadFromYAML(t, `
