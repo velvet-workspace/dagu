@@ -5312,7 +5312,7 @@ export interface paths {
         };
         /**
          * List connections
-         * @description Lists the connections of one workspace with their status, without secrets. Needs viewer or above in the workspace.
+         * @description Lists the connections of one workspace in name order with their status, without secrets. With page or perPage, it returns that page and its pagination, and reads the status of only that page's connections. Needs viewer or above in the workspace.
          */
         get: operations["listConnections"];
         put?: never;
@@ -10777,6 +10777,7 @@ export interface components {
         };
         ConnectionListResponse: {
             connections: components["schemas"]["Connection"][];
+            pagination?: components["schemas"]["Pagination"];
         };
         CreateConnectionRequest: {
             /** @description Up to 63 lowercase letters, digits, and hyphens, starting with a letter or digit. */
@@ -29745,6 +29746,10 @@ export interface operations {
                 workspace?: components["parameters"]["ConnectionWorkspace"];
                 /** @description name of the remote node */
                 remoteNode?: components["parameters"]["RemoteNode"];
+                /** @description page number of items to fetch (default is 1) */
+                page?: components["parameters"]["Page"];
+                /** @description number of items per page (default is 30, max is 100) */
+                perPage?: components["parameters"]["PerPage"];
             };
             header?: never;
             path?: never;
