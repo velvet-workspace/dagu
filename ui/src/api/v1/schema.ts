@@ -10767,6 +10767,13 @@ export interface components {
             needsReconnect: number;
             /** @description The workspaces of those connections, sorted, with global for the connections of DAGs without a workspace label. */
             workspaces: string[];
+            /** @description Each workspace the caller can see that has a connection whose account signed in, any status but pending, with how many it has, sorted by workspace. */
+            signedIn?: components["schemas"]["ConnectionWorkspaceCount"][];
+        };
+        ConnectionWorkspaceCount: {
+            /** @description The workspace, or global for the connections of DAGs without a workspace label. */
+            workspace: string;
+            count: number;
         };
         ConnectionListResponse: {
             connections: components["schemas"]["Connection"][];

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,8 +27,8 @@ import (
 // shows within the topic's maximum interval plus this age.
 const connectionAttentionMaxAge = 5 * time.Minute
 
-// GetConnectionAttention counts the connections that need reconnecting in
-// the workspaces the caller can see.
+// GetConnectionAttention counts the connections that need reconnecting, and
+// those whose account signed in, in the workspaces the caller can see.
 func (a *API) GetConnectionAttention(ctx context.Context, _ api.GetConnectionAttentionRequestObject) (api.GetConnectionAttentionResponseObject, error) {
 	attention, err := a.connectionAttention(ctx)
 	if err != nil {
@@ -48,21 +49,22 @@ func (a *API) ConnectionsChanged() {
 	a.attention.invalidate()
 }
 
-// connectionAttention sums, over the workspaces the caller can see, the
-// counts that one shared read of the connections found.
+// connectionAttention sums, over the workspaces the caller can see, what
+// one shared read of the connections found.
 func (a *API) connectionAttention(ctx context.Context) (api.ConnectionAttention, error) {
-	attention := api.ConnectionAttention{Workspaces: []string{}}
+	signedIn := []api.ConnectionWorkspaceCount{}
+	attention := api.ConnectionAttention{Workspaces: []string{}, SignedIn: &signedIn}
 	if a.connectionStore == nil {
 		return attention, nil
 	}
 	// The read serves other callers too, so one caller's cancel must not
 	// end it.
 	readCtx := context.WithoutCancel(ctx)
-	counts, err := a.attention.get(func() (map[string]int, error) { return a.readNeedsReconnect(readCtx) })
+	counts, err := a.attention.get(func() (map[string]workspaceAttention, error) { return a.readAttention(readCtx) })
 	if err != nil {
 		return attention, err
 	}
-	for ws, n := range counts {
+	for ws, found := range counts {
 		role, ok, err := a.effectiveRoleForWorkspace(ctx, ws)
 		if err != nil {
 			return attention, err
@@ -70,20 +72,35 @@ func (a *API) connectionAttention(ctx context.Context) (api.ConnectionAttention,
 		if !ok || !role.IsSet() {
 			continue
 		}
-		attention.NeedsReconnect += n
-		attention.Workspaces = append(attention.Workspaces, connectionWorkspaceToAPI(ws))
+		if found.needsReconnect > 0 {
+			attention.NeedsReconnect += found.needsReconnect
+			attention.Workspaces = append(attention.Workspaces, connectionWorkspaceToAPI(ws))
+		}
+		if found.signedIn > 0 {
+			signedIn = append(signedIn, api.ConnectionWorkspaceCount{Workspace: connectionWorkspaceToAPI(ws), Count: found.signedIn})
+		}
 	}
 	slices.Sort(attention.Workspaces)
+	slices.SortFunc(signedIn, func(x, y api.ConnectionWorkspaceCount) int { return strings.Compare(x.Workspace, y.Workspace) })
 	return attention, nil
 }
 
-// readNeedsReconnect counts the connections in needs_reconnect per
-// workspace. It lists each workspace with the store's tolerant List, so an
-// unreadable record hides only itself, and reads each status with the
-// plain token state read: a missing or undecodable state is not one that
-// needs reconnecting. The notification connection belongs to no workspace
-// and is left out.
-func (a *API) readNeedsReconnect(ctx context.Context) (map[string]int, error) {
+// workspaceAttention is what one read found in a workspace.
+type workspaceAttention struct {
+	// needsReconnect counts the connections in needs_reconnect.
+	needsReconnect int
+	// signedIn counts the connections whose account signed in: every
+	// status but pending.
+	signedIn int
+}
+
+// readAttention reads, per workspace that has such connections, those in
+// needs_reconnect and those whose account signed in. It lists each
+// workspace with the store's tolerant List, so an unreadable record hides
+// only itself, and reads each status with the plain token state read: a
+// missing or undecodable state is not one that needs reconnecting. The
+// notification connection belongs to no workspace and is left out.
+func (a *API) readAttention(ctx context.Context) (map[string]workspaceAttention, error) {
 	workspaces := []string{secretpkg.GlobalWorkspace}
 	if a.workspaceStore != nil {
 		list, err := a.workspaceStore.List(ctx)
@@ -94,7 +111,7 @@ func (a *API) readNeedsReconnect(ctx context.Context) (map[string]int, error) {
 			workspaces = append(workspaces, ws.Name)
 		}
 	}
-	counts := make(map[string]int)
+	counts := make(map[string]workspaceAttention)
 	for _, ws := range workspaces {
 		conns, err := a.connectionStore.List(ctx, ws)
 		if err != nil {
@@ -110,9 +127,15 @@ func (a *API) readNeedsReconnect(ctx context.Context) (map[string]int, error) {
 			if err != nil {
 				return nil, fmt.Errorf("failed to read connection status: %w", err)
 			}
-			if state.Status == connection.TokenStatusNeedsReconnect {
-				counts[ws]++
+			if state.Status == connection.TokenStatusPending {
+				continue
 			}
+			found := counts[ws]
+			found.signedIn++
+			if state.Status == connection.TokenStatusNeedsReconnect {
+				found.needsReconnect++
+			}
+			counts[ws] = found
 		}
 	}
 	return counts, nil
@@ -130,7 +153,7 @@ type attentionCounts struct {
 	readMu sync.Mutex
 
 	mu      sync.Mutex
-	counts  map[string]int
+	counts  map[string]workspaceAttention
 	readGen uint64
 	readAt  time.Time
 }
@@ -139,7 +162,7 @@ func (c *attentionCounts) invalidate() {
 	c.generation.Add(1)
 }
 
-func (c *attentionCounts) get(read func() (map[string]int, error)) (map[string]int, error) {
+func (c *attentionCounts) get(read func() (map[string]workspaceAttention, error)) (map[string]workspaceAttention, error) {
 	if counts, ok := c.current(); ok {
 		return counts, nil
 	}
@@ -160,7 +183,7 @@ func (c *attentionCounts) get(read func() (map[string]int, error)) (map[string]i
 	return counts, nil
 }
 
-func (c *attentionCounts) current() (map[string]int, bool) {
+func (c *attentionCounts) current() (map[string]workspaceAttention, bool) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.readAt.IsZero() || c.readGen != c.generation.Load() || time.Since(c.readAt) >= connectionAttentionMaxAge {
