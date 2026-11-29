@@ -121,6 +121,7 @@ func (a *API) CompleteConnectionAuthorization(ctx context.Context, request api.C
 		return nil, connectError(err)
 	}
 	if confirmed {
+		a.signedIn()
 		// The tokens are live, so a failed read of the account only leaves
 		// it out of the audit entry.
 		_, _ = a.auditConfirm(ctx, conn)
@@ -141,14 +142,22 @@ func (a *API) ConfirmConnectionAuthorization(ctx context.Context, request api.Co
 	if err := a.connectEngine.Confirm(ctx, conn, request.Body.Session, connectUser(ctx)); err != nil {
 		return nil, connectError(err)
 	}
-	// A first sign-in records no connection event, but changes the
-	// signed-in counts.
-	a.attention.invalidate()
+	a.signedIn()
 	resp, err := a.auditConfirm(ctx, conn)
 	if err != nil {
 		return nil, err
 	}
 	return api.ConfirmConnectionAuthorization200JSONResponse(resp), nil
+}
+
+// signedIn reads the connections again at the next attention count and
+// wakes the attention topic, since tokens that go live change the
+// signed-in counts without a connection event on a first sign-in.
+func (a *API) signedIn() {
+	a.attention.invalidate()
+	if a.connectionRemoved != nil {
+		a.connectionRemoved()
+	}
 }
 
 // auditConfirm records that the tokens of conn's session went live, with

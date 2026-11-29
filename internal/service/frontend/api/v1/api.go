@@ -574,8 +574,8 @@ func WithDAGMutationNotifier(fn func(fileName string)) APIOption {
 }
 
 // WithConnectionRemovedNotifier returns an APIOption that is called after a
-// connection is removed, which changes what needs reconnecting without a
-// connection event.
+// connection is removed, or its tokens go live through the API, which
+// change what needs attention without a connection event.
 func WithConnectionRemovedNotifier(fn func()) APIOption {
 	return func(a *API) {
 		a.connectionRemoved = fn

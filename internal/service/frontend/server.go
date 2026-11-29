@@ -1594,7 +1594,14 @@ func (srv *Server) setupOAuthCallbackRoute(r *chi.Mux, basePath string) {
 	if srv.connectEngine == nil {
 		return
 	}
-	r.Get(pathutil.BuildPublicEndpointPath(basePath, connect.CallbackPath), oauthCallbackHandler(srv.connectEngine))
+	// A callback can make the tokens live, which changes the signed-in
+	// counts without a connection event.
+	r.Get(pathutil.BuildPublicEndpointPath(basePath, connect.CallbackPath), oauthCallbackHandler(srv.connectEngine, func() {
+		srv.apiV1.ConnectionsChanged()
+		if srv.sseMultiplexer != nil {
+			srv.sseMultiplexer.WakeTopicType(sse.TopicTypeConnectionAttention)
+		}
+	}))
 }
 
 func (srv *Server) setupOIDCRoutes(r *chi.Mux, basePath string) {

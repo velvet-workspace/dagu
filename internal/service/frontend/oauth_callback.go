@@ -45,7 +45,7 @@ const (
 
 // oauthCallbackHandler completes a connect session from a provider's
 // redirect after consent.
-func oauthCallbackHandler(engine *connect.Engine) http.HandlerFunc {
+func oauthCallbackHandler(engine *connect.Engine, completed func()) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		err := engine.Callback(r.Context(), connect.CallbackParams{
@@ -54,6 +54,9 @@ func oauthCallbackHandler(engine *connect.Engine) http.HandlerFunc {
 			Error:            q.Get("error"),
 			ErrorDescription: q.Get("error_description"),
 		})
+		if err == nil && completed != nil {
+			completed()
+		}
 		status, message := http.StatusOK, callbackDoneMessage
 		switch {
 		case errors.Is(err, connect.ErrCallbackRefused):
