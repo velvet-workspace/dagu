@@ -13,11 +13,11 @@ import (
 
 func TestLaunchConflictRequiresExactRunReadback(t *testing.T) {
 	for _, tc := range []struct {
-		name string
+		name   string
 		action string
-		runID string
+		runID  string
 		status int
-		want bool
+		want   bool
 	}{
 		{"start", executeActionStart, "existing-run", http.StatusConflict, true},
 		{"enqueue", executeActionEnqueue, "existing-run", http.StatusConflict, true},
