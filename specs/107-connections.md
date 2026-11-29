@@ -62,6 +62,10 @@ Implemented so far:
   `test`, `reconnect`, `remove`, `tools`, and `apps list` and
   `apps remove`, without `--notifications`, through a remote context or
   this host's server.
+- [MCP Read Targets](#mcp-read-targets), and `GET /connection-templates`
+  with one `mcp.call` starter DAG for any connection, shown in the connect
+  dialog's last step and by `dagu example`. The getting started list
+  offers "Connect an account".
 - [Events](#events), recorded by the server, a local run, or the
   coordinator, whichever made the change, and written to the
   [Audit](#audit) log. Notification routes offer both types, and new
@@ -1199,7 +1203,7 @@ an event, so a first connect from `pending` sends none.
 | `GET /connections/{name}/tools?server=` | MCP tools with their input schemas, read from the tool catalog |
 | `POST /connections/{name}/tools/{tool}/call` | Try a tool. Returns the result, or a confirmation form and a call ID |
 | `POST /connections/{name}/calls/{id}/confirmation` | Answer a confirmation request. Returns the tool's result |
-| `GET /connection-templates?provider=` | Starter DAGs for a provider |
+| `GET /connection-templates?connection=` | Starter DAGs that work with a connection of any provider, naming the given connection |
 
 - `GET /oauth/callback` and `GET /oauth/client-metadata.json` are public
   routes outside the generated API.
@@ -1343,7 +1347,12 @@ dagu connection apps remove APP
 ### MCP Read Targets
 
 - `dagu_read` takes `target=connections` and `target=connection`. Both
-  return names, providers, services, status, and tools, and never a secret.
+  return names, providers, services, and status, and never a secret, with
+  the roles of the Connections list.
+- `target=connection` also returns each MCP service's tools from its saved
+  catalog, never listing a server, for `developer` or above in the
+  connection's project. `target=connections` returns no tools, so it reads
+  no more than the Connections list does.
 
 ### Permissions
 
