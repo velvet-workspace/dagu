@@ -10690,6 +10690,7 @@ export interface components {
             endpoints?: components["schemas"]["OAuthAppEndpoints"];
             /** @description False only for an oauth2 app whose admin turned PKCE off for a server that rejects it. */
             pkce: boolean;
+            tokenAuth?: components["schemas"]["OAuthTokenAuth"];
             /** @enum {string} */
             status: OAuthAppStatus;
             statusReason?: string;
@@ -10699,7 +10700,12 @@ export interface components {
             /** Format: date-time */
             updatedAt: string;
         };
-        /** @description The URLs of an oauth2 server. Each is HTTPS, or plain HTTP to a loopback address. */
+        /**
+         * @description oauth2 only: how a client with a secret sends it to the token and revoke endpoints, as RFC 7591 names it. client_secret_basic, the default, uses HTTP Basic; client_secret_post puts it in the form. The code exchange, refreshes, and revocations all use it.
+         * @enum {string}
+         */
+        OAuthTokenAuth: OAuthTokenAuth;
+        /** @description The URLs of an oauth2 server. Each is HTTPS, or plain HTTP to a loopback address, and holds no credential. In a change, each URL given replaces the stored one, an empty one clears it, and one left out stays. */
         OAuthAppEndpoints: {
             /** @description Needed for the authorization code grant. */
             authorizeUrl?: string;
@@ -10729,6 +10735,7 @@ export interface components {
             endpoints?: components["schemas"]["OAuthAppEndpoints"];
             /** @description oauth2 only. Defaults to true. False turns PKCE off for a server that rejects it. */
             pkce?: boolean;
+            tokenAuth?: components["schemas"]["OAuthTokenAuth"];
         };
         UpdateOAuthAppRequest: {
             name?: string;
@@ -10740,6 +10747,7 @@ export interface components {
             tenant?: string;
             endpoints?: components["schemas"]["OAuthAppEndpoints"];
             pkce?: boolean;
+            tokenAuth?: components["schemas"]["OAuthTokenAuth"];
         };
         /** @enum {string} */
         ConnectionAccess: ConnectionAccess;
@@ -31166,6 +31174,10 @@ export enum OAuthAppKind {
 export enum OAuthAppStatus {
     ok = "ok",
     invalid = "invalid"
+}
+export enum OAuthTokenAuth {
+    client_secret_basic = "client_secret_basic",
+    client_secret_post = "client_secret_post"
 }
 export enum CreateOAuthAppRequestProvider {
     google = "google",
