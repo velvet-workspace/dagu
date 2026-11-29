@@ -75,6 +75,7 @@ func TestConfigureRoutesHidesConnections(t *testing.T) {
 		{http.MethodGet, "/api/v1/connections"},
 		{http.MethodGet, "/api/v1/connections/work"},
 		{http.MethodGet, "/api/v1/connections/work/tools"},
+		{http.MethodPost, "/api/v1/connections/work/token"},
 		{http.MethodGet, "/api/v1/connection-attention"},
 		{http.MethodGet, "/api/v1/connection-providers"},
 	} {
