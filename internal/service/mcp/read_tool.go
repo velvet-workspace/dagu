@@ -92,7 +92,7 @@ type readInput struct {
 	StepName     string `json:"stepName,omitempty" jsonschema:"Step name for the step_log, foreach_items, and foreach_item targets."`
 	Item         string `json:"item,omitempty" jsonschema:"Foreach item path for the foreach_item target, or with bodyStepName for step_log. A top-level item is its index; a nested item is the foreachParent a body step reports, a dot, and the index."`
 	BodyStepName string `json:"bodyStepName,omitempty" jsonschema:"Body step name inside a foreach item for the step_log target; requires item."`
-	Query        string `json:"query,omitempty" jsonschema:"URL query string for list targets, for example page=1&perPage=100 or status=running."`
+	Query        string `json:"query,omitempty" jsonschema:"URL query string; dags/wiki use page and perPage; runs use name, dagRunId, status, limit and cursor (for example name=example&limit=20)."`
 	Workspace    string `json:"workspace,omitempty" jsonschema:"Workspace: all, default, or a workspace name. Required for wiki_page and optional for wiki, wiki_search, and dag_search."`
 	Path         string `json:"path,omitempty" jsonschema:"Wiki page path without the .md extension (required for wiki_page), or a workbook file path the server can read (required for workbook)."`
 	Password     string `json:"password,omitempty" jsonschema:"Password of a protected workbook. Optional for workbook; not recorded in the audit log."`
@@ -138,7 +138,7 @@ func readToolInputSchema() json.RawMessage {
 			},
 			"query": {
 				"type": "string",
-				"description": "URL query string without a leading question mark. Allowed for dags, wiki, runs, run_logs (tail), step_log (tail, head, offset, limit, stream), foreach_items (parent, status, page, perPage), and nodes (labels, inventory, name, page, perPage)."
+				"description": "URL query string without a leading question mark. Allowed for dags, wiki, runs (name, dagRunId, status, fromDate, toDate, limit, cursor, labels; not page or perPage), run_logs (tail), step_log (tail, head, offset, limit, stream), foreach_items (parent, status, page, perPage), and nodes (labels, inventory, name, page, perPage). For runs use query=name=example&limit=20; do not set top-level name or dagRunId."
 			},
 			"workspace": {
 				"type": "string",
@@ -998,10 +998,10 @@ func validateTargetReadInput(input *readInput) *readToolError {
 		}
 	case readTargetRuns:
 		if input.Name != "" {
-			return invalidTargetField(input.Target, readFieldName)
+			return invalidTargetValue(input.Target, readFieldName, "For target runs, put name in the query string (for example name=example&limit=20), not the top-level name field.")
 		}
 		if input.DAGRunID != "" {
-			return invalidTargetField(input.Target, readFieldDAGRunID)
+			return invalidTargetValue(input.Target, readFieldDAGRunID, "For target runs, put dagRunId in the query string. To read one exact run, use target run with name and dagRunId.")
 		}
 		if err := validateReadQuery(input.Target, input.Query, false, ""); err != nil {
 			return err
@@ -1144,6 +1144,9 @@ func validateReadQuery(target, rawQuery string, uriMode bool, rawURI string) *re
 
 	for key, rawValues := range values {
 		if !isAllowedReadQueryParam(target, key) {
+			if target == readTargetRuns {
+				return readQueryError(target, uriMode, rawURI, "Unsupported query parameter for runs. Use name, dagRunId, status, fromDate, toDate, limit, cursor or labels. For pagination use limit and cursor, not page or perPage.")
+			}
 			return readQueryError(target, uriMode, rawURI, "Unsupported query parameter.")
 		}
 		if len(rawValues) > 1 && (target != readTargetRuns || key != "status") {
