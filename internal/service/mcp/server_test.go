@@ -623,6 +623,18 @@ func TestServerAdvertisesSupportedCapabilities(t *testing.T) {
 
 // Agents follow the reference topics the instructions name, so each one
 // must resolve to a readable resource.
+func TestVelvetTransportGuidance(t *testing.T) {
+	ctx := context.Background()
+	session := connectTestClient(t, ctx, NewServer(nil))
+	require.Contains(t, session.InitializeResult().Instructions, "VelvetOS transport preference (PB-06")
+	require.Contains(t, session.InitializeResult().Instructions, "do not automatically materialize optional resource links")
+	tools, err := session.ListTools(ctx, nil)
+	require.NoError(t, err)
+	for _, name := range []string{toolRead, toolChange, toolExecute} {
+		require.Contains(t, findTool(t, tools.Tools, name).Description, "VelvetOS PB-06")
+	}
+}
+
 func TestInstructionsNameReadableReferences(t *testing.T) {
 	ctx := context.Background()
 	session := connectTestClient(t, ctx, NewServer(nil))

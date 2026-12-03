@@ -13,6 +13,8 @@ import (
 
 const instructions = `Dagu exposes a compact MCP surface for DAG workflow operations.
 
+VelvetOS transport preference (PB-06, owner decision 2026-12-03): select the authorized route before execution. Prefer native Dagu CLI via Remote Desktop Commander for routine status, history, queues, bounded logs, start/enqueue/stop/retry and scheduled lane control. Use this MCP surface for useful typed advanced operations: structured step/foreach results, DAG preview/apply, profiles, Wiki, complex backfill and authorized human decisions; it also remains available if Commander is unavailable before dispatch. Direct authorized workstation tools suit independent local work; shared, scheduled and durable work remains in Dagu. Preserve claims, run IDs and mandatory approvals; never replay a denied action through another route. Reconcile an uncertain run before retry. Prefer text or structured results; do not automatically materialize optional resource links or artifacts. This is a preference, not a tool ban or new approval gate. Canonical policy: https://github.com/velvet-workspace/velvetos-core/blob/main/packages/vfharness/playbooks/dagu-operations.md.
+
 Use dagu_read for current state, Wiki pages, and trusted reference resources.
 Before writing or editing DAG YAML, read dagu_read target=reference name=authoring.
 Use dagu_change with mode=preview before mode=apply when editing DAG YAML, DAG default profiles, or Wiki pages.
