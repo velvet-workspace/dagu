@@ -393,6 +393,15 @@ func selectPermission(options []acp.PermissionOption, kind acp.PermissionOptionK
 	return acp.RequestPermissionResponse{}, false
 }
 
+// CreateElicitation is unsupported by the noninteractive harness client.
+func (*acpHarnessClient) CreateElicitation(context.Context, acp.CreateElicitationRequest) (acp.CreateElicitationResponse, error) {
+	return acp.CreateElicitationResponse{}, acp.NewMethodNotFound(acp.ClientMethodElicitationCreate)
+}
+
+func (*acpHarnessClient) CompleteElicitation(context.Context, acp.CompleteElicitationNotification) error {
+	return nil
+}
+
 // ReadTextFile rejects client filesystem access, which is not advertised.
 func (*acpHarnessClient) ReadTextFile(context.Context, acp.ReadTextFileRequest) (acp.ReadTextFileResponse, error) {
 	return acp.ReadTextFileResponse{}, acp.NewMethodNotFound("fs/read_text_file")

@@ -36,7 +36,6 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/tools"
-	"github.com/spf13/afero"
 )
 
 const (
@@ -395,14 +394,13 @@ func (i *Installer) packageCommands(ctx context.Context, cfg *ir.ToolConfig, par
 		return nil, fmt.Errorf("infer aqua commands: rendered package count mismatch")
 	}
 
-	fs := afero.NewOsFs()
-	checksums, updateChecksum, err := aquachecksum.Open(i.logger, fs, paths.ConfigFile, param.ChecksumEnabled(aquaCfg))
+	checksums, updateChecksum, err := aquachecksum.Open(i.logger, paths.ConfigFile, param.ChecksumEnabled(aquaCfg))
 	if err != nil {
 		return nil, fmt.Errorf("read aqua checksum file: %w", err)
 	}
 	defer updateChecksum()
 
-	registryInstaller, err := i.newRegistryInstaller(ctx, param, fs, rt)
+	registryInstaller, err := i.newRegistryInstaller(ctx, param, rt)
 	if err != nil {
 		return nil, err
 	}
@@ -464,14 +462,13 @@ func (i *Installer) packageChecksumIDs(ctx context.Context, cfg *ir.ToolConfig, 
 		return nil, fmt.Errorf("resolve aqua checksum IDs: rendered package count mismatch")
 	}
 
-	fs := afero.NewOsFs()
-	checksums, updateChecksum, err := aquachecksum.Open(i.logger, fs, paths.ConfigFile, param.ChecksumEnabled(aquaCfg))
+	checksums, updateChecksum, err := aquachecksum.Open(i.logger, paths.ConfigFile, param.ChecksumEnabled(aquaCfg))
 	if err != nil {
 		return nil, fmt.Errorf("read aqua checksum file: %w", err)
 	}
 	defer updateChecksum()
 
-	registryInstaller, err := i.newRegistryInstaller(ctx, param, fs, rt)
+	registryInstaller, err := i.newRegistryInstaller(ctx, param, rt)
 	if err != nil {
 		return nil, err
 	}
@@ -514,7 +511,7 @@ func (i *Installer) packageChecksumIDs(ctx context.Context, cfg *ir.ToolConfig, 
 
 func (i *Installer) readRenderedConfig(param *aquaparam.Param, configFile string) (*aquaconfig.Config, error) {
 	cfg := &aquaconfig.Config{}
-	reader := aquareader.New(afero.NewOsFs(), param)
+	reader := aquareader.New(param)
 	if err := reader.Read(i.logger, configFile, cfg); err != nil {
 		return nil, fmt.Errorf("read generated aqua config: %w", err)
 	}
@@ -592,25 +589,24 @@ func isCommandName(command string) bool {
 	return true
 }
 
-func (i *Installer) newRegistryInstaller(ctx context.Context, param *aquaparam.Param, fs afero.Fs, rt *aquaruntime.Runtime) (*aquaregistry.Installer, error) {
+func (i *Installer) newRegistryInstaller(ctx context.Context, param *aquaparam.Param, rt *aquaruntime.Runtime) (*aquaregistry.Installer, error) {
 	githubClient, err := aquagithub.New(ctx, i.logger)
 	if err != nil {
 		return nil, fmt.Errorf("initialize aqua GitHub client: %w", err)
 	}
 	httpDownloader := aquadownload.NewHTTPDownloader(i.logger, i.httpClient)
 	registryDownloader := aquadownload.NewGitHubContentFileDownloader(githubClient, httpDownloader)
-	return aquaregistry.New(param, registryDownloader, fs, rt, nil, nil), nil
+	return aquaregistry.New(param, registryDownloader, rt, nil, nil), nil
 }
 
 func (i *Installer) ensureRegistriesInstalled(ctx context.Context, param *aquaparam.Param, paths tools.CacheLayout, rt *aquaruntime.Runtime, aquaCfg *aquaconfig.Config) error {
-	fs := afero.NewOsFs()
-	checksums, updateChecksum, err := aquachecksum.Open(i.logger, fs, paths.ConfigFile, param.ChecksumEnabled(aquaCfg))
+	checksums, updateChecksum, err := aquachecksum.Open(i.logger, paths.ConfigFile, param.ChecksumEnabled(aquaCfg))
 	if err != nil {
 		return fmt.Errorf("read aqua checksum file: %w", err)
 	}
 	defer updateChecksum()
 
-	registryInstaller, err := i.newRegistryInstaller(ctx, param, fs, rt)
+	registryInstaller, err := i.newRegistryInstaller(ctx, param, rt)
 	if err != nil {
 		return err
 	}

@@ -74,24 +74,31 @@ type resourceWatcher struct {
 // session; clients on earlier revisions initialize one. Open event streams
 // carry periodic SSE comments so proxies keep them open.
 func NewHTTPHandler(api *frontendapi.API) http.Handler {
-	return newHTTPHandler(NewServer(api), sseHeartbeatInterval)
+	stateful := withSSEHeartbeat(newSessionHandler(NewServer(api)), sseHeartbeatInterval)
+	stateless := newStatelessStreamableHandler(api)
+	return routeStreamableMCPHandlers(stateful, stateless)
 }
 
-// newHTTPHandler serves server to clients of every protocol revision and
-// writes an SSE comment on open event streams every heartbeat.
+// newHTTPHandler keeps the shared transport helper used by the handler tests.
 func newHTTPHandler(server *mcpsdk.Server, heartbeat time.Duration) http.Handler {
-	sessions := newSessionHandler(server)
-	sessionless := newSessionlessHandler(server)
-	return withSSEHeartbeat(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Every request of a sessionless revision names it in this header. A
-		// session client sends none on initialize and then names the earlier
-		// revision its session negotiated.
-		if r.Header.Get("Mcp-Protocol-Version") >= sessionlessRevision {
-			sessionless.ServeHTTP(w, r)
-			return
-		}
-		sessions.ServeHTTP(w, r)
-	}), heartbeat)
+	stateful := withSSEHeartbeat(newSessionHandler(server), heartbeat)
+	stateless := newSessionlessHandler(server)
+	return routeStreamableMCPHandlers(stateful, stateless)
+}
+
+// newStatelessStreamableHandler serves self-contained modern MCP requests.
+// It disables resource subscriptions and remote human-step decisions while
+// preserving the existing read, change, and run-control tools.
+func newStatelessStreamableHandler(api *frontendapi.API) http.Handler {
+	server := NewServer(api)
+	return mcpsdk.NewStreamableHTTPHandler(
+		func(*http.Request) *mcpsdk.Server { return server },
+		&mcpsdk.StreamableHTTPOptions{
+			Stateless:                    true,
+			JSONResponse:                 true,
+			PropagateRequestCancellation: true,
+		},
+	)
 }
 
 // newSessionHandler serves server to clients that initialize a session.
