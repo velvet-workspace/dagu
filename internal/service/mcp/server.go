@@ -74,16 +74,16 @@ type resourceWatcher struct {
 // session; clients on earlier revisions initialize one. Open event streams
 // carry periodic SSE comments so proxies keep them open.
 func NewHTTPHandler(api *frontendapi.API) http.Handler {
-	stateful := withSSEHeartbeat(newSessionHandler(NewServer(api)), sseHeartbeatInterval)
+	stateful := newSessionHandler(NewServer(api))
 	stateless := newStatelessStreamableHandler(api)
-	return routeStreamableMCPHandlers(stateful, stateless)
+	return withSSEHeartbeat(routeStreamableMCPHandlers(stateful, stateless), sseHeartbeatInterval)
 }
 
 // newHTTPHandler keeps the shared transport helper used by the handler tests.
 func newHTTPHandler(server *mcpsdk.Server, heartbeat time.Duration) http.Handler {
-	stateful := withSSEHeartbeat(newSessionHandler(server), heartbeat)
+	stateful := newSessionHandler(server)
 	stateless := newSessionlessHandler(server)
-	return routeStreamableMCPHandlers(stateful, stateless)
+	return withSSEHeartbeat(routeStreamableMCPHandlers(stateful, stateless), heartbeat)
 }
 
 // newStatelessStreamableHandler serves self-contained modern MCP requests.
