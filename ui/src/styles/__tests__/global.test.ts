@@ -97,8 +97,19 @@ describe('global styles', () => {
 
     for (const [utility, property, token] of semanticUtilities) {
       let rule: Rule | undefined;
+      // Tailwind may flatten variant rules instead of emitting a nested rule.
+      // Accept only the exact equivalent state/pseudo-class selector.
+      const base = selector(utility);
+      const variantSuffix = utility.startsWith('data-[state=checked]:')
+        ? '[data-state="checked"]'
+        : utility.startsWith('hover:')
+          ? ':hover'
+          : '';
       root.walkRules((candidate) => {
-        if (candidate.selector === selector(utility)) {
+        if (
+          candidate.selector === base ||
+          (variantSuffix && candidate.selector === base + variantSuffix)
+        ) {
           rule = candidate;
         }
       });

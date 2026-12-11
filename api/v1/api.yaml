@@ -3775,6 +3775,8 @@ paths:
                   spec:
                     type: string
                     description: "The DAG spec in YAML format"
+                  type:
+                    $ref: "#/components/schemas/DAGType"
                 required:
                   - spec
         "404":
@@ -7177,8 +7179,9 @@ paths:
       description: |
         Updates workspace-level notification settings. SMTP passwords are accepted
         in the request but are never returned. Omit password on updates to preserve
-        the existing password, or set clearPassword to remove it. Developer,
-        manager, or admin only.
+        the existing password, or set clearPassword to remove it. A new host or
+        port drops the stored password unless the same request sets it again.
+        Developer, manager, or admin only.
       operationId: "updateNotificationSettings"
       tags:
         - "notifications"
@@ -7520,7 +7523,9 @@ paths:
       summary: "Update notification channel"
       description: |
         Replaces a notification channel. Existing secret values
-        are preserved when omitted. Developer, manager, or admin only.
+        are preserved when omitted. A new webhook URL drops the stored
+        headers and HMAC secret unless the same request sets them again.
+        Developer, manager, or admin only.
       operationId: "updateNotificationChannel"
       tags:
         - "notifications"
@@ -9005,7 +9010,8 @@ paths:
         Creates or replaces server-side notification settings for a DAG.
         Secret values are accepted in the request but are never returned.
         Existing secret values are preserved when omitted for an existing target.
-        Developer, manager, or admin only.
+        A new webhook URL drops the stored headers and HMAC secret unless the
+        same request sets them again. Developer, manager, or admin only.
       operationId: "updateDAGNotifications"
       tags:
         - "notifications"
@@ -15161,6 +15167,12 @@ paths:
                 $ref: "#/components/schemas/Error"
     post:
       summary: "Create a workspace"
+      description: |
+        Creates a workspace. An existing Wiki folder spelled exactly as the
+        workspace name becomes the workspace's Wiki: its pages leave the
+        default Wiki and only users with access to the workspace see them.
+        An existing Wiki page with the workspace name is a conflict, and so
+        is a Wiki folder that differs in letter case or is a symlink.
       operationId: "createWorkspace"
       tags:
         - "workspaces"
@@ -15186,7 +15198,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: "Name already exists"
+          description: "Name exists, or conflicts with a Wiki page, a case-variant folder, or a symlink"
           content:
             application/json:
               schema:
@@ -15243,6 +15255,17 @@ paths:
                 $ref: "#/components/schemas/Error"
     patch:
       summary: "Update a workspace"
+      description: |
+        Updates a workspace. A rename moves the workspace's Wiki folder, the
+        real folder spelled exactly as the current name, to the new name. A
+        folder that differs in letter case or is a symlink stays. When the
+        workspace has no Wiki folder, an existing Wiki folder spelled
+        exactly as the new name becomes its Wiki, and only
+        users with access to the workspace see those pages. A rename
+        conflicts with a Wiki page named after either name, with a Wiki
+        folder under the new name when the workspace has its own, and with a
+        Wiki folder under the new name that differs in letter case or is a
+        symlink.
       operationId: "updateWorkspace"
       tags:
         - "workspaces"
@@ -15273,7 +15296,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: "Name already exists"
+          description: "Name exists, or conflicts with a Wiki page, a second folder, a case variant, or a symlink"
           content:
             application/json:
               schema:
@@ -17943,7 +17966,7 @@ components:
           description: "SMTP username"
         password:
           type: string
-          description: "SMTP password. Omit on updates to preserve the existing password."
+          description: "SMTP password. Omit on updates to preserve the existing password while the host and port stay the same."
         clearPassword:
           type: boolean
           description: "Clear the stored SMTP password."
@@ -18135,13 +18158,13 @@ components:
           type: object
           additionalProperties:
             type: string
-          description: "Additional request headers. Values are encrypted at rest. When provided, this replaces the stored header set."
+          description: "Additional request headers. Values are encrypted at rest. When provided, this replaces the stored header set. Omit on updates to preserve the stored headers while the URL stays the same."
         clearHeaders:
           type: boolean
           description: "Clear all stored webhook headers."
         hmacSecret:
           type: string
-          description: "Optional HMAC secret for X-Dagu-Signature. Omit on updates to preserve the existing secret."
+          description: "Optional HMAC secret for X-Dagu-Signature. Omit on updates to preserve the existing secret while the URL stays the same."
         clearHmacSecret:
           type: boolean
           description: "Clear the stored HMAC secret."
@@ -19919,14 +19942,17 @@ components:
         - "warning"
         - "unhealthy"
 
+    DAGType:
+      type: string
+      enum: [graph, chain, agent, build]
+      description: "Execution type. 'graph' resolves dependencies, 'chain' runs steps in order, 'agent' lets an LLM choose each step, and 'build' adds file-derived dependencies and materialization reuse. A spec without a type key takes it from the base config."
+
     DAGDetails:
       type: object
       description: "Detailed DAG configuration information"
       properties:
         type:
-          type: string
-          enum: [graph, chain, agent, build]
-          description: "Execution type. 'graph' resolves dependencies, 'chain' runs steps in order, 'agent' lets an LLM choose each step, and 'build' adds file-derived dependencies and materialization reuse."
+          $ref: "#/components/schemas/DAGType"
         tasks:
           type: array
           description: "Goals an agent DAG must satisfy. Present only for type agent."

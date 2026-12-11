@@ -64,6 +64,8 @@ module.exports = {
     extensions: ['.tsx', '.ts', '.js', '.d.ts'],
     alias: {
       '@': path.resolve(__dirname, 'src'),
+      // monaco-worker-manager still imports the pre-0.58 worker path.
+      'monaco-editor/esm/vs/editor/editor.worker.js$': require.resolve('monaco-editor/editor/editor.worker.js'),
     },
   },
 };

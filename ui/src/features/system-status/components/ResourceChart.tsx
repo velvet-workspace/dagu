@@ -125,8 +125,8 @@ function ResourceChart({
                 }}
                 itemStyle={{ color: 'var(--foreground)' }}
                 labelStyle={{ color: 'var(--muted-foreground)' }}
-                formatter={(value: number | string) => [
-                  `${Number(value).toFixed(1)}${unit}`,
+                formatter={(value) => [
+                  value == null ? '' : `${Number(value).toFixed(1)}${unit}`,
                   title,
                 ]}
               />

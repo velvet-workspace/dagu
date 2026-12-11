@@ -32,7 +32,7 @@ describe('DiffModal', () => {
     expect(screen.getByText('1,024 bytes')).toBeInTheDocument();
   });
 
-  it('renders the text diff viewer for non-binary items', () => {
+  it('renders the text diff viewer for non-binary items', async () => {
     render(
       <DiffModal
         open
@@ -45,7 +45,7 @@ describe('DiffModal', () => {
     );
 
     expect(screen.queryByText(/binary file/i)).not.toBeInTheDocument();
-    expect(screen.getByText('local')).toBeInTheDocument();
+    expect(await screen.findByText('local')).toBeInTheDocument();
   });
 
   it('shows remote deletion', () => {

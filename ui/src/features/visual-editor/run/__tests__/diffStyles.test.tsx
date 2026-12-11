@@ -1,7 +1,7 @@
 // Copyright (C) 2026 Yota Hamada
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { render } from '@testing-library/react';
+import { render, waitFor } from '@testing-library/react';
 import ReactDiffViewer, { DiffMethod } from 'react-diff-viewer-continued';
 import { describe, expect, it } from 'vitest';
 import { diffViewerStyles } from '../diffStyles';
@@ -10,7 +10,7 @@ const before = 'a: 1\nb: 2\nc: 3\n';
 // `b` changes, `d` is added, and a blank line is added.
 const after = 'a: 1\nb: 9\nc: 3\n\nd: 4\n';
 
-function renderDiff(splitView: boolean): HTMLElement {
+async function renderDiff(splitView: boolean): Promise<HTMLElement> {
   const { container } = render(
     <ReactDiffViewer
       oldValue={before}
@@ -20,6 +20,10 @@ function renderDiff(splitView: boolean): HTMLElement {
       showDiffOnly={false}
       styles={diffViewerStyles}
     />
+  );
+  // The upgraded viewer computes its lines asynchronously on mount.
+  await waitFor(() =>
+    expect(container.querySelectorAll('td').length).toBeGreaterThan(0)
   );
   return container;
 }
@@ -41,8 +45,8 @@ describe.each([
   ['split', true],
   ['unified', false],
 ])('diff colours in the %s view', (_name, split) => {
-  it('marks added, removed and unchanged lines with classes', () => {
-    const container = renderDiff(split);
+  it('marks added, removed and unchanged lines with classes', async () => {
+    const container = await renderDiff(split);
     expect(cellsOf(container, 'diff-added').length).toBeGreaterThan(0);
     expect(cellsOf(container, 'diff-removed').length).toBeGreaterThan(0);
     // Each content cell of an unchanged line has neither class.
@@ -55,8 +59,8 @@ describe.each([
     }
   });
 
-  it('colours the sign cell and keeps the colour of a blank added line', () => {
-    const container = renderDiff(split);
+  it('colours the sign cell and keeps the colour of a blank added line', async () => {
+    const container = await renderDiff(split);
     const markers = cellsOf(container, 'marker');
     expect(markers.some((td) => td.className.includes('-diff-added'))).toBe(
       true
@@ -74,8 +78,8 @@ describe.each([
 });
 
 describe('diff styles', () => {
-  it('takes every colour from a theme token', () => {
-    renderDiff(true);
+  it('takes every colour from a theme token', async () => {
+    await renderDiff(true);
     const css = emittedCss();
     expect(css).toContain('var(--success)');
     expect(css).toContain('var(--destructive)');

@@ -196,7 +196,8 @@ describe('router stalks', () => {
       makeAffordances()
     );
     const [ok, fail] = lr.getAllByTestId('ve-canvas-route');
-    expect(parseFloat(ok!.style.left)).toBe(ports[0]!.x + 8);
+    // CSSOM serializes lengths to six significant digits.
+    expect(parseFloat(ok!.style.left)).toBeCloseTo(ports[0]!.x + 8, 3);
     expect(parseFloat(fail!.style.left)).toBeGreaterThan(ports[1]!.x + 48);
     lr.unmount();
 

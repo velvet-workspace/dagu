@@ -5,6 +5,7 @@ import {
   CST,
   Lexer,
   isNode,
+  isScalar,
   parseAllDocuments,
   parseDocument,
   visit,
@@ -45,6 +46,46 @@ export function parseAllDocumentsAsServer(
   if (repaired.some(hasErrors)) return docs;
   for (const doc of repaired) remapRanges(doc, repair.inserts);
   return repaired;
+}
+
+/**
+ * One parse can serve the read-only editor model and its next edit of exactly
+ * the same source. Transfer ownership once, before mutation; never reuse an
+ * edited tree or a tree parsed with other options. Keep at most one entry.
+ */
+let editorParse: { text: string; docs: Document.Parsed[] } | undefined;
+
+export function rememberEditorParse(
+  text: string,
+  docs: Document.Parsed[]
+): void {
+  // YAML tags such as !!timestamp and !!binary may expose mutable scalar
+  // objects in the JS model. Never transfer a tree containing these values.
+  let reusable = docs.length > 0;
+  for (const doc of docs) {
+    if (doc.errors.length || doc.warnings.length) {
+      reusable = false;
+      break;
+    }
+    visit(doc, (_, node) => {
+      if (
+        isScalar(node) &&
+        node.value !== null &&
+        typeof node.value === 'object'
+      ) {
+        reusable = false;
+        return visit.BREAK;
+      }
+    });
+    if (!reusable) break;
+  }
+  editorParse = reusable ? { text, docs } : undefined;
+}
+
+export function takeEditorParse(text: string): Document.Parsed[] {
+  const saved = editorParse;
+  editorParse = undefined;
+  return saved?.text === text ? saved.docs : parseAllDocumentsAsServer(text);
 }
 
 /** Like `parseAllDocumentsAsServer`, for a text of one document. */

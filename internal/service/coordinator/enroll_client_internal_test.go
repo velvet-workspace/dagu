@@ -14,6 +14,7 @@ import (
 	"encoding/asn1"
 	"math/big"
 	"net"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -55,7 +56,7 @@ func TestEnrollChecksReply(t *testing.T) {
 		return csr.PublicKey
 	}
 	issued := func(req *coordinatorv1.EnrollRequest) []byte {
-		der, err := ca.issueWorkerCertificate(csrKey(req), "cert-1", "invite-1", time.Now())
+		der, _, err := ca.issueWorkerCertificate(csrKey(req), "cert-1", "invite-1", time.Now())
 		require.NoError(t, err)
 		return der
 	}
@@ -70,17 +71,17 @@ func TestEnrollChecksReply(t *testing.T) {
 		{name: "OtherKey", wantErr: true, reply: func(*coordinatorv1.EnrollRequest) *coordinatorv1.EnrollResponse {
 			key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 			require.NoError(t, err)
-			der, err := ca.issueWorkerCertificate(key.Public(), "cert-1", "invite-1", time.Now())
+			der, _, err := ca.issueWorkerCertificate(key.Public(), "cert-1", "invite-1", time.Now())
 			require.NoError(t, err)
 			return &coordinatorv1.EnrollResponse{Certificate: der, CaCertificate: ca.cert.Raw}
 		}},
 		{name: "OtherCA", wantErr: true, reply: func(req *coordinatorv1.EnrollRequest) *coordinatorv1.EnrollResponse {
-			der, err := other.issueWorkerCertificate(csrKey(req), "cert-1", "invite-1", time.Now())
+			der, _, err := other.issueWorkerCertificate(csrKey(req), "cert-1", "invite-1", time.Now())
 			require.NoError(t, err)
 			return &coordinatorv1.EnrollResponse{Certificate: der, CaCertificate: other.cert.Raw}
 		}},
 		{name: "NotSignedByCA", wantErr: true, reply: func(req *coordinatorv1.EnrollRequest) *coordinatorv1.EnrollResponse {
-			der, err := other.issueWorkerCertificate(csrKey(req), "cert-1", "invite-1", time.Now())
+			der, _, err := other.issueWorkerCertificate(csrKey(req), "cert-1", "invite-1", time.Now())
 			require.NoError(t, err)
 			return &coordinatorv1.EnrollResponse{Certificate: der, CaCertificate: ca.cert.Raw}
 		}},
@@ -165,6 +166,7 @@ func profileCredentials(t *testing.T, ca *PeerCA, change func(*x509.Certificate)
 		DNSNames:    []string{coordinatorCertName},
 		NotAfter:    peerCANoExpiry,
 		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		URIs:        []*url.URL{{Scheme: "urn", Opaque: coordinatorCertMarker}},
 	}
 	change(template)
 	leaf := signedBy(t, ca, key.Public(), template)
@@ -182,12 +184,14 @@ var notCoordinatorProfiles = map[string]func(*x509.Certificate){
 	"ExtraUsage": func(c *x509.Certificate) {
 		c.UnknownExtKeyUsage = []asn1.ObjectIdentifier{{1, 3, 6, 1, 4, 1, 99999, 1}}
 	},
+	"NoMarker": func(c *x509.Certificate) { c.URIs = nil },
 }
 
 // Only a certificate with the profile of a coordinator certificate is one
-// of built-in TLS during enrollment; one that only resembles it, from the
-// invite's CA, is own certificates. A coordinator certificate whose
-// coordinator does not know Enroll is one that predates it.
+// of built-in TLS during enrollment, whatever its expiry; one that only
+// resembles it, from the invite's CA, is own certificates. A coordinator
+// certificate whose coordinator does not know Enroll is one that predates
+// it.
 func TestEnrollCoordinatorProfile(t *testing.T) {
 	ca := newTestCA(t)
 	invite, _, err := newInvite(ca.cert)
@@ -200,6 +204,9 @@ func TestEnrollCoordinatorProfile(t *testing.T) {
 		want  error
 	}{
 		"Coordinator": {creds: profileCredentials(t, ca, func(*x509.Certificate) {}), want: ErrNoBuiltinTLS},
+		"CoordinatorWithExpiry": {creds: profileCredentials(t, ca, func(c *x509.Certificate) {
+			c.NotAfter = time.Now().Add(24 * time.Hour)
+		}), want: ErrNoBuiltinTLS},
 	}
 	for name, change := range notCoordinatorProfiles {
 		cases[name] = struct {

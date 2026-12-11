@@ -212,6 +212,19 @@ func (r *workerRemovals) get(id string) (persis.WorkerCertificateRemoval, bool) 
 	return removal, ok
 }
 
+// removedWorker reports whether a certificate of the worker workerID is in
+// removal, removing or revoked.
+func (r *workerRemovals) removedWorker(workerID string) bool {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	for _, removal := range r.byID {
+		if removal.WorkerID == workerID {
+			return true
+		}
+	}
+	return false
+}
+
 // stopDeadlines returns when the wait for stopped runs of each removing
 // certificate ends, also when it has already passed.
 func (r *workerRemovals) stopDeadlines() map[string]time.Time {
@@ -712,27 +725,27 @@ func (h *Handler) stopAttempt(ctx context.Context, certID, attemptKey string) {
 	}
 }
 
-// stoppedRuns returns the attempt keys of tasks whose lease records a stop
-// request of the removal of the certificate certID. It reads the leases
-// only while this coordinator's copy shows that certificate in a removal
-// with stop, so a heartbeat of any other worker reads none. A stop that
+// stoppedRuns returns the tasks whose lease records a stop request of the
+// removal of the certificate certID. It reads the leases only while this
+// coordinator's copy shows that certificate in a removal with stop, so a
+// heartbeat of any other worker reads none. A stop that
 // another coordinator requested reaches the worker here from the next
 // reread of the removals, within 30 seconds.
-func (h *Handler) stoppedRuns(ctx context.Context, certID string, tasks []*coordinatorv1.RunningTask) []string {
+func (h *Handler) stoppedRuns(ctx context.Context, certID string, tasks []*coordinatorv1.RunningTask) []*coordinatorv1.RunningTask {
 	if h.dagRunLeaseStore == nil {
 		return nil
 	}
 	if removal, ok := h.removals.get(certID); !ok || !removal.StopRequested {
 		return nil
 	}
-	var stopped []string
+	var stopped []*coordinatorv1.RunningTask
 	for _, task := range tasks {
 		if task.GetAttemptKey() == "" {
 			continue
 		}
 		lease, err := h.dagRunLeaseStore.Get(ctx, task.AttemptKey)
 		if err == nil && lease.StopRequested && lease.CertificateID == certID {
-			stopped = append(stopped, task.AttemptKey)
+			stopped = append(stopped, task)
 		}
 	}
 	return stopped
@@ -1217,6 +1230,7 @@ func certificateRecord(cert *x509.Certificate, req *coordinatorv1.HeartbeatReque
 		WorkerID:        req.WorkerId,
 		Host:            req.Host,
 		CreatedAt:       cert.NotBefore.Add(certBackdate).UTC(),
+		ExpiresAt:       certificateExpiry(cert),
 		LastHeartbeatAt: at,
 	}
 	record.InviteID = certificateInviteID(cert)
@@ -1305,6 +1319,29 @@ func (h *Handler) workerInRemoval(ctx context.Context, workerID string) (bool, e
 	return true, nil
 }
 
+// workerRemoved reports whether the certificate the worker workerID enrolled
+// with last is in removal, removing or revoked. A certificate removed before
+// the worker joined again with a new one does not count.
+func (h *Handler) workerRemoved(ctx context.Context, workerID string) (bool, error) {
+	if !h.removals.removedWorker(workerID) {
+		return false, nil
+	}
+	if h.workerCertificates == nil {
+		return true, nil
+	}
+	certs, err := h.workerCertificates.List(ctx)
+	if err != nil {
+		return false, err
+	}
+	var latest *persis.WorkerCertificate
+	for i := range certs {
+		if pairsWith(certs[i], workerID) && (latest == nil || certs[i].CreatedAt.After(latest.CreatedAt)) {
+			latest = &certs[i]
+		}
+	}
+	return latest == nil || latest.State != persis.WorkerCertificateActive, nil
+}
+
 // dropClaim deletes the claim claimToken, whose acceptance was refused after
 // its lease was written.
 func (h *Handler) dropClaim(ctx context.Context, claimToken string) {
@@ -1386,4 +1423,28 @@ func (h *Handler) callerCertificate(ctx context.Context) *x509.Certificate {
 		return nil
 	}
 	return workerCertificate(ctx, h.peerCA.cert)
+}
+
+// callerCertificateID returns the ID of the worker certificate the call
+// carries, or "" for none.
+func (h *Handler) callerCertificateID(ctx context.Context) string {
+	if cert := h.callerCertificate(ctx); cert != nil {
+		return cert.Subject.CommonName
+	}
+	return ""
+}
+
+// heldByCaller reports whether the call may act for lease. A call with a
+// worker certificate acts only for a lease that certificate accepted. A call
+// on the peer token acts for any lease, since every worker on it shares one
+// credential.
+func (h *Handler) heldByCaller(ctx context.Context, lease *dispatch.DAGRunLease) bool {
+	return h.callerIs(ctx, lease.CertificateID)
+}
+
+// callerIs reports whether the call carries the worker certificate
+// certificateID, or no worker certificate.
+func (h *Handler) callerIs(ctx context.Context, certificateID string) bool {
+	cert := h.callerCertificate(ctx)
+	return cert == nil || certificateID == cert.Subject.CommonName
 }

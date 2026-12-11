@@ -8,7 +8,7 @@ import type {
   StepKey,
   TextEdit,
 } from '../contracts';
-import { parseAllDocumentsAsServer } from './serverYaml';
+import { parseAllDocumentsAsServer, takeEditorParse } from './serverYaml';
 
 /**
  * Returns the offset where the text of document 0 ends: the line start of the
@@ -649,7 +649,7 @@ export function editDocumentDetailed(
   text: string,
   mutate: (doc: Document) => MutateOutcome
 ): DetailedEditResult {
-  const docs = parseAllDocumentsAsServer(text);
+  const docs = takeEditorParse(text);
   const doc = docs[0] ?? parseDocument(text);
   const count = Math.max(docs.length, 1);
   const firstError = doc.errors[0];

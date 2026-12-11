@@ -5,6 +5,7 @@ package coordinator
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -252,6 +253,12 @@ type Handler struct {
 	// sees what an earlier call stored.
 	admissionLocks runLockSet
 
+	// Running attempts whose run data or lease was found missing, and those
+	// that a heartbeat has told their worker to cancel.
+	missingRuns   attemptTracker
+	missingLeases attemptTracker
+	cancelsSent   attemptTracker
+
 	// Stale heartbeat threshold - configurable
 	staleHeartbeatThreshold time.Duration
 
@@ -260,6 +267,11 @@ type Handler struct {
 
 	// How long a dispatch waits for a matching worker; 0 refuses at once.
 	workerWaitTimeout time.Duration
+
+	// startedAt is when the handler was created. A coordinator that just
+	// started has not heard its workers' heartbeats yet, so it judges none
+	// gone before a grace has passed.
+	startedAt time.Time
 
 	// Zombie detector shutdown synchronization
 	zombieDetectorMu      sync.Mutex
@@ -448,6 +460,7 @@ func NewHandler(cfg HandlerConfig) *Handler {
 		workerInvites:             cfg.WorkerInviteStore,
 		workerCertificates:        cfg.WorkerCertificateStore,
 		clock:                     time.Now,
+		startedAt:                 time.Now(),
 		removalReread:             removalRereadInterval,
 		removalStarted:            make(chan struct{}, 1),
 		staleHeartbeatThreshold:   cfg.StaleHeartbeatThreshold,
@@ -1971,7 +1984,7 @@ func (h *Handler) expireHeldDispatches(ctx context.Context, now time.Time) {
 }
 
 // failHeldDispatch fails the run of one held task that no worker claimed in
-// time, then drops the task. A run that is no longer queued, was claimed after
+// time, then drops the task. A run that is no longer waiting, was claimed after
 // all, or no longer exists only loses the stale task. A run that cannot be read
 // keeps its task, so the next pass tries again instead of leaving the run
 // queued with nothing behind it.
@@ -1992,13 +2005,13 @@ func (h *Handler) failHeldDispatch(ctx context.Context, task *dispatch.DispatchT
 		logger.Warn(ctx, "Failed to read the run of a held dispatch past its wait",
 			tag.RunID(task.DAGRunID), tag.Error(err))
 		return
-	case runStatus != nil && runStatus.Status == ir.Queued && runStatus.WorkerID == "" &&
+	case runStatus != nil && (runStatus.Status == ir.Queued || runStatus.Status == ir.NotStarted) && runStatus.WorkerID == "" &&
 		(task.AttemptID == "" || runStatus.AttemptID == task.AttemptID):
 		// runStatus may be the cached status other readers share.
 		failed := *runStatus
 		failed.Status = ir.Failed
 		failed.FinishedAt = stringutil.FormatTime(now)
-		failed.Error = heldDispatchFailure(task, h.workerWaitTimeout)
+		failed.Error = cmp.Or(task.ExpiredReason, heldDispatchFailure(task, h.workerWaitTimeout))
 		if writeErr := h.writeHeldAttemptStatus(storeCtx, task.DAGRunID, attempt, failed); writeErr != nil {
 			logger.Warn(ctx, "Failed to fail the run of a held dispatch past its wait",
 				tag.RunID(task.DAGRunID), tag.Error(writeErr))
@@ -2141,8 +2154,11 @@ func (h *Handler) releasePreparedDispatchAttempt(ctx context.Context, dagRunID s
 	}
 }
 
-// GetWorkers returns the list of currently connected workers
-func (h *Handler) GetWorkers(_ context.Context, _ *coordinatorv1.GetWorkersRequest) (*coordinatorv1.GetWorkersResponse, error) {
+// GetWorkers returns the list of currently connected workers. A call with a
+// worker certificate lists only the workers that use that certificate.
+func (h *Handler) GetWorkers(ctx context.Context, _ *coordinatorv1.GetWorkersRequest) (*coordinatorv1.GetWorkersResponse, error) {
+	caller := h.callerCertificateID(ctx)
+	listed := func(certificateID string) bool { return caller == "" || certificateID == caller }
 	if h.workerHeartbeatStore == nil {
 		h.mu.Lock()
 		defer h.mu.Unlock()
@@ -2150,6 +2166,9 @@ func (h *Handler) GetWorkers(_ context.Context, _ *coordinatorv1.GetWorkersReque
 		workers := make([]*coordinatorv1.WorkerInfo, 0, len(h.heartbeats))
 		now := time.Now()
 		for _, hb := range h.heartbeats {
+			if !listed(hb.certificateID) {
+				continue
+			}
 			workerInfo := &coordinatorv1.WorkerInfo{
 				WorkerId:        hb.workerID,
 				Labels:          hb.labels,
@@ -2182,6 +2201,9 @@ func (h *Handler) GetWorkers(_ context.Context, _ *coordinatorv1.GetWorkersReque
 	now := time.Now()
 
 	for _, hb := range records {
+		if !listed(hb.CertificateID) {
+			continue
+		}
 		workerInfo := &coordinatorv1.WorkerInfo{
 			WorkerId:        hb.WorkerID,
 			Labels:          hb.Labels,
@@ -2328,7 +2350,7 @@ func (h *Handler) Heartbeat(ctx context.Context, req *coordinatorv1.HeartbeatReq
 		h.refreshLeasesFromHeartbeat(ctx, req.WorkerId, req.Stats, receivedAt)
 	}
 
-	cancelledRuns := h.getCancelledRunsForWorker(ctx, req.Stats)
+	cancelledRuns := h.getCancelledRunsForWorker(ctx, req.WorkerId, req.Stats)
 
 	return &coordinatorv1.HeartbeatResponse{
 		CancelledRuns: cancelledRuns,
@@ -2540,31 +2562,59 @@ func (h *Handler) RunHeartbeat(ctx context.Context, req *coordinatorv1.RunHeartb
 		if task == nil || task.AttemptKey == "" {
 			continue
 		}
-		identity, identityErr := runningTaskIdentity(req.WorkerId, task)
-		if identityErr != nil {
-			cancelledRuns = appendCancelledRunIfMissing(cancelledRuns, task.AttemptKey)
-			continue
-		}
-		if err := h.validateAttempt(ctx, identity); err != nil {
-			if status.Code(err) == codes.FailedPrecondition {
-				cancelledRuns = appendCancelledRunIfMissing(cancelledRuns, task.AttemptKey)
-				continue
-			}
+		reason, err := h.refreshRunningTaskLease(ctx, req.WorkerId, task, observedAt)
+		if err != nil {
 			return nil, err
 		}
-		if err := h.refreshRunLeaseAndRepair(ctx, req.WorkerId, task, observedAt); err != nil {
-			if errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) || errors.Is(err, persis.ErrCorrupt) {
-				cancelledRuns = appendCancelledRunIfMissing(cancelledRuns, task.AttemptKey)
-				continue
-			}
-			return nil, status.Error(codes.Internal, "failed to refresh run lease: "+err.Error())
+		if reason != "" {
+			cancelledRuns = h.appendCancelledRun(ctx, cancelledRuns, req.WorkerId, task, reason)
 		}
 	}
 
-	cancelledRuns = appendCancelledRuns(cancelledRuns, h.getCancelledRunsForWorker(ctx, &coordinatorv1.WorkerStats{
+	cancelledRuns = appendCancelledRuns(cancelledRuns, h.getCancelledRunsForWorker(ctx, req.WorkerId, &coordinatorv1.WorkerStats{
 		RunningTasks: req.RunningTasks,
 	}))
 	return &coordinatorv1.RunHeartbeatResponse{CancelledRuns: cancelledRuns}, nil
+}
+
+// refreshRunningTaskLease refreshes the lease of a task that workerID runs.
+// It returns why the worker must cancel the task, or "" when the task may
+// keep running.
+func (h *Handler) refreshRunningTaskLease(
+	ctx context.Context,
+	workerID string,
+	task *coordinatorv1.RunningTask,
+	observedAt time.Time,
+) (string, error) {
+	identity, err := runningTaskIdentity(workerID, task)
+	if err != nil {
+		return cancelReasonIncompleteTask, nil
+	}
+	lease, err := h.dagRunLeaseStore.Get(ctx, identity.claimKey)
+	if isLeaseMissing(err) {
+		return h.cancelIfStillMissing(ctx, &h.missingLeases, task, cancelReasonLeaseMissing), nil
+	}
+	if err != nil {
+		return "", status.Error(codes.Internal, "failed to load distributed run lease: "+err.Error())
+	}
+	if err := h.validateAttemptLease(ctx, lease, identity); err != nil {
+		if status.Code(err) == codes.FailedPrecondition {
+			return cancelReasonLeaseMismatch, nil
+		}
+		return "", err
+	}
+	if err := h.refreshRunLeaseAndRepair(ctx, workerID, task, observedAt); err != nil {
+		if isLeaseMissing(err) {
+			return h.cancelIfStillMissing(ctx, &h.missingLeases, task, cancelReasonLeaseMissing), nil
+		}
+		return "", status.Error(codes.Internal, "failed to refresh run lease: "+err.Error())
+	}
+	h.missingLeases.clear(task.AttemptKey)
+	return "", nil
+}
+
+func isLeaseMissing(err error) bool {
+	return errors.Is(err, dispatch.ErrDAGRunLeaseNotFound) || errors.Is(err, persis.ErrCorrupt)
 }
 
 // refreshRunLeaseAndRepair records a run heartbeat and undoes a stale-run
@@ -2944,53 +2994,57 @@ func appendCancelledRunIfMissing(cancelledRuns []*coordinatorv1.CancelledRun, at
 	return append(cancelledRuns, &coordinatorv1.CancelledRun{AttemptKey: attemptKey})
 }
 
-// getCancelledRunsForWorker checks which of the worker's running tasks have been cancelled.
-func (h *Handler) getCancelledRunsForWorker(ctx context.Context, stats *coordinatorv1.WorkerStats) []*coordinatorv1.CancelledRun {
+// getCancelledRunsForWorker returns the running tasks of workerID that the
+// worker must cancel.
+func (h *Handler) getCancelledRunsForWorker(ctx context.Context, workerID string, stats *coordinatorv1.WorkerStats) []*coordinatorv1.CancelledRun {
 	if h.dagRunRepository == nil || stats == nil || len(stats.RunningTasks) == 0 {
 		return nil
 	}
 
 	var cancelledRuns []*coordinatorv1.CancelledRun
 	for _, task := range stats.RunningTasks {
-		if h.isTaskCancelled(ctx, task) {
-			cancelledRuns = appendCancelledRunIfMissing(cancelledRuns, task.AttemptKey)
+		if reason := h.runCancelReason(ctx, task); reason != "" {
+			cancelledRuns = h.appendCancelledRun(ctx, cancelledRuns, workerID, task, reason)
 		}
 	}
 	// A removal with stop asks through the lease, which the request was
 	// recorded on, so the request reaches the worker whatever else it can
 	// read.
 	if cert := h.callerCertificate(ctx); cert != nil {
-		for _, key := range h.stoppedRuns(ctx, cert.Subject.CommonName, stats.RunningTasks) {
-			cancelledRuns = appendCancelledRunIfMissing(cancelledRuns, key)
+		for _, task := range h.stoppedRuns(ctx, cert.Subject.CommonName, stats.RunningTasks) {
+			cancelledRuns = h.appendCancelledRun(ctx, cancelledRuns, workerID, task, cancelReasonWorkerStopped)
 		}
 	}
 	return cancelledRuns
 }
 
-// isTaskCancelled checks if a task has been marked for cancellation.
-func (h *Handler) isTaskCancelled(ctx context.Context, task *coordinatorv1.RunningTask) bool {
-	if task == nil {
-		return false
+// runCancelReason returns why the worker must cancel task according to the
+// persisted run, or "" when the task may keep running.
+func (h *Handler) runCancelReason(ctx context.Context, task *coordinatorv1.RunningTask) string {
+	if task == nil || task.AttemptKey == "" {
+		return ""
 	}
 
 	attempt, runStatus, err := h.resolveLatestAttemptForRunningTask(ctx, task)
+	if errors.Is(err, dagrun.ErrDAGRunIDNotFound) || errors.Is(err, dagrun.ErrNoStatusData) {
+		return h.cancelIfStillMissing(ctx, &h.missingRuns, task, cancelReasonRunMissing)
+	}
 	if err != nil {
-		if errors.Is(err, dagrun.ErrDAGRunIDNotFound) || errors.Is(err, dagrun.ErrNoStatusData) {
-			return true
-		}
 		logger.Warn(ctx, "Failed to resolve latest attempt while checking cancellation",
 			tag.RunID(task.DagRunId),
 			tag.AttemptKey(task.AttemptKey),
 			tag.Error(err),
 		)
-		return false
+		return ""
 	}
-
-	if task.AttemptKey != "" && runStatus.AttemptKey != "" && runStatus.AttemptKey != task.AttemptKey {
-		return true
+	if runStatus.AttemptKey != "" && runStatus.AttemptKey != task.AttemptKey {
+		// A stalled read that misses the status file of the newest attempt
+		// returns an older attempt, so the mismatch waits like missing data.
+		return h.cancelIfStillMissing(ctx, &h.missingRuns, task, cancelReasonOtherAttempt)
 	}
+	h.missingRuns.clear(task.AttemptKey)
 	if isCancellableTerminalRunStatus(runStatus.Status) {
-		return true
+		return cancelReasonFailed
 	}
 
 	aborting, err := attempt.IsAborting(ctx)
@@ -3000,9 +3054,12 @@ func (h *Handler) isTaskCancelled(ctx context.Context, task *coordinatorv1.Runni
 			tag.AttemptKey(task.AttemptKey),
 			tag.Error(err),
 		)
-		return false
+		return ""
 	}
-	return aborting
+	if aborting {
+		return cancelReasonRequested
+	}
+	return ""
 }
 
 // ReportStatus receives status updates from workers and persists them.
@@ -3064,6 +3121,9 @@ func (h *Handler) ReportStatus(ctx context.Context, req *coordinatorv1.ReportSta
 			return nil, status.Error(codes.Internal, "failed to bootstrap sub-attempt: "+bootstrapErr.Error())
 		}
 		if bootstrapped {
+			if activeLease != nil {
+				dagRunStatus.CertificateID = activeLease.CertificateID
+			}
 			h.transformLogPaths(dagRunStatus)
 			h.keepLegacyLogPaths(nil, dagRunStatus)
 			if err := h.transformArtifactPaths(ctx, bootstrappedAttempt, nil, dagRunStatus); err != nil {
@@ -3099,6 +3159,12 @@ func (h *Handler) ReportStatus(ctx context.Context, req *coordinatorv1.ReportSta
 	if leaseMissing && latestStatus.Status != ir.NotStarted && !latestStatus.Status.IsTerminal() {
 		logRejectedRemoteStatusUpdate(ctx, req.WorkerId, dagRunStatus, latestStatus, remoteAttemptRejectedLeaseInactive)
 		return &coordinatorv1.ReportStatusResponse{Accepted: false, Error: remoteAttemptRejectedLeaseInactive}, nil
+	}
+	// A run that ended has no lease left, so its status names the
+	// certificate that accepted it.
+	if leaseMissing && latestStatus.Status.IsTerminal() && !h.callerIs(ctx, latestStatus.CertificateID) {
+		logRejectedRemoteStatusUpdate(ctx, req.WorkerId, dagRunStatus, latestStatus, remoteAttemptRejectedSuperseded)
+		return &coordinatorv1.ReportStatusResponse{Accepted: false, Error: remoteAttemptRejectedSuperseded}, nil
 	}
 	profileErr := h.reconcileStatusProfile(ctx, activeLease, latestStatus, dagRunStatus)
 	if errors.Is(profileErr, errProfileMismatch) {
@@ -3146,6 +3212,12 @@ func (h *Handler) ReportStatus(ctx context.Context, req *coordinatorv1.ReportSta
 	// retries on that worker.
 	if dagRunStatus.BoundWorker == "" {
 		dagRunStatus.BoundWorker = latestStatus.BoundWorker
+	}
+	// The coordinator, not the worker, records the certificate that
+	// accepted the run, which its lease names while it lasts.
+	dagRunStatus.CertificateID = latestStatus.CertificateID
+	if activeLease != nil && activeLease.CertificateID != "" {
+		dagRunStatus.CertificateID = activeLease.CertificateID
 	}
 
 	attempt := latestAttempt
@@ -3856,6 +3928,9 @@ func (h *Handler) StartZombieDetector(ctx context.Context, interval time.Duratio
 	}
 	h.zombieDetectorStarted = true
 	h.zombieDetectorDone = make(chan struct{})
+	// A stale-run pass observes a missing run once per interval, so the
+	// wait for it must outlast the gap between two passes.
+	h.missingRuns.keepFor(2 * interval)
 
 	go func() {
 		defer close(h.zombieDetectorDone)
@@ -3939,10 +4014,14 @@ func (h *Handler) detectAndCleanupZombies(ctx context.Context) {
 	// restarts or owner coordinator loss.
 	h.detectStaleLeases(ctx)
 
-	// Pass 3: held dispatches whose wait for a matching worker has passed.
+	// Pass 3: pending dispatches bound to a worker that is gone become
+	// expired holds, which the next step fails.
+	h.expireGoneWorkerDispatches(ctx, time.Now().UTC())
+
+	// Pass 4: held dispatches whose wait for a matching worker has passed.
 	h.expireHeldDispatches(ctx, time.Now().UTC())
 
-	// Pass 4: pending dispatches left behind by runs that moved on.
+	// Pass 5: pending dispatches left behind by runs that moved on.
 	h.dropOrphanedDispatches(ctx, time.Now().UTC())
 }
 
@@ -4043,6 +4122,31 @@ func (h *Handler) reconcileLeases(ctx context.Context, now time.Time) {
 	}
 }
 
+// dropTrackingIfStillMissing deletes the lease and active-run record of an
+// attempt whose run cannot be read as that attempt, once that has lasted for
+// the stale lease threshold. A read during a storage stall can miss the run,
+// and a lease once deleted ends the attempt.
+func (h *Handler) dropTrackingIfStillMissing(
+	ctx context.Context,
+	ownership *attemptOwnership,
+	dagRun ir.DAGRunRef,
+	attemptKey string,
+	reason string,
+	leaseMessage string,
+	activeRunMessage string,
+) {
+	if !h.stillMissing(ctx, &h.missingRuns, dagRun, attemptKey, reason) {
+		return
+	}
+	logger.Warn(ctx, "Dropping distributed lease of a run that stays missing",
+		tag.DAG(dagRun.Name),
+		tag.RunID(dagRun.ID),
+		tag.AttemptKey(attemptKey),
+		tag.Reason(reason),
+	)
+	ownership.deleteTracking(ctx, context.WithoutCancel(ctx), dagRun, attemptKey, leaseMessage, activeRunMessage)
+}
+
 func (h *Handler) reconcileLease(ctx context.Context, lease dispatch.DAGRunLease, now time.Time) {
 	if lease.AttemptKey == "" {
 		logger.Warn(ctx, "Skipping distributed lease reconciliation due to missing attempt key",
@@ -4059,7 +4163,7 @@ func (h *Handler) reconcileLease(ctx context.Context, lease dispatch.DAGRunLease
 	case errors.Is(err, dagrun.ErrDAGRunIDNotFound),
 		errors.Is(err, dagrun.ErrNoStatusData),
 		errors.Is(err, dagrun.ErrCorruptedStatusData):
-		ownership.deleteTracking(ctx, context.WithoutCancel(ctx), lease.DAGRun, lease.AttemptKey,
+		h.dropTrackingIfStillMissing(ctx, ownership, lease.DAGRun, lease.AttemptKey, cancelReasonRunMissing,
 			"Failed to delete distributed lease for missing leased run",
 			"Failed to delete active distributed run for missing leased run",
 		)
@@ -4092,12 +4196,13 @@ func (h *Handler) reconcileLease(ctx context.Context, lease dispatch.DAGRunLease
 
 	workerID, ok := remoteWorkerID(runStatus, lease.WorkerID)
 	if !ok || !dispatch.LeaseIdentityMatchesStatus(&lease, runStatus, attemptID) {
-		ownership.deleteTracking(ctx, context.WithoutCancel(ctx), lease.DAGRun, lease.AttemptKey,
+		h.dropTrackingIfStillMissing(ctx, ownership, lease.DAGRun, lease.AttemptKey, cancelReasonOtherAttempt,
 			"Failed to delete superseded distributed lease",
 			"Failed to delete superseded active distributed run",
 		)
 		return
 	}
+	h.missingRuns.clear(lease.AttemptKey)
 
 	switch runStatus.Status {
 	case ir.Running, ir.NotStarted, ir.Queued:
@@ -4153,7 +4258,7 @@ func (h *Handler) reconcileLease(ctx context.Context, lease dispatch.DAGRunLease
 		return
 	}
 	if reconciledWorkerID, ok := remoteWorkerID(reconciledStatus, workerID); ok {
-		ownership.restoreConfirmedFromStatus(ctx, reconciledWorkerID, reconciledStatus, attemptID)
+		ownership.restoreConfirmedFromStatus(ctx, reconciledWorkerID, h.withAcceptingCertificate(ctx, reconciledWorkerID, reconciledStatus), attemptID)
 	}
 }
 
@@ -4192,6 +4297,22 @@ func (h *Handler) repairStaleRun(
 		)
 	}
 	return reconciledStatus, repaired, err
+}
+
+// withAcceptingCertificate returns status naming the certificate that
+// accepted its run. A status that records none takes the certificate of the
+// heartbeat of workerID that confirmed the run.
+func (h *Handler) withAcceptingCertificate(ctx context.Context, workerID string, status *ir.DAGRunStatus) *ir.DAGRunStatus {
+	if status.CertificateID != "" || h.workerHeartbeatStore == nil {
+		return status
+	}
+	record, err := h.workerHeartbeatStore.Get(ctx, workerID)
+	if err != nil || record.CertificateID == "" {
+		return status
+	}
+	confirmed := *status
+	confirmed.CertificateID = record.CertificateID
+	return &confirmed
 }
 
 func (h *Handler) reconcileRemoteStatuses(ctx context.Context, now time.Time) {
@@ -4246,7 +4367,7 @@ func (h *Handler) reconcileRemoteStatuses(ctx context.Context, now time.Time) {
 			continue
 		}
 		if reconciledWorkerID, ok := remoteWorkerID(reconciledStatus, status.WorkerID); ok {
-			ownership.restoreConfirmedFromStatus(ctx, reconciledWorkerID, reconciledStatus, leaseState.attemptID)
+			ownership.restoreConfirmedFromStatus(ctx, reconciledWorkerID, h.withAcceptingCertificate(ctx, reconciledWorkerID, reconciledStatus), leaseState.attemptID)
 		}
 
 	}
@@ -4271,7 +4392,7 @@ func (h *Handler) reconcileActiveRuns(ctx context.Context, now time.Time) {
 		case errors.Is(err, dagrun.ErrDAGRunIDNotFound),
 			errors.Is(err, dagrun.ErrNoStatusData),
 			errors.Is(err, dagrun.ErrCorruptedStatusData):
-			ownership.deleteTracking(ctx, context.WithoutCancel(ctx), record.DAGRun, record.AttemptKey,
+			h.dropTrackingIfStillMissing(ctx, ownership, record.DAGRun, record.AttemptKey, cancelReasonRunMissing,
 				"Failed to delete distributed lease for missing indexed run",
 				"Failed to delete active distributed run for missing indexed run",
 			)
@@ -4288,12 +4409,13 @@ func (h *Handler) reconcileActiveRuns(ctx context.Context, now time.Time) {
 
 		workerID, ok := remoteWorkerID(runStatus, record.WorkerID)
 		if !ok || !ownership.indexedRunMatchesStatus(record, runStatus) {
-			ownership.deleteTracking(ctx, context.WithoutCancel(ctx), record.DAGRun, record.AttemptKey,
+			h.dropTrackingIfStillMissing(ctx, ownership, record.DAGRun, record.AttemptKey, cancelReasonOtherAttempt,
 				"Failed to delete superseded distributed lease from active index",
 				"Failed to delete superseded active distributed run",
 			)
 			continue
 		}
+		h.missingRuns.clear(record.AttemptKey)
 
 		claimKey := runStatus.EffectiveClaimKey()
 		if claimKey == "" {
@@ -4346,7 +4468,7 @@ func (h *Handler) reconcileActiveRuns(ctx context.Context, now time.Time) {
 			continue
 		}
 		if reconciledWorkerID, ok := remoteWorkerID(reconciledStatus, workerID); ok {
-			ownership.restoreConfirmedFromStatus(ctx, reconciledWorkerID, reconciledStatus, record.AttemptID)
+			ownership.restoreConfirmedFromStatus(ctx, reconciledWorkerID, h.withAcceptingCertificate(ctx, reconciledWorkerID, reconciledStatus), record.AttemptID)
 			continue
 		}
 

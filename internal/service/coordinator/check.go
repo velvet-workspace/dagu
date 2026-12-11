@@ -296,7 +296,7 @@ func checkAnswer(ctx context.Context, config *Config, plan connectionPlan, host,
 	case h2c:
 		opts = append(opts, grpc.WithTransportCredentials(h2cCredentials{source: h2cSource}))
 	default:
-		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(builtinTLSConfig(plan))))
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(builtinTLSConfig(plan, host))))
 	}
 	conn, err := grpc.NewClient(address, opts...)
 	if err != nil {
@@ -325,7 +325,7 @@ func checkAnswer(ctx context.Context, config *Config, plan connectionPlan, host,
 		if isRequireTLSRefusal(err) {
 			return requireTLSError{source: h2cSource}
 		}
-		if isWorkerRemoved(err) {
+		if IsWorkerRemoved(err) {
 			return removedWorkerError{}
 		}
 		return fmt.Errorf("serving, but %w", callError(config, err))
@@ -384,8 +384,8 @@ func clientCredential(config *Config) Credential {
 	switch {
 	case config.workerCert != nil:
 		// An invite worker sends neither the peer token nor TLS files.
-		if leaf := config.workerCert.Leaf; leaf != nil {
-			credential.certificateID, credential.inviteID = leaf.Subject.CommonName, inviteIDOf(leaf)
+		if cert, _ := config.workerCert.current(); cert.Leaf != nil {
+			credential.certificateID, credential.inviteID = cert.Leaf.Subject.CommonName, inviteIDOf(cert.Leaf)
 		}
 		return credential
 	case config.invite != nil:

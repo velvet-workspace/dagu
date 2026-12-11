@@ -144,7 +144,7 @@ func setInputFiles(ctx context.Context, page *stagehand.Page, selector string, f
 		input.LastModified = &modified
 		inputs = append(inputs, input)
 	}
-	return page.Locator(selector).First().SetInputFiles(ctx, inputs...)
+	return page.Locator(selector).First().SetInputFiles(ctx, inputs)
 }
 
 // uploadMIMEType is the media type a browser gives a file at path, or ""

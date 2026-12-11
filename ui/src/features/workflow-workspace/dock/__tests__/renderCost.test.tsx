@@ -269,7 +269,7 @@ describe('RunTimelineView clock', () => {
 describe('FreezeWhenHidden', () => {
   const dataA = { fileName: 'a' } as unknown as WorkspaceDataValue;
   const dataB = { fileName: 'b' } as unknown as WorkspaceDataValue;
-  const renders = vi.hoisted(() => ({ child: 0 }));
+  const renders = { child: 0 };
 
   function Child() {
     renders.child += 1;

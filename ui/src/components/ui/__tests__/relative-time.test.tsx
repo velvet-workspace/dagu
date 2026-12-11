@@ -76,7 +76,8 @@ describe('RelativeTime', () => {
   // "in 9s" keeps the width of "in 99s", so the text next to it never moves.
   it('keeps the width of the words around a stable countdown', () => {
     render(<RelativeTime timestamp={secondsAgo(-9)} compact until stable />);
-    expect(screen.getByText('in 9s')).toHaveStyle({ minWidth: '6ch' });
+    // CSSOM resolves ch to pixels; check the authored width, not computed units.
+    expect(screen.getByText('in 9s').style.minWidth).toBe('6ch');
   });
 
   it('updates the compact label when its interval ticks', () => {
