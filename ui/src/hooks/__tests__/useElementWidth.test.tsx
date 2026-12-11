@@ -24,9 +24,10 @@ function Probe() {
 
 // A box of the given outer width, with 12 px of padding on each side.
 function elementOf(width: number): HTMLElement {
-  const element = document.createElement('div');
-  element.style.paddingLeft = '12px';
-  element.style.paddingRight = '12px';
+  const { container } = render(
+    <div style={{ paddingLeft: 12, paddingRight: 12 }} />
+  );
+  const element = container.firstElementChild as HTMLElement;
   vi.spyOn(element, 'clientWidth', 'get').mockReturnValue(width);
   return element;
 }

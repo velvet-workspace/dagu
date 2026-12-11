@@ -96,7 +96,7 @@ export function InventoryJSONDialog({
     if (!schema) {
       return;
     }
-    monaco.languages.json.jsonDefaults.setDiagnosticsOptions({
+    monaco.json.jsonDefaults.setDiagnosticsOptions({
       validate: true,
       allowComments: false,
       // Monaco reports schema violations as warnings by default, which

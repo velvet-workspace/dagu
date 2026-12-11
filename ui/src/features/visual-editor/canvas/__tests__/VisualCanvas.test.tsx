@@ -684,7 +684,7 @@ describe('VisualCanvas', () => {
 
     function viewport() {
       const match =
-        /translate\((-?[\d.]+)px, (-?[\d.]+)px\) scale\(([\d.]+)\)/.exec(
+        /translate\((-?[\d.]+)px(?:,\s*(-?[\d.]+)px)?\) scale\(([\d.]+)\)/.exec(
           screen.getByTestId('flow-layer').style.transform
         );
       if (!match) {
@@ -692,7 +692,7 @@ describe('VisualCanvas', () => {
       }
       return {
         x: Number(match[1]),
-        y: Number(match[2]),
+        y: Number(match[2] ?? 0),
         zoom: Number(match[3]),
       };
     }
@@ -871,12 +871,12 @@ describe('VisualCanvas', () => {
     // Screen box of a node: the viewport transform applied to its position.
     function nodeScreenRect(key: string) {
       const node = nodeWrapper(key);
-      const at = /translate\((-?[\d.]+)px, (-?[\d.]+)px\)/.exec(
+      const at = /translate\((-?[\d.]+)px(?:,\s*(-?[\d.]+)px)?\)/.exec(
         node.style.transform
       )!;
       const { x, y, zoom } = viewport();
       const left = x + Number(at[1]) * zoom;
-      const top = y + Number(at[2]) * zoom;
+      const top = y + Number(at[2] ?? 0) * zoom;
       return {
         left,
         top,

@@ -879,7 +879,8 @@ describe('TimelineChart', () => {
       );
       for (let i = 1; i < bars.length; i++) {
         const before = bars[i - 1]!;
-        expect(percent(bars[i]!, 'left')).toBeGreaterThanOrEqual(
+        // Each CSSOM percentage can round independently to six significant digits.
+        expect(percent(bars[i]!, 'left') + 0.00015).toBeGreaterThanOrEqual(
           percent(before, 'left') + percent(before, 'width')
         );
       }
@@ -1058,7 +1059,7 @@ describe('TimelineChart ghost rows', () => {
         screen.getByTestId(`timeline-bar-step:${id}`).style.width
       );
     // The ghost ends where the step that ran starts: no overlap.
-    expect(left('slow') + width('slow')).toBeCloseTo(left('use'), 5);
+    expect(Math.abs(left('slow') + width('slow') - left('use'))).toBeLessThanOrEqual(0.00015);
     expect(left('slow')).toBeLessThan(left('use'));
     // Nothing is clipped: the axis starts before the ghost.
     expect(left('slow')).toBeGreaterThanOrEqual(0);

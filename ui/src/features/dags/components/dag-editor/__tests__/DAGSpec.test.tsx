@@ -421,6 +421,12 @@ async function clickSave(
 }
 
 beforeEach(() => {
+  // Keep animation frames local to each test clock. jsdom's shared frame
+  // interval can survive a fake-to-real timer transition with no live tick.
+  vi.stubGlobal('requestAnimationFrame', (callback: FrameRequestCallback) =>
+    window.setTimeout(() => callback(performance.now()), 16)
+  );
+  vi.stubGlobal('cancelAnimationFrame', (id: number) => window.clearTimeout(id));
   localStorage.clear();
   mocks.editorMounts = 0;
   mocks.canWrite = true;

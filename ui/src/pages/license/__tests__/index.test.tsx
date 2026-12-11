@@ -278,7 +278,8 @@ describe('LicensePage', () => {
     const status: LicenseStatus = {
       valid: true,
       plan: 'enterprise',
-      expiry: '2027-01-01T00:00:00Z',
+      // Keep activation outside the expiry-warning window at any test date.
+      expiry: dayjs().add(1, 'year').toISOString(),
       features: ['audit', 'rbac'],
       gracePeriod: false,
       graceEndsAt: '',

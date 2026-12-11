@@ -28,11 +28,12 @@ function renderSchemaParams(
   properties: Record<string, unknown>,
   required: string[] = []
 ) {
+  const onSubmit = vi.fn();
   render(
     <StartDAGModal
       visible={true}
       dismissModal={vi.fn()}
-      onSubmit={vi.fn()}
+      onSubmit={onSubmit}
       dag={
         {
           name: 'schema-dag',
@@ -41,6 +42,7 @@ function renderSchemaParams(
       }
     />
   );
+  return onSubmit;
 }
 
 describe('StartDAGModal schema parameters', () => {
@@ -143,7 +145,7 @@ describe('StartDAGModal schema parameters', () => {
   });
 
   it('marks a boolean that fails validation invalid', async () => {
-    renderSchemaParams({ confirm: { type: 'boolean', title: 'Confirm' } }, [
+    const onSubmit = renderSchemaParams({ confirm: { type: 'boolean', title: 'Confirm' } }, [
       'confirm',
     ]);
 
@@ -154,5 +156,21 @@ describe('StartDAGModal schema parameters', () => {
         screen.getByRole('checkbox', { name: 'Confirm confirm' })
       ).toHaveAttribute('aria-invalid', 'true')
     );
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it('accepts an explicitly selected false for a required boolean', async () => {
+    const onSubmit = renderSchemaParams({ confirm: { type: 'boolean', title: 'Confirm' } }, [
+      'confirm',
+    ]);
+    const checkbox = screen.getByRole('checkbox', { name: 'Confirm confirm' });
+    fireEvent.click(checkbox);
+    expect(checkbox).toBeChecked();
+    fireEvent.click(checkbox);
+    expect(checkbox).not.toBeChecked();
+    fireEvent.click(screen.getByRole('button', { name: 'Enqueue' }));
+    await waitFor(() => expect(onSubmit).toHaveBeenCalledWith(
+      expect.objectContaining({ params: JSON.stringify({ confirm: false }) })
+    ));
   });
 });

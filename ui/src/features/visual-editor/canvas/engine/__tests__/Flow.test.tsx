@@ -107,8 +107,14 @@ function renderFlow(handlers: Handlers = {}) {
   );
 }
 
+// CSSOM may omit the default zero Y argument (e.g. jsdom 31).
+// Canonicalize only that equivalent spelling; all coordinates stay exact.
+function canonicalTranslation(transform: string): string {
+  return transform.replace(/translate\((-?[\d.]+)px\)/g, 'translate($1px, 0px)');
+}
+
 function layerTransform(): string {
-  return screen.getByTestId('flow-layer').style.transform;
+  return canonicalTranslation(screen.getByTestId('flow-layer').style.transform);
 }
 
 function nodeBox(id: string): HTMLElement {
@@ -162,8 +168,8 @@ const frame = () =>
 describe('Flow', () => {
   it('places each node at its position and draws the edge', () => {
     renderFlow();
-    expect(nodeBox('a').style.transform).toBe('translate(0px, 0px)');
-    expect(nodeBox('b').style.transform).toBe('translate(300px, 0px)');
+    expect(canonicalTranslation(nodeBox('a').style.transform)).toBe('translate(0px, 0px)');
+    expect(canonicalTranslation(nodeBox('b').style.transform)).toBe('translate(300px, 0px)');
     const path = screen.getByTestId('edge-a-b').querySelector('path');
     expect(path?.getAttribute('d')).toMatch(/^M/);
     expect(path?.getAttribute('marker-end')).toMatch(/^url\(#/);
@@ -585,7 +591,7 @@ describe('Flow', () => {
           )
         )
       );
-      expect(nodeBox('a').style.transform).toBe('translate(20px, 10px)');
+      expect(canonicalTranslation(nodeBox('a').style.transform)).toBe('translate(20px, 10px)');
       expect(drawn.a).toBeGreaterThan(before.a);
       expect(drawn.b).toBe(before.b);
     });

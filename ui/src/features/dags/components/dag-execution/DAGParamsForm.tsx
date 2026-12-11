@@ -493,6 +493,8 @@ export function DAGParamsFields({
         widgets={paramFormWidgets}
         disabled={locked || disabled}
         readonly={locked}
+        // Keep an unanswered required boolean distinct from an explicit false.
+        experimental_defaultFormStateBehavior={{ requiredBooleanDefault: 'skip' }}
         noHtml5Validate
         showErrorList={false}
         onChange={(event: IChangeEvent<SchemaFormData>) => {

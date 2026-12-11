@@ -29,10 +29,8 @@ const download = vi.hoisted(() => ({ downloadBlob: vi.fn() }));
 vi.mock('@/hooks/api', () => ({ useClient: () => client }));
 vi.mock('@/lib/download', () => download);
 vi.mock('monaco-editor', () => ({
-  languages: {
-    json: {
-      jsonDefaults: { setDiagnosticsOptions: editor.setDiagnosticsOptions },
-    },
+  json: {
+    jsonDefaults: { setDiagnosticsOptions: editor.setDiagnosticsOptions },
   },
   MarkerSeverity: { Error: 8, Warning: 4 },
 }));

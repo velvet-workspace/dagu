@@ -33,7 +33,7 @@ import {
 import type { IndexedStep } from './stepIndex';
 import { salvageText } from './salvage';
 import type { BrokenItem, Salvage } from './salvage';
-import { parseAllDocumentsAsServer } from './serverYaml';
+import { parseAllDocumentsAsServer, rememberEditorParse } from './serverYaml';
 
 /**
  * Parses the text into the model of the DAG. Only document 0 is the DAG;
@@ -150,6 +150,7 @@ function buildModel(
     handlers: handlers.map((s) => stepView(s, doc, ctx)),
   };
   if (original) model.sanitizedText = text;
+  else rememberEditorParse(text, docs);
   return model;
 }
 

@@ -78,7 +78,7 @@ describe('RunFacts row', () => {
   it('keeps the width of the duration and of the start while they tick', () => {
     show('inline');
     const duration = within(screen.getByTitle('Duration')).getByText('2m 0s');
-    expect(duration).toHaveStyle({ minWidth: '7ch' });
+    expect(duration.style.minWidth).toBe('7ch');
     expect(duration).toHaveClass('tabular-nums');
   });
 

@@ -220,12 +220,23 @@ describe('CanvasToolbar compact', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Tools' }));
     // The sheet listens for outside pointers from the next task on.
     await act(() => new Promise((resolve) => setTimeout(resolve, 0)));
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'An issue' }));
+    // Radix defers primary outside pointers until the completed click.
+    const issue = screen.getByRole('button', { name: 'An issue' });
+    await act(async () => {
+      fireEvent.pointerDown(issue, { button: 0, pointerType: 'mouse' });
+      fireEvent.pointerUp(issue, { button: 0, pointerType: 'mouse' });
+      fireEvent.click(issue);
+    });
     expect(
       screen.getByRole('dialog', { name: 'Canvas tools' })
     ).toBeInTheDocument();
 
-    fireEvent.pointerDown(screen.getByRole('button', { name: 'Elsewhere' }));
+    const elsewhere = screen.getByRole('button', { name: 'Elsewhere' });
+    await act(async () => {
+      fireEvent.pointerDown(elsewhere, { button: 0, pointerType: 'mouse' });
+      fireEvent.pointerUp(elsewhere, { button: 0, pointerType: 'mouse' });
+      fireEvent.click(elsewhere);
+    });
     expect(screen.queryByRole('dialog', { name: 'Canvas tools' })).toBeNull();
   });
 });

@@ -2,19 +2,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
-  Column,
   ColumnFiltersState,
-  createColumnHelper,
   ExpandedState,
   flexRender,
+  RowData,
+  TableFeatures,
+  Updater,
+} from '@tanstack/react-table';
+import {
   getCoreRowModel,
   getExpandedRowModel,
   getFilteredRowModel,
-  Row,
-  RowData,
-  Updater,
-  useReactTable,
-} from '@tanstack/react-table';
+  legacyCreateColumnHelper,
+  useLegacyTable,
+  type LegacyColumn,
+  type LegacyReactTable,
+  type LegacyRow,
+} from '@tanstack/react-table/legacy';
 import {
   ArrowDown,
   ArrowUp,
@@ -517,7 +521,7 @@ function ActivityCell({
 }
 
 // Pinned groups and DAGs lead the rows; the card view puts a divider after them.
-function countLeadingPinnedRows(rows: Row<Data>[]): number {
+function countLeadingPinnedRows(rows: LegacyRow<Data>[]): number {
   let count = 0;
   for (const row of rows) {
     const item = row.original;
@@ -660,7 +664,7 @@ type Data = RowItem & { subRows?: RowItem[] };
 
 declare module '@tanstack/react-table' {
   // eslint-disable-next-line @typescript-eslint/no-unused-vars
-  interface TableMeta<TData extends RowData> {
+  interface TableMeta<in out TFeatures extends TableFeatures, in out TData extends RowData> {
     group: string;
     refreshFn: () => void;
     // Add label click handler to meta for direct access in cell
@@ -696,7 +700,7 @@ declare module '@tanstack/react-table' {
   }
 }
 
-const columnHelper = createColumnHelper<Data>();
+const columnHelper = legacyCreateColumnHelper<Data>();
 // --- End Helper Functions ---
 
 const deleteSelectionColumn = columnHelper.display({
@@ -826,14 +830,14 @@ const defaultColumns = [
       );
     },
   }),
-  columnHelper.accessor('name', {
+  columnHelper.accessor((row): unknown => row.name, {
     id: 'Name',
     header: () => (
       <span className="text-xs">
         <I18nText text={'Name'} />
       </span>
     ),
-    cell: ({ row, getValue, table }) => {
+    cell: ({ row, table }) => {
       const data = row.original!;
 
       if (data.kind === ItemKind.Group) {
@@ -862,7 +866,7 @@ const defaultColumns = [
             ) : (
               <ChevronDown className="h-4 w-4 shrink-0" />
             )}
-            <span className="truncate font-normal">{getValue()}</span>
+            <span className="truncate font-normal">{data.name}</span>
           </div>
         );
       } else {
@@ -889,7 +893,7 @@ const defaultColumns = [
                 </span>
               )}
               <DAGNameLink fileName={data.dag.fileName}>
-                {getValue()}
+                {data.name}
               </DAGNameLink>
             </div>
 
@@ -1008,7 +1012,7 @@ const defaultColumns = [
   // Labels column removed as labels are now displayed under the name
   // The filter functionality is preserved in the Name column
   // Removed Started At and Finished At columns
-  columnHelper.accessor('kind', {
+  columnHelper.accessor((row): unknown => row.kind, {
     id: 'LastRun',
     size: 88,
     minSize: 76,
@@ -1032,7 +1036,7 @@ const defaultColumns = [
       );
     },
   }),
-  columnHelper.accessor('kind', {
+  columnHelper.accessor((row): unknown => row.kind, {
     id: 'Activity',
     size: 244,
     minSize: 244,
@@ -1078,7 +1082,7 @@ const defaultColumns = [
       );
     },
   }),
-  columnHelper.accessor('kind', {
+  columnHelper.accessor((row): unknown => row.kind, {
     id: 'Schedule',
     size: 220,
     minSize: 180,
@@ -1107,7 +1111,7 @@ const defaultColumns = [
       );
     },
   }),
-  columnHelper.accessor('kind', {
+  columnHelper.accessor((row): unknown => row.kind, {
     id: 'Webhook',
     size: 88,
     minSize: 88,
@@ -1255,7 +1259,7 @@ const SortableHeader = ({
   currentOrder,
   onSort,
 }: {
-  column: Column<Data, unknown>;
+  column: LegacyColumn<Data, unknown>;
   children: React.ReactNode;
   currentSort?: string;
   currentOrder?: string;
@@ -1370,7 +1374,7 @@ function DAGTable({
       : defaultColumns.filter((column) => column.id !== 'Webhook');
     return canDeleteDAGs ? [deleteSelectionColumn, ...shown] : shown;
   }, [canDeleteDAGs, showWebhooks]);
-  const tableInstanceRef = useRef<ReturnType<typeof useReactTable> | null>(
+  const tableInstanceRef = useRef<LegacyReactTable<Data> | null>(
     null
   );
   const [columnFilters, setColumnFilters] = useState<ColumnFiltersState>([]);
@@ -1771,7 +1775,7 @@ function DAGTable({
     [serviceDAGs]
   );
 
-  const instance = useReactTable<Data>({
+  const instance = useLegacyTable<Data>({
     data,
     columns,
     // Use stable IDs for persistence
@@ -1823,7 +1827,7 @@ function DAGTable({
       .map((row) => ({ dag: (row.original as DAGRow).dag.fileName }))
   );
 
-  tableInstanceRef.current = instance as ReturnType<typeof useReactTable>;
+  tableInstanceRef.current = instance;
   const pinnedRowCount = countLeadingPinnedRows(instance.getRowModel().rows);
   const filteredDAGFileNames = new Set(getFilteredDAGFileNames());
   const selectedDAGsForDelete = dags.filter(
