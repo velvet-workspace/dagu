@@ -16,7 +16,7 @@ import (
 )
 
 func TestHTTPHandlerModernDiscoveryAndToolsListAreStateless(t *testing.T) {
-	server := httptest.NewServer(NewHTTPHandler(nil))
+	server := httptest.NewServer(NewHTTPHandler(nil, nil))
 	t.Cleanup(server.Close)
 
 	const version = modernMCPProtocolVersion
@@ -58,7 +58,7 @@ func TestHTTPHandlerModernDiscoveryAndToolsListAreStateless(t *testing.T) {
 }
 
 func TestHTTPHandlerPreservesLegacyStatefulSession(t *testing.T) {
-	server := httptest.NewServer(NewHTTPHandler(nil))
+	server := httptest.NewServer(NewHTTPHandler(nil, nil))
 	t.Cleanup(server.Close)
 
 	initialize := map[string]any{
