@@ -78,7 +78,6 @@ func TestHTTPHandlerPreservesLegacyStatefulSession(t *testing.T) {
 
 	notification := postProtocolRoutingRequest(t, server.URL, "2025-11-25", sessionID, "notifications/initialized", nil)
 	require.Equal(t, http.StatusAccepted, notification.StatusCode)
-	require.NoError(t, notification.Body.Close())
 
 	tools := postProtocolRoutingRequest(t, server.URL, "2025-11-25", sessionID, "tools/list", nil)
 	require.Equal(t, http.StatusOK, tools.StatusCode)
@@ -92,7 +91,13 @@ func TestHTTPHandlerPreservesLegacyStatefulSession(t *testing.T) {
 	require.Len(t, listedTools, 3)
 }
 
-func postProtocolRoutingRequest(t *testing.T, endpoint, version, sessionID, method string, params map[string]any) *http.Response {
+type protocolRoutingResponse struct {
+	StatusCode int
+	Header     http.Header
+	body       []byte
+}
+
+func postProtocolRoutingRequest(t *testing.T, endpoint, version, sessionID, method string, params map[string]any) protocolRoutingResponse {
 	t.Helper()
 	if params == nil {
 		params = map[string]any{}
@@ -129,14 +134,16 @@ func postProtocolRoutingRequest(t *testing.T, endpoint, version, sessionID, meth
 
 	response, err := (&http.Client{}).Do(request)
 	require.NoError(t, err)
-	return response
+	responseBody, readErr := io.ReadAll(response.Body)
+	closeErr := response.Body.Close()
+	require.NoError(t, readErr)
+	require.NoError(t, closeErr)
+	return protocolRoutingResponse{StatusCode: response.StatusCode, Header: response.Header.Clone(), body: responseBody}
 }
 
-func readProtocolRoutingResponse(t *testing.T, response *http.Response) map[string]any {
+func readProtocolRoutingResponse(t *testing.T, response protocolRoutingResponse) map[string]any {
 	t.Helper()
-	defer func() { require.NoError(t, response.Body.Close()) }()
-	body, err := io.ReadAll(response.Body)
-	require.NoError(t, err)
+	body := response.body
 	if strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
 		for line := range strings.SplitSeq(string(body), "\n") {
 			if after, ok := strings.CutPrefix(line, "data: "); ok {
