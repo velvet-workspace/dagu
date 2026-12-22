@@ -111,7 +111,11 @@ jobs:
         shell: bash
         run: |
           app_version="$(awk -F': ' '$1=="appVersion"{gsub(/"/,"",$2); print $2; exit}' charts/dagu/Chart.yaml)"
-          latest="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p || true)"
+          # The chart defaults to the upstream image, even in a fork.
+          # Resolve stable tags from that image's source, not the fork's tags.
+          set -euo pipefail
+          tags="$(git ls-remote --tags --refs https://github.com/dagucloud/dagu.git 'refs/tags/v*')"
+          latest="$(printf '%s\n' "$tags" | awk '{print $2}' | sed -nE 's#^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)"
           if [[ -z "${latest}" ]]; then
             echo "::error::No Dagu release tag found"
             exit 1
