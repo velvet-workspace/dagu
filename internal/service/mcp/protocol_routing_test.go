@@ -134,7 +134,7 @@ func postProtocolRoutingRequest(t *testing.T, endpoint, version, sessionID, meth
 
 func readProtocolRoutingResponse(t *testing.T, response *http.Response) map[string]any {
 	t.Helper()
-	defer response.Body.Close()
+	defer func() { require.NoError(t, response.Body.Close()) }()
 	body, err := io.ReadAll(response.Body)
 	require.NoError(t, err)
 	if strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
@@ -159,7 +159,7 @@ func TestHTTPHandlerRoutesValidBodyDespiteCloseError(t *testing.T) {
 	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
 	request.Header.Set("Mcp-Protocol-Version", modernMCPProtocolVersion)
 	request.Body = protocolBodyCloseError{strings.NewReader(payload)}
-	stateful := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	stateful := http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
 		t.Error("unexpected stateful route")
 	})
 	stateless := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
