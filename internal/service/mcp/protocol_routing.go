@@ -54,15 +54,14 @@ func isLegacyStreamableMCPRequest(req *http.Request) (bool, error) {
 	}
 
 	body, readErr := io.ReadAll(io.LimitReader(req.Body, mcpsdk.DefaultMaxRequestBodyBytes+1))
-	closeErr := req.Body.Close()
+	// The body has been fully read or bounded above; a transport close
+	// error must not reject an otherwise valid request.
+	_ = req.Body.Close()
 	if readErr != nil {
 		return false, readErr
 	}
 	if len(body) > mcpsdk.DefaultMaxRequestBodyBytes {
 		return false, &http.MaxBytesError{Limit: mcpsdk.DefaultMaxRequestBodyBytes}
-	}
-	if closeErr != nil {
-		return false, closeErr
 	}
 	req.Body = io.NopCloser(bytes.NewReader(body))
 

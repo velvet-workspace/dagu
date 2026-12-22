@@ -6,6 +6,7 @@ package mcp
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -147,4 +148,27 @@ func readProtocolRoutingResponse(t *testing.T, response *http.Response) map[stri
 	var payload map[string]any
 	require.NoError(t, json.Unmarshal(body, &payload), string(body))
 	return payload
+}
+
+type protocolBodyCloseError struct{ io.Reader }
+
+func (protocolBodyCloseError) Close() error { return errors.New("simulated close error") }
+
+func TestHTTPHandlerRoutesValidBodyDespiteCloseError(t *testing.T) {
+	const payload = `{"jsonrpc":"2.0","method":"tools/list","id":1}`
+	request := httptest.NewRequest(http.MethodPost, "/", strings.NewReader(payload))
+	request.Header.Set("Mcp-Protocol-Version", modernMCPProtocolVersion)
+	request.Body = protocolBodyCloseError{strings.NewReader(payload)}
+	stateful := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("unexpected stateful route")
+	})
+	stateless := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		require.NoError(t, err)
+		require.Equal(t, payload, string(body))
+		w.WriteHeader(http.StatusOK)
+	})
+	recorder := httptest.NewRecorder()
+	routeStreamableMCPHandlers(stateful, stateless).ServeHTTP(recorder, request)
+	require.Equal(t, http.StatusOK, recorder.Code)
 }
