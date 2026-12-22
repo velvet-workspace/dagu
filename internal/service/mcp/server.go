@@ -96,16 +96,7 @@ func NewHTTPHandler(api *frontendapi.API, watchTopic func(*frontendapi.API, stri
 func newHTTPHandler(server *mcpsdk.Server, heartbeat, idle time.Duration) http.Handler {
 	sessions := withSessionIdleTimeout(newSessionHandler(server), server, idle)
 	sessionless := newSessionlessHandler(server)
-	return withSSEHeartbeat(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Every request of a sessionless revision names it in this header. A
-		// session client sends none on initialize and then names the earlier
-		// revision its session negotiated.
-		if r.Header.Get("Mcp-Protocol-Version") >= sessionlessRevision {
-			sessionless.ServeHTTP(w, r)
-			return
-		}
-		sessions.ServeHTTP(w, r)
-	}), heartbeat)
+	return withSSEHeartbeat(routeStreamableMCPHandlers(sessions, sessionless), heartbeat)
 }
 
 // newSessionHandler serves server to clients that initialize a session.
