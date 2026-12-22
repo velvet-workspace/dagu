@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -292,6 +292,16 @@ func TestRunHumanTaskCompleteKeepsCompletionWhenEnqueueFails(t *testing.T) {
 	assert.True(t, humantask.ResumePending(fixture.status))
 	assert.Equal(t, "2026-07-20T01:00:00Z", fixture.status.FinishedAt)
 	assert.Empty(t, fixture.errorOutput.String())
+}
+
+// A command stopped mid-resume keeps the DAG-run locked until the lock
+// expires, so a repeat that times out on it must say to wait first.
+func TestRunHumanTaskCompleteTimeoutSaysToWait(t *testing.T) {
+	fixture := newHumanTaskCompleteFixture(t, nil, false)
+	fixture.queue.enqueueErrors = []error{context.DeadlineExceeded}
+	err := runHumanTaskCompleteWith(fixture.ctx, []string{"human-task-test"}, fixture.deps())
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.ErrorContains(t, err, "; wait 30 seconds, then run the same completion command again to retry")
 }
 
 func TestRunHumanTaskCompleteContinuesWhenOSUserLookupFails(t *testing.T) {

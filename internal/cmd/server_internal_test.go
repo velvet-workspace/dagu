@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -111,10 +111,12 @@ func TestStopLocalAgentSessionCleanupHonorsShutdownContext(t *testing.T) {
 		result <- stopLocalAgentSessionCleanup(ctx, func() {}, done, nil)
 	}()
 
+	// The bound only ends a cleanup that ignores the context; a loaded
+	// runner can take far longer than a few milliseconds to run the call.
 	select {
 	case err := <-result:
 		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(100 * time.Millisecond):
+	case <-time.After(10 * time.Second):
 		close(done)
 		<-result
 		t.Fatal("agent session cleanup did not honor the shutdown context")
@@ -134,7 +136,7 @@ func TestStartCloudReport(t *testing.T) {
 	for _, level := range []config.ReportLevel{"", config.ReportOff, config.ReportHealth, config.ReportRuns} {
 		t.Run("level "+string(level), func(t *testing.T) {
 			ctx := newContext(level)
-			reporter := startCloudReport(ctx, newCloudReportMonitoring(ctx), newCloudAccess(ctx), resource.NewService(ctx.Config), cloudreport.Audit{})
+			reporter := startCloudReport(ctx, newCloudReportMonitoring(ctx), newCloudAccess(ctx), resource.NewService(ctx.Config), cloudreport.Audit{}, nil)
 			require.NotNil(t, reporter)
 			reporter.Stop()
 		})
@@ -146,7 +148,7 @@ func TestStartCloudReport(t *testing.T) {
 		monitoring := newCloudReportMonitoring(ctx)
 		require.Nil(t, monitoring)
 		require.Nil(t, newCloudAccess(ctx))
-		require.Nil(t, startCloudReport(ctx, monitoring, nil, nil, cloudreport.Audit{}))
+		require.Nil(t, startCloudReport(ctx, monitoring, nil, nil, cloudreport.Audit{}, nil))
 	})
 }
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -22,6 +22,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/pagination"
 	"github.com/dagucloud/dagu/v2/internal/persis"
+	"github.com/dagucloud/dagu/v2/internal/project"
 	"github.com/dagucloud/dagu/v2/internal/workspace"
 )
 
@@ -63,7 +64,7 @@ var activityBlockedReasons = map[string]api.DAGRunActivityQueueBlockedReason{
 // activityQueueScan bounds the runs read to describe queues: a few queued
 // entries per queue, so the budget reaches many queues, and a fixed number of
 // running runs. Deeper backlogs and busier queues are reported as lower
-// bounds. Declared as a var so tests can lower it.
+// bounds.
 var activityQueueScan = queueScan{total: 200, perQueue: 5, running: 200}
 
 // GetDAGRunActivity returns one page of the DAG-runs of a time window.
@@ -239,12 +240,16 @@ func (a *API) readDAGRunActivity(ctx context.Context, query activityQuery) (api.
 	for _, name := range excluded {
 		query.excludedDAGs[name] = struct{}{}
 	}
+	pageLimit := a.activityPageLimit
+	if pageLimit <= 0 {
+		pageLimit = activityPageSize
+	}
 	page, err := a.dagRunRepository.ListStatusesPage(ctx, persis.DAGRunListOptions{
 		From:            persis.NewUTC(query.from),
 		To:              persis.NewUTC(query.to),
 		Labels:          query.labels,
 		WorkspaceFilter: query.workspaceFilter,
-		Limit:           activityPageSize,
+		Limit:           pageLimit,
 		Cursor:          query.cursor,
 		ExcludeDAGNames: excluded,
 	})
@@ -296,12 +301,16 @@ func (a *API) readDAGRunActivity(ctx context.Context, query activityQuery) (api.
 // list empty rather than failing the whole summary.
 func (a *API) activityQueues(ctx context.Context, query activityQuery) []api.DAGRunActivityQueue {
 	queues := []api.DAGRunActivityQueue{}
-	scan := activityQueueScan
+	scan := a.activityQueueBounds
+	if scan.total == 0 {
+		scan = activityQueueScan
+	}
 	labelFilters := query.labelFilters
+	serviceRun := a.serviceDAGRunCheck(ctx, query)
 	scan.matches = func(summary api.DAGRunSummary) bool {
 		// A service DAG restarts all the time, so its queue would flip
 		// between a run and a wait. Its lane shows it instead.
-		if query.skips(summary.Name) {
+		if serviceRun(summary) {
 			return false
 		}
 		labels := ir.NewLabels(valueOf(summary.Labels))
@@ -358,11 +367,59 @@ func (a *API) activityQueues(ctx context.Context, query activityQuery) []api.DAG
 	return queues[:min(len(queues), activityQueueLimit)]
 }
 
+// serviceDAGRunCheck returns a check of whether the query leaves a run out
+// as a run of a service DAG. A queue that every project shares lists runs of
+// other projects, each a service DAG's run by the service DAGs of its own
+// project, which the check reads on first use.
+func (a *API) serviceDAGRunCheck(ctx context.Context, query activityQuery) func(api.DAGRunSummary) bool {
+	if !query.excludeServiceDAGRuns {
+		return func(api.DAGRunSummary) bool { return false }
+	}
+	own := project.DefaultName
+	if access, ok := projectScopeFrom(ctx); ok {
+		own = access.Project.Name
+	}
+	excluded := map[string]map[string]struct{}{own: query.excludedDAGs}
+	return func(summary api.DAGRunSummary) bool {
+		name := own
+		if summary.Project != nil {
+			name = *summary.Project
+		}
+		dags, ok := excluded[name]
+		if !ok {
+			dags = a.projectServiceDAGs(ctx, name)
+			excluded[name] = dags
+		}
+		_, ok = dags[summary.Name]
+		return ok
+	}
+}
+
+// projectServiceDAGs returns the service DAGs of the project called name, or
+// none when the project cannot be read or has saved no DAG listing: building
+// one would read every DAG file of another project for one activity read.
+func (a *API) projectServiceDAGs(ctx context.Context, name string) map[string]struct{} {
+	access, err := a.projectAccessFor(ctx, name)
+	if err != nil {
+		return nil
+	}
+	target, ok := a.projectAPIs(access.Project)
+	if !ok {
+		return nil
+	}
+	names, _ := target.dagRepository.SavedServiceDAGNames()
+	dags := make(map[string]struct{}, len(names))
+	for _, dag := range names {
+		dags[dag] = struct{}{}
+	}
+	return dags
+}
+
 // activityDiskUsedPercent returns how full the data directory's disk is when
 // it is nearly full and the caller may view system status. Whole percents
 // keep the live payload unchanged while usage creeps.
 func (a *API) activityDiskUsedPercent(ctx context.Context) *int {
-	if a.resourceService == nil || a.requireDeveloperOrAbove(ctx) != nil {
+	if a.resourceService == nil || a.requireDeveloperInScope(ctx) != nil {
 		return nil
 	}
 	used, ok := a.resourceService.DiskUsedPercent()
@@ -484,6 +541,10 @@ func (a *API) activeRuns(ctx context.Context, query activityQuery, pageRuns, lat
 		alive, err := a.procRepository.ListAllAlive(ctx)
 		if err == nil {
 			labelFilters := query.labelFilters
+			readLimit := a.activityLiveReads
+			if readLimit <= 0 {
+				readLimit = activityLiveRunReads
+			}
 			reads := 0
 		groups:
 			for _, group := range slices.Sorted(maps.Keys(alive)) {
@@ -492,7 +553,7 @@ func (a *API) activeRuns(ctx context.Context, query activityQuery, pageRuns, lat
 					if _, ok := seen[ref]; ok || query.skips(ref.Name) {
 						continue
 					}
-					if reads == activityLiveRunReads {
+					if reads == readLimit {
 						break groups
 					}
 					reads++

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime
@@ -20,6 +20,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
 	cmnvalue "github.com/dagucloud/dagu/v2/internal/cmn/value"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
 )
 
 // Data is a thread-safe wrapper around NodeData.
@@ -73,15 +74,23 @@ type NodeState struct {
 	// SkippedByNodeList marks a step with nodes that the run's node list
 	// left with no node. It does not block downstream steps either.
 	SkippedByNodeList bool
+	// NotRoutedBy names the routers that did not route the skipped step
+	// (Spec 040).
+	NotRoutedBy []string
 	// RetryNodeRunsDir is the directory of the node run records whose nodes
 	// a retry of a step with nodes keeps.
 	RetryNodeRunsDir string
 	// Error is the error that the executor encountered.
 	Error error
+	// Unsettled records that Error came from an attempt that may have changed
+	// something outside Dagu without confirming it.
+	Unsettled bool
 	// PreconditionResults records the latest precondition evaluation.
 	PreconditionResults []ir.ConditionResult
 	// StatusDetails tracks independently executed items within the node.
 	StatusDetails []ir.NodeStatusDetail
+	// ToolProgress is the live tool state of an A2A-triggered ACP step.
+	ToolProgress []ir.ToolProgress
 	// Build explains the materialization decision for this node.
 	Build *ir.BuildExecution
 	// ExitCode is the exit code that the command exited with.
@@ -121,6 +130,9 @@ type NodeState struct {
 	// ToolDefinitions stores the tool definitions that were available to the LLM during execution.
 	// This provides visibility into what tools/functions the LLM could call.
 	ToolDefinitions []ir.ToolDefinition
+	// SkillDefinitions stores the skills that the effective catalog offered to
+	// the LLM.
+	SkillDefinitions []ir.SkillDefinition
 	// AgentSession stores managed coding-agent state across suspended attempts.
 	AgentSession *ir.AgentSession
 	// ModelUsage is what the step's calls to models used, over every attempt
@@ -131,6 +143,14 @@ type NodeState struct {
 	// ConnectionCause names the connections that caused the failure of the
 	// sub-DAG runs of the step's latest attempt.
 	ConnectionCause []string
+	// MCPConnections are the connections of the step's mcp_servers in its
+	// latest attempt.
+	MCPConnections []ir.NodeMCPConnection
+	// MCPCalls counts the calls of the MCP gateway in the latest attempt.
+	MCPCalls int
+	// MCPRefused counts the calls of the latest attempt that the MCP gateway
+	// did not send to a server.
+	MCPRefused int
 	// ApprovalInputs stores key-value parameters provided during approval.
 	// These are available as environment variables in subsequent steps.
 	ApprovalInputs map[string]string
@@ -157,6 +177,8 @@ type NodeState struct {
 	// PushBackPreviousStdout stores the stdout log path from the execution that
 	// was reset by the latest push-back.
 	PushBackPreviousStdout string
+	// Chat is the state of a chat step between its turns.
+	Chat *ir.NodeChat
 }
 
 // Parallel represents the evaluated parallel execution configuration for a node.
@@ -217,6 +239,7 @@ func (d *Data) ResetError() {
 	defer d.mu.Unlock()
 
 	d.inner.State.Error = nil
+	d.inner.State.Unsettled = false
 	d.inner.State.ExitCode = 0
 }
 
@@ -308,6 +331,14 @@ func (d *Data) SetStatusDetails(details []ir.NodeStatusDetail) {
 	defer d.mu.Unlock()
 
 	d.inner.State.StatusDetails = append([]ir.NodeStatusDetail(nil), details...)
+}
+
+// SetToolProgress replaces the live tool snapshots of the step.
+func (d *Data) SetToolProgress(tools []ir.ToolProgress) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.inner.State.ToolProgress = slices.Clone(tools)
 }
 
 // setExecutionStart records where the latest execution's output begins in
@@ -649,6 +680,11 @@ func (d *Data) SetError(err error) {
 	defer d.mu.Unlock()
 
 	d.inner.State.Error = err
+	if err == nil {
+		d.inner.State.Unsettled = false
+	} else if executor.IsUnsettled(err) {
+		d.inner.State.Unsettled = true
+	}
 }
 
 // MatchExitCode reports whether the last attempt exited with one of exitCodes.
@@ -837,6 +873,18 @@ func (d *Data) SetSkippedByNodeList(skipped bool) {
 	d.inner.State.SkippedByNodeList = skipped
 }
 
+// markNotRouted skips the step as one that routers did not route. It sets
+// the status, the routers, and the error together, so a reader that sees the
+// step skipped also sees why.
+func (d *Data) markNotRouted(routers []string) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.inner.State.Status = ir.NodeSkipped
+	d.inner.State.NotRoutedBy = slices.Clone(routers)
+	d.inner.State.Error = &notRoutedError{routers: slices.Clone(routers)}
+}
+
 func (d *Data) IsRepeated() bool {
 	d.mu.RLock()
 	defer d.mu.RUnlock()
@@ -902,8 +950,26 @@ func (d *Data) clearStateForRetry(s ir.Step) {
 		PushBackPreviousStdout: previous.PushBackPreviousStdout,
 		ModelUsage:             previous.ModelUsage,
 		RetryNodeRunsDir:       nodeRunsToRetry(d.inner.Step, previous),
+		Chat:                   chatToRetry(previous.Chat),
 	}
 	d.inner.Step = s
+}
+
+// chatToRetry returns the chat state that a retry of a chat step keeps: the
+// message that its failed turn answered, which the retry answers again.
+func chatToRetry(chat *ir.NodeChat) *ir.NodeChat {
+	message := chat.PendingMessage()
+	if message == nil {
+		return nil
+	}
+	return &ir.NodeChat{Message: message}
+}
+
+// finishChatTurn records that a turn of a chat step answered its message.
+func (d *Data) finishChatTurn() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.Chat = nil
 }
 
 func (d *Data) MarkError(err error) {
@@ -911,6 +977,11 @@ func (d *Data) MarkError(err error) {
 	defer d.mu.Unlock()
 
 	d.inner.State.Error = err
+	if err == nil {
+		d.inner.State.Unsettled = false
+	} else if executor.IsUnsettled(err) {
+		d.inner.State.Unsettled = true
+	}
 	d.inner.State.Status = ir.NodeFailed
 }
 
@@ -949,6 +1020,20 @@ func (d *Data) GetToolDefinitions() []ir.ToolDefinition {
 	return d.inner.State.ToolDefinitions
 }
 
+// SetSkillDefinitions sets the skills that the effective catalog offered.
+func (d *Data) SetSkillDefinitions(skills []ir.SkillDefinition) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.SkillDefinitions = skills
+}
+
+// GetSkillDefinitions returns the skills that the effective catalog offered.
+func (d *Data) GetSkillDefinitions() []ir.SkillDefinition {
+	d.mu.RLock()
+	defer d.mu.RUnlock()
+	return d.inner.State.SkillDefinitions
+}
+
 // SetAgentSession stores managed coding-agent state on the node.
 func (d *Data) SetAgentSession(session *ir.AgentSession) {
 	d.mu.Lock()
@@ -983,6 +1068,15 @@ func (d *Data) SetConnectionCause(names []string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.inner.State.ConnectionCause = slices.Clone(names)
+}
+
+// SetMCPUse records how the step's attempt used the MCP gateway.
+func (d *Data) SetMCPUse(use mcpUse) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.MCPConnections = slices.Clone(use.connections)
+	d.inner.State.MCPCalls = use.calls
+	d.inner.State.MCPRefused = use.refused
 }
 
 // ModelUsage returns a detached copy of what the step's calls to models

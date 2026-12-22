@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package inventory_test
@@ -88,6 +88,19 @@ func TestDecodeRejectsUnknownFieldsAndTrailingData(t *testing.T) {
 	list, err := inventory.DecodeList([]byte(`[{"name": "a"}, {"name": "b"}]`))
 	require.NoError(t, err)
 	assert.Len(t, list, 2)
+}
+
+// A list of null would act as an empty list, so a git sync inventory file
+// of null would delete every inventory.
+func TestDecodeListRequiresArray(t *testing.T) {
+	t.Parallel()
+
+	_, err := inventory.DecodeList([]byte(`null`))
+	require.ErrorContains(t, err, "invalid inventory JSON: expected an array")
+
+	list, err := inventory.DecodeList([]byte(`[]`))
+	require.NoError(t, err)
+	assert.Empty(t, list)
 }
 
 // Each case breaks one rule of RFC 012 §Nodes, and the error names the

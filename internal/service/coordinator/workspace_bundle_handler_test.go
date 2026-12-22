@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package coordinator
@@ -133,6 +133,8 @@ func TestHasWorkspaceBundleRefreshesExpiration(t *testing.T) {
 }
 
 func TestWorkspaceBundleCleanupPreservesOutstandingTask(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	now := time.Now().UTC()
 	backend := testutil.NewMemoryBackend()
@@ -198,6 +200,8 @@ func TestWorkspaceBundleCleanupPreservesOutstandingTask(t *testing.T) {
 }
 
 func TestWorkspaceBundleCleanupFailsClosed(t *testing.T) {
+	t.Parallel()
+
 	ctx := t.Context()
 	now := time.Now().UTC()
 	bundleDir := t.TempDir()
@@ -223,6 +227,8 @@ func TestWorkspaceBundleCleanupFailsClosed(t *testing.T) {
 }
 
 func TestDispatchRejectsMissingWorkspaceBundle(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	handler := NewHandler(HandlerConfig{WorkspaceBundleDir: dir})
 	digest := workspaceBundleDigest([]byte("missing"))
@@ -251,6 +257,8 @@ func TestDispatchRejectsMissingWorkspaceBundle(t *testing.T) {
 }
 
 func TestDispatchPreservesBundleContextStatus(t *testing.T) {
+	t.Parallel()
+
 	data := []byte("workspace")
 	digest := workspaceBundleDigest(data)
 	handler := NewHandler(HandlerConfig{WorkspaceBundleDir: t.TempDir()})

@@ -17,7 +17,9 @@ import {
   TableRow,
 } from '@/components/ui/table';
 import { AppBarContext } from '@/contexts/AppBarContext';
-import { TOKEN_KEY, useAuth, useIsAdmin } from '@/contexts/AuthContext';
+import { useAuth, useIsAdmin } from '@/contexts/AuthContext';
+import { RoleBadge } from '@/components/project/RoleBadge';
+import { getSessionHeaders } from '@/lib/authHeaders';
 import { useConfig } from '@/contexts/ConfigContext';
 import { useHasFeature } from '@/hooks/useLicense';
 import dayjs from '@/lib/dayjs';
@@ -128,16 +130,13 @@ export default function UsersPage() {
     setResetPasswordUser(null);
     setDeletingUser(null);
     try {
-      const token = localStorage.getItem(TOKEN_KEY);
       const remoteNode = encodeURIComponent(
         appBarContext.selectedRemoteNode || 'local'
       );
       const response = await fetch(
         `${config.apiURL}/users?remoteNode=${remoteNode}`,
         {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
+          headers: getSessionHeaders(),
         }
       );
 
@@ -178,7 +177,6 @@ export default function UsersPage() {
     if (!deletingUser) return;
 
     try {
-      const token = localStorage.getItem(TOKEN_KEY);
       const remoteNode = encodeURIComponent(
         appBarContext.selectedRemoteNode || 'local'
       );
@@ -186,9 +184,7 @@ export default function UsersPage() {
         `${config.apiURL}/users/${deletingUser.id}?remoteNode=${remoteNode}`,
         {
           method: 'DELETE',
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
+          headers: getSessionHeaders(),
         }
       );
 
@@ -207,7 +203,6 @@ export default function UsersPage() {
 
   const handleToggleDisabled = async (user: User) => {
     try {
-      const token = localStorage.getItem(TOKEN_KEY);
       const remoteNode = encodeURIComponent(
         appBarContext.selectedRemoteNode || 'local'
       );
@@ -217,7 +212,7 @@ export default function UsersPage() {
           method: 'PATCH',
           headers: {
             'Content-Type': 'application/json',
-            Authorization: `Bearer ${token}`,
+            ...getSessionHeaders(),
           },
           body: JSON.stringify({ isDisabled: !user.isDisabled }),
         }
@@ -246,17 +241,15 @@ export default function UsersPage() {
             <I18nText text={'Manage user accounts and their roles'} />
           </p>
         </div>
-        {hasRbac && (
-          <Button
-            onClick={() => setShowCreateModal(true)}
-            size="sm"
-            variant="primary"
-            className="h-8"
-          >
-            <UserPlus className="h-4 w-4 mr-1.5" />
-            <I18nText text={'Add user'} />
-          </Button>
-        )}
+        <Button
+          onClick={() => setShowCreateModal(true)}
+          size="sm"
+          variant="primary"
+          className="h-8"
+        >
+          <UserPlus className="h-4 w-4 mr-1.5" />
+          <I18nText text={'Add user'} />
+        </Button>
       </div>
 
       {error && (
@@ -269,7 +262,7 @@ export default function UsersPage() {
         <div className="space-y-2">
           <LicenseFeaturePrompt feature="rbac" inline />
           <p className="text-xs text-muted-foreground">
-            <I18nText text="Password reset remains available to administrators." />
+            <I18nText text="Without a license, every user you add is an admin." />
           </p>
         </div>
       )}
@@ -339,9 +332,10 @@ export default function UsersPage() {
                     </div>
                   </TableCell>
                   <TableCell>
-                    <span className="text-xs px-1.5 py-0.5 rounded bg-muted text-muted-foreground capitalize">
-                      {user.role}
-                    </span>
+                    <RoleBadge
+                      role={user.role}
+                      workspaceAccess={user.workspaceAccess}
+                    />
                   </TableCell>
                   <TableCell className="text-sm text-muted-foreground">
                     <AuthProviderBadge
@@ -381,14 +375,10 @@ export default function UsersPage() {
                         </Button>
                       </DropdownMenuTrigger>
                       <DropdownMenuContent align="end">
-                        {hasRbac && (
-                          <DropdownMenuItem
-                            onClick={() => setEditingUser(user)}
-                          >
-                            <Pencil className="h-4 w-4 mr-2" />
-                            <I18nText text={'Edit'} />
-                          </DropdownMenuItem>
-                        )}
+                        <DropdownMenuItem onClick={() => setEditingUser(user)}>
+                          <Pencil className="h-4 w-4 mr-2" />
+                          <I18nText text={'Edit'} />
+                        </DropdownMenuItem>
                         {isAdmin && canUsePassword(user) && (
                           <DropdownMenuItem
                             onClick={() => setResetPasswordUser(user)}
@@ -397,7 +387,7 @@ export default function UsersPage() {
                             <I18nText text={'Reset password'} />
                           </DropdownMenuItem>
                         )}
-                        {hasRbac && isAdmin && user.id !== currentUser?.id && (
+                        {isAdmin && user.id !== currentUser?.id && (
                           <DropdownMenuItem
                             onClick={() => handleToggleDisabled(user)}
                           >
@@ -414,16 +404,14 @@ export default function UsersPage() {
                             )}
                           </DropdownMenuItem>
                         )}
-                        {hasRbac && (
-                          <DropdownMenuItem
-                            onClick={() => setDeletingUser(user)}
-                            className="text-destructive"
-                            disabled={user.id === currentUser?.id}
-                          >
-                            <Trash2 className="h-4 w-4 mr-2" />
-                            <I18nText text={'Delete'} />
-                          </DropdownMenuItem>
-                        )}
+                        <DropdownMenuItem
+                          onClick={() => setDeletingUser(user)}
+                          className="text-destructive"
+                          disabled={user.id === currentUser?.id}
+                        >
+                          <Trash2 className="h-4 w-4 mr-2" />
+                          <I18nText text={'Delete'} />
+                        </DropdownMenuItem>
                       </DropdownMenuContent>
                     </DropdownMenu>
                   </TableCell>

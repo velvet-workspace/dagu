@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime_test
@@ -68,6 +68,18 @@ func TestEffectiveLLMConfigPreservesAgentContextLimits(t *testing.T) {
 	assert.Equal(t, 100000, *got.MaxContextTokens)
 	assert.Equal(t, 8192, *got.ObservationMaxBytes)
 	assert.Equal(t, 2, *got.ObservationKeepRecent)
+}
+
+// Each model of a step keeps the tool limits of the step.
+func TestEffectiveLLMConfigKeepsToolLimits(t *testing.T) {
+	t.Parallel()
+
+	maxTools, resultMax := 3, 0
+	cfg := &ir.LLMConfig{MaxTools: &maxTools, ToolResultMaxBytes: &resultMax}
+
+	got := runtime.EffectiveLLMConfig(cfg, ir.ModelEntry{Provider: "openai", Name: "test"})
+	assert.Equal(t, &maxTools, got.MaxTools)
+	assert.Equal(t, &resultMax, got.ToolResultMaxBytes)
 }
 
 // A model entry's provider order replaces the shared one; an entry without

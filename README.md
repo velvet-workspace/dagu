@@ -1,6 +1,6 @@
 <div align="center">
   <a href="https://dagu.sh">
-    <img src="./assets/images/hero-logo.png" width="720" alt="Dagu: built for teams whose main work is not orchestration">
+    <img src="./assets/images/mascot.png" width="240" alt="Dagu mascot: a pixel-art hamster flying a rocket">
   </a>
   <p>
     <a href="https://docs.dagu.sh">Docs</a> ·
@@ -9,7 +9,7 @@
     <a href="https://docs.dagu.sh/writing-workflows/examples">Examples</a> ·
     <a href="https://dagu-demo-f5e33d0e.dagu.sh">Live demo</a>
     <code>(username/password: demouser)</code> ·
-    <a href="https://discord.gg/gpahPUjGRk">Discord</a>
+    <a href="https://github.com/dagucloud/dagu/discussions">Discussions</a>
   </p>
 </div>
 
@@ -23,14 +23,13 @@ Dagu turns existing scripts and runbooks into production workflows with scheduli
 
 - Single binary installation.
 - Self-contained: no external DBMS or message broker required.
-- Runs on Linux, macOS, and Windows.
+- Runs on Linux, macOS, and Windows, or as a desktop app (beta).
 - Declarative YAML format for defining DAGs.
 - Run existing shell commands, Docker containers, Kubernetes Jobs, and remote commands over SSH without modifications.
 - Compose reusable Sub-DAGs and run work in parallel with concurrency controls.
 - Schedule workflows with cron syntax, timezones, overlap policies, and catch-up windows.
 - Keep logs, run history, retries, notifications, and webhook triggers in one place.
 - Built-in MCP server for inspecting workflows and runs, maintaining Wiki pages, applying changes, and controlling runs.
-- Optional monitoring in Dagu Console: every server's runs and trends in one place, and an email when a workflow fails or a server stops reporting. Opt-in, outbound HTTPS only, metadata only.
 
 ## Quick Look
 
@@ -151,10 +150,20 @@ docker run --rm -v ~/.dagu:/var/lib/dagu -p 8080:8080 ghcr.io/dagucloud/dagu:lat
 ```sh
 helm repo add dagu https://dagucloud.github.io/dagu
 helm repo update
-helm install dagu dagu/dagu --set persistence.storageClass=<your-rwx-storage-class>
+helm install dagu dagu/dagu
 ```
 
-> Replace `<your-rwx-storage-class>` with a StorageClass that supports `ReadWriteMany`. See [charts/dagu/README.md](./charts/dagu/README.md) for chart configuration.
+> The default runs Dagu in one pod on a `ReadWriteOnce` volume from the cluster's default StorageClass. Distributed mode needs a `ReadWriteMany` StorageClass. See [charts/dagu/README.md](./charts/dagu/README.md) for chart configuration.
+
+**Dagu Desktop (beta):**
+
+Runs Dagu in the background on your computer, with its own window, a menu bar or tray icon, and automatic updates.
+
+- macOS 13 or later, Apple silicon and Intel: [DMG](https://dagu.sh/api/desktop-download/macos)
+- Windows: [x64 installer](https://dagu.sh/api/desktop-download/windows-x64), [arm64 installer](https://dagu.sh/api/desktop-download/windows-arm64)
+- Linux: [x86_64 AppImage](https://dagu.sh/api/desktop-download/linux-x64), [arm64 AppImage](https://dagu.sh/api/desktop-download/linux-arm64)
+
+The app can add the `dagu` command to your PATH. See the [Dagu Desktop guide](https://docs.dagu.sh/getting-started/installation/desktop) for setup and the `.deb` and `.rpm` packages.
 
 The script installers run a guided wizard that can add Dagu to your PATH, set it up as a background service, and create the initial admin account. The Windows installer can add Dagu to your PATH and run it as a Windows service. Homebrew, npm, Scoop, Docker, and Helm install without a wizard. See the [Installation documentation](https://docs.dagu.sh/getting-started/installation/) for all options.
 
@@ -183,6 +192,8 @@ dagu start-all --dags .
 ```
 
 Open http://localhost:8080. On first launch, create the admin account unless a script installer already created one.
+
+With Dagu Desktop, skip this step and open Dagu from the app.
 
 If an installer set Dagu up as a background service, it is already running (on port 8080 by default), so add workflows from the UI or put `hello.yaml` in its DAGs directory: the one the script installer printed, or `C:\ProgramData\Dagu\dags` for the Windows installer.
 
@@ -218,25 +229,6 @@ Dagu runs on one machine, on temporary workers your platform creates for each ru
 | **Single server** | `dagu start-all` runs the server, scheduler, and steps in one process on one machine. | Development, single-machine scheduled workloads, edge jobs, and internal automation. |
 | **Temporary workers** | Cloud Run Jobs, Kubernetes Jobs, or CI provision a worker per run that invokes the binary and is destroyed when the run ends. The server reads run state from a shared volume. | Ephemeral compute, capacity that falls to zero between jobs, and launchers you already operate. |
 | **Distributed workers** | Workers you keep running poll a coordinator over gRPC and are routed work by label. | Docker and private-network steps, warm toolchains, and multiple execution hosts. |
-
-### Licensing
-
-- **Community self-host:** No license key required. You operate the server, storage, upgrades, networking, and workers. One server can be [monitored in Dagu Console](#monitor-every-server-from-one-place) for free. Start with the [installation guide](https://docs.dagu.sh/getting-started/installation/).
-- **Self-host license:** Adds SSO, RBAC, audit logging, incident SaaS integration, and [monitoring in Dagu Console](#monitor-every-server-from-one-place) to Dagu. See [self-host licensing](https://dagu.sh/pricing#self-host).
-
-## Monitor Every Server from One Place
-
-Connect your Dagu servers to [Dagu Console](https://console.dagu.sh) and see all of them in one place: which servers report, what failed today, open alerts, and run and duration trends for each workflow. Alert emails go out when a workflow fails or recovers, and when a server stops reporting.
-
-<div align="center">
-  <img src="./assets/images/readme-console-overview.png" width="720" alt="Dagu Console Overview showing two of three servers reporting, failures today, open alerts including a server that stopped reporting, and the 7-day success rate.">
-</div>
-
-- **Opt-in:** a server reports nothing until an administrator turns monitoring on in **Settings**, or sets `cloud.report: runs`.
-- **Outbound only:** the server reports over HTTPS every 60 seconds, or every 5 minutes on the free tier. No inbound port and no VPN.
-- **Metadata only:** run status, timing, and failed step names. Logs, outputs, parameters, and secrets are never sent, and the server shows the exact JSON it last sent.
-
-Workflows keep running on your servers whether or not Dagu Console can be reached. Monitoring is in beta. It is free for one server on Dagu v2.19.2 or later, with lower limits; a Team or Pro plan, or a trial, covers every licensed server. See [Monitoring](https://docs.dagu.sh/overview/console-monitoring).
 
 ## Key Features
 
@@ -516,6 +508,35 @@ graph LR
 
 See the [Control Flow](https://docs.dagu.sh/writing-workflows/control-flow) documentation for dependencies, conditions, and repetition.
 
+### Branching
+
+`router.route` runs the steps listed for the value and skips the others.
+
+```yaml
+params:
+  - name: file
+    default: data.csv
+
+steps:
+  - id: route
+    action: router.route
+    with:
+      value: ${params.file}
+      routes:
+        "re:\\.csv$": [load_csv]
+        "re:\\.json$": [load_json]
+
+  - id: load_csv
+    action: log.write
+    with:
+      message: Loading ${params.file} as CSV.
+
+  - id: load_json
+    action: log.write
+    with:
+      message: Loading ${params.file} as JSON.
+```
+
 ### Reuse unchanged results
 
 Save this as `workflow.yaml`:
@@ -630,7 +651,7 @@ Dagu includes built-in actions that run within the Dagu process or on the select
 | `sftp.upload` / `sftp.download` | File transfer over SFTP |
 | `http.request` | HTTP requests with headers, auth, and request bodies |
 | `mcp.call` | Call a tool on a remote MCP server over Streamable HTTP |
-| `a2a.send` / `a2a.get_task` | Delegate a task to a remote A2A agent and read its state and artifacts |
+| `a2a.send` / `a2a.get_task` | Delegate a task to a remote A2A agent and read its state and artifacts ([Dagu-to-Dagu example](./examples/a2a-agent/README.md)) |
 | `chat.completion` | Run an LLM chat completion step |
 | `harness.run` | Run external coding-agent CLIs such as Claude Code, Codex, Gemini CLI, Cursor, and DeepSeek Harness, or [managed OpenCode sessions](./skills/dagu/references/harnesses.md#managed-opencode-sessions) |
 | `browser.extract` / `browser.run` | Automate websites in a local Chrome with natural-language actions, structured extraction, and human input |
@@ -739,6 +760,8 @@ When using `builtin` auth, five roles control access:
 | `viewer` | Read-only access |
 
 API keys can be created with independent role assignments. Audit logging tracks all actions.
+
+Published A2A agents (`a2a.enabled`, [Spec 111](./specs/111-a2a-agents.md)) are served at `public_url` + `/a2a/agents/{id}`. They accept only built-in API keys that allow the `a2a` surface (other authentication modes answer 401), which is not part of a key's default surfaces. Select it when creating the key; REST and MCP keys do not reach `/a2a/agents/{id}`.
 
 ### TLS and Secrets
 
@@ -868,7 +891,7 @@ See the [distributed execution documentation](https://docs.dagu.sh/server-admin/
 | `dagu dry <dag>` | Dry run: show what would execute |
 | `dagu status <dag>` | Show DAG run status |
 | `dagu history <dag>` | Show execution history |
-| `dagu validate <dag>` | Validate DAG YAML |
+| `dagu validate <dag>` | Validate DAG YAML; a path in `DAGU_A2A_DIR` validates A2A publishing files (`dagu validate dags/a2a`) |
 | `dagu enqueue <dag>` | Add DAG to the execution queue |
 | `dagu dequeue <queue-name> [--dag-run=<dag>:<run-id>]` | Remove a DAG-run from the queue |
 | `dagu cleanup <dag>` | Clean up old run data |
@@ -895,7 +918,7 @@ The table lists the most common commands. The binary ships 36 in total, includin
 | `DAGU_CORS_ALLOWED_ORIGINS` | - | Comma-separated list of allowed CORS origins (e.g. `https://app.example.com`). When unset, cross-origin browser access is disabled. Exact origins enable credentials. An explicit `*` allows every origin without credentials and emits a security warning. |
 | `DAGU_IP_ACCESS_ALLOWED_IPS` | - | Comma-separated IPv4/IPv6 addresses and CIDR ranges allowed to access the HTTP server. Empty disables filtering. |
 | `DAGU_IP_ACCESS_TRUSTED_PROXIES` | - | Comma-separated proxy addresses and CIDR ranges permitted to supply forwarded client IP headers. |
-| `DAGU_PUBLIC_URL` | - | External Web UI URL used in generated links, including notification and incident DAG-run links |
+| `DAGU_PUBLIC_URL` | - | External Web UI URL, base path included, used in generated links, including notification and incident DAG-run links and A2A agent URLs |
 | `DAGU_SERVER_METRICS` | `private` | Metrics endpoint access: `private` or `public` |
 | `DAGU_TERMINAL_ENABLED` | `false` | Enable the web-based terminal |
 | `DAGU_DEFAULT_SHELL` | `$SHELL`, then `sh` | Default shell for command steps |
@@ -930,6 +953,9 @@ Proxy authentication (`auth.proxy`) accepts identity headers only from
 | `DAGU_DAG_DISCOVERY_RECURSIVE` | `false` | Discover DAGs in subdirectories |
 | `DAGU_DAG_DISCOVERY_SYMLINKS` | `false` | Include recursive file symlinks and allow external targets |
 | `DAGU_DAG_DISCOVERY_SKIP_DIRECTORIES` | - | Comma-separated directories directly under the DAGs directory that recursive discovery skips |
+| `DAGU_A2A_DIR` | `<dags_dir>/a2a` | A2A publishing files (`<agent-id>.yaml`, RFC 023). Reserved: DAG discovery skips it, so a DAG folder named `a2a` must move or this must point elsewhere. In a project's DAG directory, the `a2a` folder is always reserved, whatever this is set to |
+| `DAGU_A2A_ENABLED` | `false` | Serves the published A2A agents ([Spec 111](./specs/111-a2a-agents.md)). Requires `public_url`, checked when the full configuration loads (the server and the CLI commands that load it, not the scheduler, worker, or coordinator). Only built-in API-key authentication with the `a2a` surface is accepted; other authentication modes answer 401 |
+| `DAGU_A2A_MAX_WAIT` | `30s` | Longest wait of a blocking A2A `SendMessage`; a task still running then is returned as it is (a documented A2A deviation) and the client polls `GetTask` |
 | `DAGU_LOG_DIR` | `~/.local/share/dagu/logs` | Log files |
 | `DAGU_DATA_DIR` | `~/.local/share/dagu/data` | Application state |
 | `DAGU_SUSPEND_FLAGS_DIR` | `{DAGU_DATA_DIR}/suspend` | DAG suspension flags |
@@ -1019,12 +1045,27 @@ OIDC variables: `DAGU_AUTH_OIDC_CLIENT_ID`, `DAGU_AUTH_OIDC_CLIENT_SECRET`, `DAG
 
 The auth, remote node, Git sync and Vault secrets can also be read from files, such as mounted Kubernetes or Docker secrets. Each of those secret keys has a `_file` key, and each of those secret variables a `_FILE` variable, that names the file: `DAGU_AUTH_BASIC_PASSWORD_FILE`, `DAGU_AUTH_TOKEN_SECRET_FILE`, `DAGU_AUTH_BUILTIN_INITIAL_ADMIN_PASSWORD_FILE`, `DAGU_AUTH_OIDC_CLIENT_SECRET_FILE`, `DAGU_GITSYNC_AUTH_TOKEN_FILE`, `DAGU_GITSYNC_AUTH_SSH_PASSPHRASE_FILE`, and `DAGU_SECRETS_VAULT_TOKEN_FILE`; `remote_nodes` entries take `basic_auth_password_file` and `auth_token_file`. Dagu reads the file at startup, not when it uses the secret, and removes the trailing line ends. Setting a non-empty secret and its `_file` form together, or naming a file that cannot be read or is empty, stops the startup. `tunnel.tailscale.auth_key` and `license.key` have no `_file` form.
 
+Service accounts can also be declared in the configuration file, with keys from mounted secret files, so a deployment creates them without an administrative login. This has no environment variable form:
+
+```yaml
+auth:
+  builtin:
+    service_accounts:
+      - name: orqlet-a2a
+        description: Orqlet A2A client  # optional
+        role: operator                  # in every workspace and project
+        allowed_surfaces: [a2a]
+        api_key_file: /run/secrets/orqlet_a2a_key
+```
+
+Each file holds one complete key, such as the output of `echo "dagu_$(openssl rand -hex 32)"`, and is read like the secret files above. Each start makes these accounts match the list: it creates missing ones, applies changed entries, replaces a key whose file holds a new one, and deletes accounts whose entry is gone. The UI and API can only disable and enable them. An entry whose name belongs to an account created in the UI, or whose key is already stored, stops the startup. Every server sharing a data directory needs the same list; a running server accepts a key that another server stored only after it restarts.
+
 ### Scheduler
 
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `DAGU_SCHEDULER_PORT` | `8090` | Health check port |
-| `DAGU_SCHEDULER_ZOMBIE_DETECTION_INTERVAL` | `45s` | Zombie run detection interval (`0` to disable) |
+| `DAGU_SCHEDULER_ZOMBIE_DETECTION_INTERVAL` | `45s` | Zombie run detection interval (`0` disables the scheduler's check; the coordinator then uses `45s`) |
 | `DAGU_SCHEDULER_LOCK_STALE_THRESHOLD` | `30s` | HA lock stale threshold |
 | `DAGU_QUEUE_ENABLED` | `true` | Enable queue system |
 | `DAGU_SIGNAL_PROPAGATION` | `false` | Forward shutdown signals (`SIGINT`/`SIGTERM`) received by the server or scheduler to the process groups of running DAG-run subprocesses it launched |
@@ -1056,7 +1097,7 @@ The auth, remote node, Git sync and Vault secrets can also be read from files, s
 
 ### Git Sync
 
-Git Sync copies Git-tracked supporting files into the DAGs directory. Workflow and Wiki files retain their existing handling, and each `calendars/<name>.yaml` file syncs with `paths.calendars_dir` as a calendar, including one synced as a DAG before (deeper paths and other extensions keep their handling); supporting file IDs include their extension and preserve the executable bit. On Windows, Git Sync retains the repository mode when publishing because local execute-bit changes cannot be detected.
+Git Sync copies Git-tracked supporting files into the DAGs directory. Workflow and Wiki files retain their existing handling, and each `calendars/<name>.yaml` file syncs with `paths.calendars_dir` as a calendar, including one synced as a DAG before (deeper paths and other extensions keep their handling), and each `a2a/<agent-id>.yaml` file syncs with `paths.a2a_dir` as an A2A publishing file, never as a DAG, whatever `paths.a2a_dir` is set to, so a DAG kept directly in the repository's `a2a/` folder, as `.yaml` or `.yml`, must be renamed there before upgrading; supporting file IDs include their extension and preserve the executable bit. On Windows, Git Sync retains the repository mode when publishing because local execute-bit changes cannot be detected.
 
 | Variable | Default | Description |
 |----------|---------|-------------|
@@ -1110,11 +1151,30 @@ fmt.Println(status.Status)
 
 The embedded API is experimental and may change. See the [embedded API documentation](https://docs.dagu.sh/embedding/go-api) and [examples/embedded](./examples/embedded).
 
+## Licensing
+
+- **Community self-host:** No license key required. You operate the server, storage, upgrades, networking, and workers. One server can be [monitored in Dagu Console](#monitor-every-server-from-one-place) for free. Start with the [installation guide](https://docs.dagu.sh/getting-started/installation/).
+- **Self-host license:** Adds SSO, RBAC, audit logging, incident SaaS integration, and [monitoring in Dagu Console](#monitor-every-server-from-one-place) to Dagu. See [self-host licensing](https://dagu.sh/pricing#self-host).
+
+## Monitor Every Server from One Place
+
+Connect your Dagu servers to [Dagu Console](https://console.dagu.sh) and see all of them in one place: which servers report, what failed today, open alerts, and run and duration trends for each workflow. Alert emails go out when a workflow fails or recovers, and when a server stops reporting.
+
+<div align="center">
+  <img src="./assets/images/readme-console-overview.png" width="720" alt="Dagu Console Overview showing two of three servers reporting, failures today, open alerts including a server that stopped reporting, and the 7-day success rate.">
+</div>
+
+- **Opt-in:** a server reports nothing until an administrator turns monitoring on in **Settings**, or sets `cloud.report: runs`.
+- **Outbound only:** the server reports over HTTPS every 60 seconds, or every 5 minutes on the free tier. No inbound port and no VPN.
+- **Metadata only:** run status, timing, and failed step names. Logs, outputs, parameters, and secrets are never sent, and the server shows the exact JSON it last sent.
+
+Workflows keep running on your servers whether or not Dagu Console can be reached. Monitoring is in beta. It is free for one server on Dagu v2.19.2 or later, with lower limits; a Team or Pro plan, or a trial, covers every licensed server. See [Monitoring](https://docs.dagu.sh/overview/console-monitoring).
+
 ## Community
 
-- [Discord](https://discord.gg/gpahPUjGRk): Questions and discussion
+- [Discussions](https://github.com/dagucloud/dagu/discussions): Questions, ideas, and what you run on Dagu
 - [GitHub Issues](https://github.com/dagucloud/dagu/issues): Bug reports and feature requests
-- [X](https://x.com/dagucockpit)
+- [X](https://x.com/dagu_sh)
 
 ## Development
 
@@ -1172,7 +1232,9 @@ code standards.
 
 ## Contributing
 
-Contributions of all kinds are welcome. See the [Contribution Guide](./CONTRIBUTING.md) for details.
+Dagu is maintained by Yota Hamada ([@yohamta0](https://github.com/yohamta0)) and [contributors](https://github.com/dagucloud/dagu/graphs/contributors). Contributions of all kinds are welcome. See the [Contribution Guide](./CONTRIBUTING.md) for details.
+
+Special thanks to Ghansham ([@ghansham](https://github.com/ghansham)) and Kriyanshi ([@kriyanshii](https://github.com/kriyanshii)) of the Space Applications Centre, ISRO, and to Arky ([@arky](https://github.com/arky)), [@SCcagg5](https://github.com/SCcagg5), and Tom Brandenburg ([@tbrandenburg](https://github.com/tbrandenburg)). The [Credits](https://docs.dagu.sh/overview/credits) page lists who built what.
 
 <a href="https://github.com/dagucloud/dagu/graphs/contributors">
   <img src="https://contrib.rocks/image?repo=dagucloud/dagu" />
@@ -1180,4 +1242,4 @@ Contributions of all kinds are welcome. See the [Contribution Guide](./CONTRIBUT
 
 ## License
 
-GNU GPLv3: See [LICENSE](./LICENSE). See [LICENSING.md](./LICENSING.md) for embedded API and commercial embedding notes.
+GNU GPLv3 or later: See [LICENSE](./LICENSE). [LICENSING.md](./LICENSING.md) covers the MIT-licensed API specification, schemas, and examples, the embedded Go API, and dependency licenses.

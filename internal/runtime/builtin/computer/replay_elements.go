@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package computer
@@ -173,7 +173,7 @@ func elementTurn(turn recordedTurn) bool {
 
 // describeRecorded summarizes a recorded action replayed on its element.
 func describeRecorded(rec recordedAction, at image.Point) string {
-	switch rec.Action.Kind {
+	switch rec.Action.Kind { //nolint:exhaustive // Every other recorded kind acts at a point on its element.
 	case computeruse.KindType:
 		return fmt.Sprintf("type %q into %s", rec.Action.Text, rec.Element.describe())
 	case computeruse.KindKey, computeruse.KindHoldKey:
@@ -227,7 +227,7 @@ func (r *run) awaitChecked(ctx context.Context, els desktop.Elements, rec record
 		if !time.Now().Before(deadline) {
 			return reason, nil
 		}
-		if err := sleep(ctx, min(exactPollInterval, time.Until(deadline))); err != nil {
+		if err := sleep(ctx, min(r.exec.pacing.exactPoll, time.Until(deadline))); err != nil {
 			return "", err
 		}
 	}
@@ -434,7 +434,7 @@ func (r *run) resolveElement(ctx context.Context, index int, els desktop.Element
 		if !time.Now().Before(deadline) {
 			return desktop.Element{}, reason, nil
 		}
-		if err := r.pollSleep(ctx, min(exactPollInterval, time.Until(deadline))); err != nil {
+		if err := r.pollSleep(ctx, min(r.exec.pacing.exactPoll, time.Until(deadline))); err != nil {
 			return desktop.Element{}, "", err
 		}
 	}
@@ -472,7 +472,7 @@ func (r *run) bringForward(ctx context.Context, index int, app, title string) {
 		return
 	}
 	logAction(r.timeline, index, fmt.Sprintf("bringing %q to the front", target.Title))
-	_ = sleep(ctx, foregroundSettle)
+	_ = sleep(ctx, r.exec.pacing.foreground)
 }
 
 // recordedWindow chooses the window bringForward raises, or returns nil
@@ -638,11 +638,22 @@ func (r *run) recordedApp(rec recordedAction) string {
 // pattern refused before it acted sent nothing, so a person's input just
 // before it still counts, as does any a step without the desktop meets: its
 // patterns send no keys, and the input is a person's that the step's next
-// input must make way for.
+// input must make way for. A pattern that failed once the element may have
+// acted leaves the operation unsettled, unless it only opens a control,
+// which changes nothing a second time would change again. An operation
+// that ended first sent the element nothing: the reader waits for a still
+// window under the operation's context before it has the element act.
 func (r *run) applyPattern(els desktop.Elements, e desktop.Element, pattern desktop.Pattern, value string) error {
 	err := els.Apply(e, pattern, value)
 	if r.lease != nil && (err == nil || !desktop.Refused(err)) {
 		r.driver.AssumeInputSent(time.Now())
+	}
+	if err == nil || !desktop.Refused(err) {
+		r.acted = true
+	}
+	ended := errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
+	if err != nil && !desktop.Refused(err) && !ended && pattern != desktop.PatternExpand {
+		r.unsettled = describeElement(e)
 	}
 	return err
 }
@@ -692,8 +703,10 @@ func directReason(err error) string {
 // disabled or gone is looked at again within findWithin, as a missing one
 // is, since the application may still be getting ready. A step that does
 // not hold the desktop gets desktop.ErrForeground for an element whose
-// pattern brings its window forward.
-func (r *run) direct(ctx context.Context, index, position, total int, els desktop.Elements, rec recordedAction, found desktop.Element, findWithin time.Duration) (bool, string, error) {
+// pattern brings its window forward. An action the element may have
+// performed without saying so, as when the application does not answer in
+// time, is noted in outcome as unsure.
+func (r *run) direct(ctx context.Context, index, position, total int, els desktop.Elements, rec recordedAction, found desktop.Element, findWithin time.Duration, outcome *replayOutcome) (bool, string, error) {
 	pattern, ok := directInput(rec)
 	if !ok {
 		if plainClick(rec.Action) && rec.Element.Selector.Role == desktop.RoleTextField {
@@ -765,7 +778,7 @@ func (r *run) direct(ctx context.Context, index, position, total int, els deskto
 				if !time.Now().Before(deadline) {
 					return false, fmt.Sprintf("%s could not be %s within %s at turn %d of %d: %s", rec.Element.describe(), patternVerbs[pattern], findWithin, position+1, total, directReason(err)), nil
 				}
-				if err := sleep(ctx, min(exactPollInterval, time.Until(deadline))); err != nil {
+				if err := sleep(ctx, min(r.exec.pacing.exactPoll, time.Until(deadline))); err != nil {
 					return false, "", err
 				}
 				again, reason, err := r.resolveElement(ctx, index, els, *rec.Element, 0)
@@ -778,6 +791,9 @@ func (r *run) direct(ctx context.Context, index, position, total int, els deskto
 				}
 			}
 		default:
+			if !desktop.Refused(err) {
+				outcome.unsure = &rec
+			}
 			return false, fmt.Sprintf("%s could not be %s at turn %d of %d: %v", rec.Element.describe(), patternVerbs[pattern], position+1, total, err), nil
 		}
 	}
@@ -833,9 +849,12 @@ func (r *run) replayByElement(ctx context.Context, index, position, total int, t
 				return fmt.Sprintf("%s at turn %d of %d: %s", rec.Element.describe(), position+1, total, why), nil
 			}
 			if action.Kind == computeruse.KindChoose {
-				reason, err := r.choose(ctx, index, els, found, r.substitute(action.Text))
+				reason, unsure, err := r.choose(ctx, index, els, found, r.substitute(action.Text))
 				if err != nil {
 					return "", err
+				}
+				if unsure {
+					outcome.unsure = &rec
 				}
 				if reason != "" {
 					return fmt.Sprintf("%s at turn %d of %d: %s", rec.Element.describe(), position+1, total, reason), nil
@@ -855,7 +874,7 @@ func (r *run) replayByElement(ctx context.Context, index, position, total int, t
 				}
 			}
 			if (direct || rec.Invoked || choosesOption(found)) && i != onScreen {
-				done, reason, err := r.direct(ctx, index, position, total, els, rec, found, findWithin)
+				done, reason, err := r.direct(ctx, index, position, total, els, rec, found, findWithin, outcome)
 				// An element whose pattern brings its window forward performs it
 				// once the step holds the desktop, from a fresh look.
 				if errors.Is(err, desktop.ErrForeground) {
@@ -889,7 +908,7 @@ func (r *run) replayByElement(ctx context.Context, index, position, total int, t
 				}
 			}
 			var at image.Point
-			switch action.Kind {
+			switch action.Kind { //nolint:exhaustive // Every other recorded kind acts at a point on its element.
 			case computeruse.KindType, computeruse.KindKey, computeruse.KindHoldKey:
 				if err := els.Focus(found); err != nil {
 					return fmt.Sprintf("%s could not take the focus at turn %d of %d: %v", rec.Element.describe(), position+1, total, err), nil
@@ -1010,7 +1029,7 @@ func (r *run) awaitLandmarks(ctx context.Context, index int, els desktop.Element
 		if !time.Now().Before(deadline) {
 			return reason, nil
 		}
-		if err := r.pollSleep(ctx, min(exactPollInterval, time.Until(deadline))); err != nil {
+		if err := r.pollSleep(ctx, min(r.exec.pacing.exactPoll, time.Until(deadline))); err != nil {
 			return "", err
 		}
 	}

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package frontend
@@ -51,6 +51,7 @@ func oauthCallbackHandler(engine *connect.Engine) http.HandlerFunc {
 		err := engine.Callback(r.Context(), connect.CallbackParams{
 			State:            q.Get("state"),
 			Code:             q.Get("code"),
+			Iss:              q.Get("iss"),
 			Error:            q.Get("error"),
 			ErrorDescription: q.Get("error_description"),
 		})
@@ -78,5 +79,27 @@ func oauthCallbackHandler(engine *connect.Engine) http.HandlerFunc {
 		h.Set("Content-Security-Policy", oauthCallbackCSP)
 		w.WriteHeader(status)
 		_ = oauthCallbackPage.Execute(w, message)
+	}
+}
+
+// clientMetadataMaxAge lets an authorization server cache the Client ID
+// Metadata Document, which changes only with the public URL.
+const clientMetadataMaxAge = "public, max-age=3600"
+
+// clientMetadataHandler serves the server's Client ID Metadata Document,
+// the client ID of its cimd apps. It is built from publicURL on each
+// request, without I/O, and is not found while the server has no public
+// HTTPS URL.
+func clientMetadataHandler(publicURL func() string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		doc, ok := connect.ClientMetadata(publicURL())
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		h := w.Header()
+		h.Set("Content-Type", "application/json")
+		h.Set("Cache-Control", clientMetadataMaxAge)
+		_, _ = w.Write(doc)
 	}
 }

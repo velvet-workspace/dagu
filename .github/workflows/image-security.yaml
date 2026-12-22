@@ -15,6 +15,7 @@ on:
       - go.sum
       - .github/workflows/image-security.yaml
       - .github/workflows/docker.yaml
+      - scripts/ci/install-trivy.sh
   push:
     branches:
       - main
@@ -25,6 +26,7 @@ on:
       - go.sum
       - .github/workflows/image-security.yaml
       - .github/workflows/docker.yaml
+      - scripts/ci/install-trivy.sh
   workflow_dispatch:
   schedule:
     - cron: "17 3 * * 1"
@@ -68,9 +70,16 @@ jobs:
           provenance: false
           tags: ${{ matrix.tag }}
 
+      # The action's installer downloads Trivy once without retrying, and its
+      # binary cache rarely survives eviction from the repository's cache, so
+      # install a pinned Trivy here with retries.
+      - name: Install Trivy
+        run: scripts/ci/install-trivy.sh
+
       - name: Run Trivy vulnerability scanner
         uses: aquasecurity/trivy-action@57a97c7e7821a5776cebc9bb87c984fa69cba8f1 # v0.35.0
         with:
+          skip-setup-trivy: true
           scan-type: image
           image-ref: ${{ matrix.tag }}
           format: table

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec021_mcp_read_tool_test
@@ -12,6 +12,7 @@ import (
 )
 
 func TestReadToolIdentityIsReadOnly(t *testing.T) {
+	t.Parallel()
 	server := mcptest.NewServer(t)
 	session := server.Connect(t, "")
 	ctx := mcptest.Context(t)
@@ -37,6 +38,7 @@ func TestReadToolIdentityIsReadOnly(t *testing.T) {
 }
 
 func TestReadSuccessfulCallsDoNotMutateDAGState(t *testing.T) {
+	t.Parallel()
 	fixture := newReadFixture(t)
 
 	before := callRead(t, fixture.session, map[string]any{

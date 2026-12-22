@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package schema
@@ -10,6 +10,7 @@ import (
 	"reflect"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
@@ -62,6 +63,12 @@ check_updates: true
 			name: "CheckUpdatesFalse",
 			spec: `
 check_updates: false
+`,
+		},
+		{
+			name: "ConnectionsOff",
+			spec: `
+experimental_connections: false
 `,
 		},
 	}
@@ -193,6 +200,12 @@ auth:
     initial_admin:
       username: admin
       password_file: /run/secrets/admin-password
+    service_accounts:
+      - name: orqlet-a2a
+        description: Orqlet A2A client
+        role: operator
+        allowed_surfaces: [a2a]
+        api_key_file: /run/secrets/orqlet-a2a-key
 remote_nodes:
   - name: other
     api_base_url: https://other.example.com/api/v1
@@ -606,13 +619,20 @@ func TestConfigSchemaRepoCopyMatchesEmbeddedSchema(t *testing.T) {
 	require.Equal(t, string(ConfigSchemaJSON), string(repoSchemaJSON))
 }
 
+// resolvedConfigSchema resolves the config schema once, as
+// resolvedDAGSchema does the DAG schema.
+var resolvedConfigSchema = sync.OnceValues(func() (*jsonschema.Resolved, error) {
+	var schema jsonschema.Schema
+	if err := json.Unmarshal(ConfigSchemaJSON, &schema); err != nil {
+		return nil, err
+	}
+	return schema.Resolve(&jsonschema.ResolveOptions{})
+})
+
 func mustResolveConfigSchema(t *testing.T) *jsonschema.Resolved {
 	t.Helper()
 
-	var schema jsonschema.Schema
-	require.NoError(t, json.Unmarshal(ConfigSchemaJSON, &schema))
-
-	resolved, err := schema.Resolve(&jsonschema.ResolveOptions{})
+	resolved, err := resolvedConfigSchema()
 	require.NoError(t, err)
 	return resolved
 }

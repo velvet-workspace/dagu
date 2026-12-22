@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
@@ -16,6 +16,8 @@ import (
 // The snapshot a run is persisted with carries the per-run selector, which
 // is what retries, reschedules, and queued dispatch read later.
 func TestWorkerLabelFlag(t *testing.T) {
+	t.Parallel()
+
 	th := test.SetupCommand(t)
 
 	dag := th.DAG(t, `worker_selector: local

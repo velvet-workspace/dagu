@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package harness
@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	goruntime "runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,88 +23,18 @@ import (
 	"testing"
 	"time"
 
+	"github.com/dagucloud/dagu/v2/internal/agentcli"
 	"github.com/dagucloud/dagu/v2/internal/cmn/cmdutil"
-	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	dockerexec "github.com/dagucloud/dagu/v2/internal/runtime/builtin/docker"
+	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
 	"github.com/dagucloud/dagu/v2/internal/runtime/modelusage"
-	"github.com/dagucloud/dagu/v2/internal/runtime/untrusted"
+	"github.com/dagucloud/dagu/v2/internal/test/nettest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestBuiltinProviderInvocations(t *testing.T) {
-	tests := []struct {
-		name          string
-		config        map[string]any
-		expectedBin   string
-		expectedArgs  []string
-		expectedStdin string
-	}{
-		{"claude", map[string]any{"provider": "claude"}, "claude", []string{"-p", "hello"}, "context"},
-		{"codex", map[string]any{"provider": "codex"}, "codex", []string{"exec", "hello", "--skip-git-repo-check"}, "context"},
-		{"copilot", map[string]any{"provider": "copilot"}, "copilot", []string{"-p", "hello"}, "context"},
-		{"opencode", map[string]any{"provider": "opencode"}, "opencode", []string{"run", "hello"}, "context"},
-		{"pi", map[string]any{"provider": "pi"}, "pi", []string{"-p", "hello"}, "context"},
-		{"gemini", map[string]any{"provider": "gemini"}, "gemini", []string{"-p", "hello"}, "context"},
-		{"cursor", map[string]any{"provider": "cursor"}, "cursor-agent", []string{"-p", "hello\n\ncontext", "--output-format", "text"}, ""},
-		{"cline", map[string]any{"provider": "cline", "model": "model-id"}, "cline", []string{"--model", "model-id", "hello"}, "context"},
-		{"aider", map[string]any{"provider": "aider"}, "aider", []string{"--message", "hello\n\ncontext"}, ""},
-		{"qwen", map[string]any{"provider": "qwen"}, "qwen", []string{"-p", "hello"}, "context"},
-		{"goose", map[string]any{"provider": "goose"}, "goose", []string{"run", "--text", "hello\n\ncontext", "--quiet"}, ""},
-		{"kiro", map[string]any{"provider": "kiro"}, "kiro-cli", []string{"chat", "--no-interactive", "hello"}, "context"},
-		{"droid", map[string]any{"provider": "droid"}, "droid", []string{"exec", "hello\n\ncontext"}, ""},
-		{"amp", map[string]any{"provider": "amp"}, "amp", []string{"-x", "hello"}, "context"},
-		{"deepseek", map[string]any{"provider": "deepseek", "patch": "overlay.yml"}, "dsh", []string{"--profile", "headless", "--patch", "overlay.yml", "hello\n\ncontext"}, ""},
-		{"kilo", map[string]any{"provider": "kilo"}, "kilo", []string{"run", "hello", "--auto"}, "context"},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			configs, err := buildProviderConfigs(tt.config, nil)
-			require.NoError(t, err)
-			require.Len(t, configs, 1)
-			assert.Equal(t, tt.expectedBin, configs[0].binaryName())
-
-			args, stdin, err := configs[0].buildInvocation("hello", "context")
-			require.NoError(t, err)
-			assert.Equal(t, tt.expectedArgs, args)
-			assert.Equal(t, tt.expectedStdin, mustReadAll(t, stdin))
-		})
-	}
-}
-
-func TestManagedOpenCodeMode(t *testing.T) {
-	t.Parallel()
-
-	mode, err := opencodehost.Mode(map[string]any{
-		"provider": "opencode",
-		"model":    "openai/gpt-5",
-	})
-	require.NoError(t, err)
-	assert.True(t, mode.Managed)
-	assert.False(t, mode.Required)
-	assert.Empty(t, mode.Reason)
-
-	mode, err = opencodehost.Mode(map[string]any{
-		"provider": "opencode",
-		"port":     4096,
-	})
-	require.NoError(t, err)
-	assert.False(t, mode.Managed)
-	assert.False(t, mode.Required)
-	assert.Contains(t, mode.Reason, "CLI integration")
-
-	mode, err = opencodehost.Mode(map[string]any{
-		"provider": "opencode",
-		"managed":  true,
-		"port":     4096,
-	})
-	require.Error(t, err)
-	assert.True(t, mode.Required)
-}
 
 func TestNormalizeOpenCodeMessages(t *testing.T) {
 	t.Parallel()
@@ -126,27 +55,27 @@ func TestNormalizeOpenCodeMessages(t *testing.T) {
 		},
 	}}
 
-	chat, events, usage, models := normalizeOpenCodeMessages(messages)
+	got := normalizeOpenCodeMessages(messages)
 
-	require.Len(t, chat, 2)
-	assert.Equal(t, ir.LLMRoleAssistant, chat[0].Role)
-	assert.Equal(t, "Done\nAll tests passed", chat[0].Content)
-	require.Len(t, chat[0].ToolCalls, 1)
-	assert.Equal(t, "bash", chat[0].ToolCalls[0].Function.Name)
-	assert.Contains(t, chat[0].ToolCalls[0].Function.Arguments, "go test ./...")
-	require.NotNil(t, chat[0].Metadata)
-	assert.Equal(t, 23, chat[0].Metadata.TotalTokens)
-	require.NotNil(t, chat[1].Metadata)
-	assert.Equal(t, 5, chat[1].Metadata.TotalTokens)
-	require.Len(t, events, 6)
-	assert.NotEqual(t, events[0].ID, events[1].ID)
-	assert.Equal(t, int64(28), usage.TotalTokens)
-	assert.Equal(t, 0.30, usage.Cost)
-	require.Len(t, models, 1)
+	require.Len(t, got.chat, 2)
+	assert.Equal(t, ir.LLMRoleAssistant, got.chat[0].Role)
+	assert.Equal(t, "Done\nAll tests passed", got.chat[0].Content)
+	require.Len(t, got.chat[0].ToolCalls, 1)
+	assert.Equal(t, "bash", got.chat[0].ToolCalls[0].Function.Name)
+	assert.Contains(t, got.chat[0].ToolCalls[0].Function.Arguments, "go test ./...")
+	require.NotNil(t, got.chat[0].Metadata)
+	assert.Equal(t, 23, got.chat[0].Metadata.TotalTokens)
+	require.NotNil(t, got.chat[1].Metadata)
+	assert.Equal(t, 5, got.chat[1].Metadata.TotalTokens)
+	require.Len(t, got.events, 6)
+	assert.NotEqual(t, got.events[0].ID, got.events[1].ID)
+	assert.Equal(t, int64(28), got.usage.TotalTokens)
+	assert.Equal(t, 0.30, got.usage.Cost)
+	require.Len(t, got.models, 1)
 	assert.Equal(t, ir.ModelUsage{
 		Provider: "openai", Model: "gpt-5", Calls: 2, InputTokens: 14, OutputTokens: 11, ReasoningTokens: 3,
 		Cost: 0.30, CostReportedCalls: 2,
-	}, models[0])
+	}, got.models[0])
 }
 
 // A step's model usage from an OpenCode session names the model of each
@@ -155,13 +84,13 @@ func TestNormalizeOpenCodeMessages(t *testing.T) {
 func TestOpenCodeModelUsageCountsCache(t *testing.T) {
 	t.Parallel()
 
-	_, _, _, models := normalizeOpenCodeMessages([]openCodeMessage{{
+	models := normalizeOpenCodeMessages([]openCodeMessage{{
 		Info:  json.RawMessage(`{"role":"assistant","id":"message-1","providerID":"anthropic","modelID":"claude-sonnet-4-6"}`),
 		Parts: []json.RawMessage{json.RawMessage(`{"type":"step-finish","tokens":{"input":5,"output":20,"reasoning":4,"cache":{"read":300,"write":40}}}`)},
 	}, {
 		Info:  json.RawMessage(`{"role":"user","id":"message-2"}`),
 		Parts: []json.RawMessage{json.RawMessage(`{"type":"text","text":"more"}`)},
-	}})
+	}}).models
 	assert.Equal(t, []ir.ModelUsage{{
 		Provider: "anthropic", Model: "claude-sonnet-4-6", Calls: 1,
 		InputTokens: 345, CachedInputTokens: 300, CacheWriteTokens: 40, OutputTokens: 20, ReasoningTokens: 4,
@@ -447,21 +376,26 @@ func TestOpenCodeInterruptAwaitsIdle(t *testing.T) {
 		{name: "settles after interrupt", busy: true, wantPolls: 2},
 		{name: "rejected interrupt of idle session", interruptStatus: http.StatusInternalServerError, wantPolls: 1},
 		{name: "missing session", interruptStatus: http.StatusNotFound, busy: true},
-		{name: "still busy at deadline", interruptStatus: http.StatusInternalServerError, busy: true, wantErr: context.DeadlineExceeded},
+		{name: "still busy when canceled", interruptStatus: http.StatusInternalServerError, busy: true, wantErr: context.Canceled},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
 			host := newManagedTestHost(t, func(h *managedTestHost) {
 				h.interruptStatus = tc.interruptStatus
 				h.busy["session-1"] = tc.busy
+				if tc.wantErr != nil {
+					// Polls are sequential, so the second one shows that the
+					// client has read the busy status of the first.
+					h.onStatusPoll = func() {
+						if h.count(statusPoll) == 2 {
+							cancel()
+						}
+					}
+				}
 			})
 			client := &openCodeClient{host: host.config, http: newOpenCodeHTTPClient(time.Second)}
-			ctx := t.Context()
-			if tc.wantErr != nil {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
-				defer cancel()
-			}
 
 			err := client.interruptAndAwaitIdle(ctx, "session-1")
 
@@ -603,9 +537,8 @@ func TestManagedOpenCodeTransportLossWaitsForRestart(t *testing.T) {
 	assert.Equal(t, ir.NodeWaiting, status)
 }
 
-// unreachableHostURL is a host URL nothing can listen on. A port freed by a
-// closed server is not used, since a concurrent test may bind it again.
-const unreachableHostURL = "http://127.0.0.1:0"
+// unreachableHostURL is a host URL that refuses connections.
+const unreachableHostURL = "http://" + nettest.RefusedAddr
 
 // A run that cannot reach the host before it has a session fails, so the step
 // can fall back to the CLI or retry instead of waiting on nothing.
@@ -778,7 +711,7 @@ func TestManagedOpenCodeStopEndsStep(t *testing.T) {
 				prompt:  "Do the work",
 				workDir: t.TempDir(),
 				configs: []providerConfig{
-					{name: "opencode", definition: definition, managed: true},
+					{name: "opencode", definition: definition, mode: agentcli.ManagedMode{Managed: true}},
 					{name: "fallback", definition: definition},
 				},
 			}
@@ -982,12 +915,14 @@ func onManagedRunning(exec *harnessExecutor, fn func()) func() {
 // that many status polls. A non-zero interruptStatus rejects interrupts with
 // that status. With dropAfterInterrupt, status requests lose their connection
 // once any session is interrupted, and with setStatusDown until it is lifted.
+// onStatusPoll runs as each status poll arrives, before it is answered.
 type managedTestHost struct {
 	config             opencodehost.Config
 	interruptStatus    int
 	startAfterPolls    int
 	dropAfterInterrupt bool
 	onPrompt           func(r *http.Request)
+	onStatusPoll       func()
 
 	// history is session-1's message list; empty means no messages.
 	history string
@@ -1108,6 +1043,9 @@ func (h *managedTestHost) serve(w http.ResponseWriter, r *http.Request) {
 		}
 		_, _ = io.WriteString(w, history)
 	case r.Method == http.MethodGet && r.URL.Path == "/session/status":
+		if h.onStatusPoll != nil {
+			h.onStatusPoll()
+		}
 		h.mu.Lock()
 		if h.statusDown {
 			h.mu.Unlock()
@@ -1320,7 +1258,7 @@ func TestManagedOpenCodeSessionPermissionRepliesOnce(t *testing.T) {
 	}}}}
 	client := &openCodeClient{host: opencodehost.Config{URL: server.URL, Password: "secret"}, http: server.Client()}
 
-	resumed, err := exec.applyManagedInteractionResponses(t.Context(), client, "session-1")
+	resumed, err := exec.applyManagedInteractionResponses(t.Context(), client)
 
 	require.NoError(t, err)
 	assert.True(t, resumed)
@@ -1349,62 +1287,35 @@ func TestHarnessExecutorPushBackContextAugmentsPromptWithLogPath(t *testing.T) {
 	assert.NotContains(t, prompt, "previous stdout content")
 }
 
-func TestConfigToFlags(t *testing.T) {
-	t.Run("reserved_keys_skipped", func(t *testing.T) {
-		flags := configToFlags(map[string]any{
-			"provider": "claude",
-			"fallback": []any{
-				map[string]any{"provider": "codex"},
-			},
-			// DAG defaults pass the ACP policy to every step, including CLI ones.
-			"acp_permission": "allow",
-		}, nil)
-		assert.Empty(t, flags)
+// A step that repeats until a check passes tells the agent which check failed,
+// where its output is, and that the check decides when the work is done.
+func TestHarnessExecutorRepeatCheckAugmentsPrompt(t *testing.T) {
+	t.Parallel()
+
+	exec := &harnessExecutor{prompt: "Make the tests pass"}
+	exec.SetRepeatCheck(executor.RepeatCheck{
+		Attempt:    2,
+		Limit:      5,
+		Command:    "make test",
+		OutputFile: "/tmp/dagu/step.check",
 	})
 
-	t.Run("bool_number_and_array", func(t *testing.T) {
-		flags := configToFlags(map[string]any{
-			"bare":           true,
-			"max-turns":      20,
-			"max-budget-usd": 5.5,
-			"allow-tool":     []any{"shell(git:*)", "write"},
-		}, nil)
-		assert.Equal(t, []string{
-			"--allow-tool", "shell(git:*)",
-			"--allow-tool", "write",
-			"--bare",
-			"--max-budget-usd", "5.5",
-			"--max-turns", "20",
-		}, flags)
-	})
+	prompt := exec.effectivePrompt()
 
-	t.Run("builtin_flags_normalize_underscores", func(t *testing.T) {
-		flags := configToFlags(map[string]any{
-			"full_auto":           true,
-			"max_turns":           20,
-			"skip_git_repo_check": true,
-		}, nil)
-		assert.Equal(t, []string{
-			"--full-auto",
-			"--max-turns", "20",
-			"--skip-git-repo-check",
-		}, flags)
-	})
+	assert.Equal(t, "Make the tests pass\n\n"+
+		"## Repeat Context\n\n"+
+		"Attempt: 2 of 5\n"+
+		"The check `make test` failed. Last output: /tmp/dagu/step.check\n"+
+		"The work is done only when this check passes. "+
+		"Read the output and fix what it reports, even if the task above does not mention it.", prompt)
+	assert.NotContains(t, prompt, "Push-back")
 
-	t.Run("definition_overrides_flag_tokens", func(t *testing.T) {
-		flags := configToFlags(map[string]any{
-			"provider":   "gemini",
-			"model":      "gemini-2.5-pro",
-			"allow-tool": []any{"shell(git:*)"},
-		}, &ir.HarnessDefinition{
-			FlagStyle:   ir.HarnessFlagStyleSingleDash,
-			OptionFlags: map[string]string{"allow-tool": "--allowedTool"},
-		})
-		assert.Equal(t, []string{
-			"--allowedTool", "shell(git:*)",
-			"-model", "gemini-2.5-pro",
-		}, flags)
-	})
+	// Without a limit there is no total, and a push-back block comes first.
+	exec.SetPushBackContext(map[string]string{"FEEDBACK": "more tests"}, 1)
+	exec.SetRepeatCheck(executor.RepeatCheck{Attempt: 4, Command: "go test ./...", OutputFile: "/tmp/x.check"})
+	prompt = exec.effectivePrompt()
+	assert.Contains(t, prompt, "Attempt: 4\nThe check `go test ./...` failed")
+	assert.Less(t, strings.Index(prompt, "## Push-back Context"), strings.Index(prompt, "## Repeat Context"))
 }
 
 func TestNormalizeConfigMap(t *testing.T) {
@@ -1555,7 +1466,7 @@ func TestResolveProvider(t *testing.T) {
 		args, stdin, err := cfg.buildInvocation("hello", "context")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"-p", "hello"}, args)
-		assert.Equal(t, "context", mustReadAll(t, stdin))
+		assert.Equal(t, "context", string(stdin))
 	})
 
 	t.Run("custom_definition_shadows_builtin", func(t *testing.T) {
@@ -1575,7 +1486,7 @@ func TestResolveProvider(t *testing.T) {
 		args, stdin, err := cfg.buildInvocation("hello", "context")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"run", "--prompt", "hello", "--model", "gemini-2.5-pro"}, args)
-		assert.Equal(t, "context", mustReadAll(t, stdin))
+		assert.Equal(t, "context", string(stdin))
 	})
 
 	t.Run("deleted_definition_reveals_builtin", func(t *testing.T) {
@@ -1707,6 +1618,44 @@ func TestBuildProviderConfigs(t *testing.T) {
 		}, configs[0].flags)
 	})
 
+	// Each argument reaches the CLI as written, after the flags of the keys.
+	t.Run("args_pass_as_written", func(t *testing.T) {
+		configs, err := buildProviderConfigs(normalizeConfigMap(map[string]any{
+			"provider": "codex",
+			"model":    "o3",
+			"args":     []any{"--max-turns", "007", "true"},
+		}), nil)
+		require.NoError(t, err)
+		args, _, err := configs[0].buildInvocation("hello", "")
+		require.NoError(t, err)
+		assert.Equal(t, []string{"exec", "hello", "--model", "o3", "--skip-git-repo-check", "--max-turns", "007", "true"}, args)
+	})
+
+	// The step checks the rules of args when it starts, in each attempt, so
+	// they also cover a provider that was a reference at load.
+	t.Run("args_rules_at_start", func(t *testing.T) {
+		configs, err := buildProviderConfigs(map[string]any{
+			"provider": "claude",
+			"fallback": []any{map[string]any{"provider": "mine", "model": "small", "args": []any{}}},
+		}, ir.HarnessDefinitions{"mine": {Binary: "mine", PromptMode: ir.HarnessPromptModeArg}})
+		require.NoError(t, err)
+		require.ErrorContains(t, checkArgs(configs), `harness: invalid fallback[0]: harness: the harnesses entry "mine" maps no flag for model`)
+	})
+
+	// A remote ACP agent inherits none of the options of the defaults, args
+	// included, so they break no rule of args.
+	t.Run("args_inherited_by_remote_acp_dropped", func(t *testing.T) {
+		configs, err := buildProviderConfigs(map[string]any{
+			"provider": "remote", "model": "sonnet", "args": []any{"--verbose"},
+		}, ir.HarnessDefinitions{"remote": {
+			Protocol: ir.HarnessProtocolACP, Transport: ir.HarnessTransportWebSocket, URL: "wss://agent.example.com", Cwd: "/work",
+		}})
+		require.NoError(t, err)
+		dropInheritedRemoteOptions(&configs[0], map[string]any{ir.HarnessInheritedOptionsKey: []string{"args", "model"}})
+		require.NoError(t, checkArgs(configs))
+		assert.Equal(t, map[string]any{"provider": "remote"}, configs[0].flags)
+	})
+
 	t.Run("builtin_provider_aliases_are_deduped", func(t *testing.T) {
 		configs, err := buildProviderConfigs(map[string]any{
 			"provider":            "codex",
@@ -1742,7 +1691,7 @@ func TestProviderConfigBuildInvocation(t *testing.T) {
 		args, stdin, err := cfg.buildInvocation("hello", "context")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"run", "hello", "--model", "gemini-2.5-pro"}, args)
-		assert.Equal(t, "context", mustReadAll(t, stdin))
+		assert.Equal(t, "context", string(stdin))
 	})
 
 	t.Run("arg_mode_after_flags", func(t *testing.T) {
@@ -1764,7 +1713,7 @@ func TestProviderConfigBuildInvocation(t *testing.T) {
 		args, stdin, err := cfg.buildInvocation("hello", "context")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"exec", "-model", "sonnet", "hello"}, args)
-		assert.Equal(t, "context", mustReadAll(t, stdin))
+		assert.Equal(t, "context", string(stdin))
 	})
 
 	t.Run("flag_mode", func(t *testing.T) {
@@ -1794,7 +1743,7 @@ func TestProviderConfigBuildInvocation(t *testing.T) {
 			"--allowedTool", "shell(git:*)",
 			"--model", "gemini-2.5-pro",
 		}, args)
-		assert.Equal(t, "context", mustReadAll(t, stdin))
+		assert.Equal(t, "context", string(stdin))
 	})
 
 	t.Run("stdin_mode", func(t *testing.T) {
@@ -1815,7 +1764,7 @@ func TestProviderConfigBuildInvocation(t *testing.T) {
 		args, stdin, err := cfg.buildInvocation("hello", "context")
 		require.NoError(t, err)
 		assert.Equal(t, []string{"run", "--model", "o3"}, args)
-		assert.Equal(t, "hello\n\ncontext", mustReadAll(t, stdin))
+		assert.Equal(t, "hello\n\ncontext", string(stdin))
 	})
 }
 
@@ -1873,8 +1822,8 @@ exit 0
 	assert.Equal(t, 0, exec.ExitCode())
 }
 
-// A coding agent run through its command line reports no model usage, so
-// the step names it rather than showing that it used nothing.
+// An entry of harnesses exports no usage that Dagu reads, so the step names
+// it rather than showing that it used nothing.
 func TestHarnessExecutorRun_MarksModelUsageNotReported(t *testing.T) {
 	if goruntime.GOOS == "windows" {
 		t.Skip("Skipping shell-based test on Windows")
@@ -2209,6 +2158,61 @@ func TestHarnessExecutorRun_UsesPATHFromRuntimeEnv(t *testing.T) {
 	assert.Empty(t, stderr.String())
 }
 
+// A step that uses a model connection in any attempt fails before any CLI
+// starts, even with a provider key in the environment, in a run without a
+// model gateway (Spec 094). A step without its own connection runs the CLI.
+func TestModelConnectionRefused(t *testing.T) {
+	if goruntime.GOOS == "windows" {
+		t.Skip("Skipping shell-based test on Windows")
+	}
+
+	const noGateway = `step "review": connection "anthropic-main": this run has no model gateway`
+	tests := []struct {
+		name    string
+		config  map[string]any
+		wantErr string
+	}{
+		{name: "Own", config: map[string]any{"provider": "claude", "connection": "anthropic-main", "model": "m"}, wantErr: noGateway},
+		{name: "Fallback", config: map[string]any{"provider": "copilot", "fallback": []any{
+			map[string]any{"provider": "claude", "connection": "anthropic-main", "model": "m"},
+		}}, wantErr: noGateway},
+		{name: "Codex", config: map[string]any{"provider": "codex", "connection": "anthropic-main", "model": "m"}, wantErr: noGateway},
+		{name: "OpenCode", config: map[string]any{"provider": "opencode", "connection": "anthropic-main", "model": "m"}, wantErr: noGateway},
+		{name: "Pi", config: map[string]any{"provider": "pi", "connection": "anthropic-main", "model": "m"}, wantErr: noGateway},
+		{name: "OwnSignIn", config: map[string]any{"provider": "claude"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			binDir := t.TempDir()
+			marker := filepath.Join(t.TempDir(), "cli-ran")
+			script := "#!/bin/sh\necho \"$ANTHROPIC_API_KEY\" > " + marker + "\n"
+			for _, name := range []string{"claude", "codex", "copilot", "opencode", "pi"} {
+				require.NoError(t, os.WriteFile(filepath.Join(binDir, name), []byte(script), 0o755))
+			}
+			step := ir.Step{
+				Name:           "review",
+				Commands:       []ir.CommandEntry{{Command: "Review."}},
+				ExecutorConfig: ir.ExecutorConfig{Type: "harness", Config: tt.config},
+			}
+			llm := &ir.LLMConfig{Connection: "anthropic-main", Model: "claude-sonnet-4-6"}
+			ctx := newHarnessTestContext(t, &ir.DAG{LLM: llm}, step,
+				"PATH="+binDir+":/usr/bin:/bin", "ANTHROPIC_API_KEY=sk-ant-environment-key")
+
+			exec, err := newHarness(ctx, step)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				assert.NoFileExists(t, marker)
+				return
+			}
+			require.NoError(t, err)
+			exec.SetStdout(io.Discard)
+			exec.SetStderr(io.Discard)
+			require.NoError(t, exec.Run(ctx))
+			assert.FileExists(t, marker)
+		})
+	}
+}
+
 func TestBuildHarnessContainerRunConfig_PodmanImageMode(t *testing.T) {
 	ct := ir.Container{
 		Image:      "localhost/reviewer:latest",
@@ -2392,56 +2396,6 @@ func osUnsetForTest(t *testing.T, key string) {
 	})
 }
 
-// TestRunContainerOnce_StdinScriptRejected covers the daemon-free rejection path:
-// containerized harness does not support stdin input, because Client.Run has no
-// stdin. The script + container combination is rejected earlier at validation
-// (see TestValidateHarnessStep_ScriptWithContainerRejected); this guards the
-// remaining stdin source — a custom provider with prompt_mode: stdin — which is
-// only knowable after provider resolution, so it must be rejected before any SDK
-// client is initialized.
-func TestRunContainerOnce_StdinScriptRejected(t *testing.T) {
-	exec := &harnessExecutor{
-		step: ir.Step{
-			Name:      "review",
-			Container: &ir.Container{Image: "localhost/reviewer:latest"},
-		},
-		prompt: "do the thing",
-		script: "extra stdin context",
-	}
-	cfg := providerConfig{
-		name: "stdinly",
-		definition: &ir.HarnessDefinition{
-			Binary:     "stdinly",
-			PromptMode: ir.HarnessPromptModeStdin,
-			FlagStyle:  ir.HarnessFlagStyleGNULong,
-		},
-		flags: map[string]any{"provider": "stdinly"},
-	}
-	_, err := exec.runContainerOnce(newHarnessTestContext(t, nil, exec.step), cfg)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "does not support stdin")
-	assert.Equal(t, 1, exec.ExitCode())
-}
-
-// An untrusted step runs its agent as a process of the host: a container and
-// the required managed OpenCode service fail the attempt before it starts.
-func TestUntrustedHarnessRunsOnTheHost(t *testing.T) {
-	t.Parallel()
-
-	ctx := newHarnessTestContext(t, nil, ir.Step{Name: "review"})
-	step, err := untrusted.Begin(ctx, untrusted.Request{StepName: "review", Config: config.UntrustedConfig{IsolationOff: true}, Log: io.Discard})
-	require.NoError(t, err)
-	ctx = untrusted.WithStep(ctx, step)
-
-	inContainer := &harnessExecutor{step: ir.Step{Name: "review", Container: &ir.Container{Image: "localhost/reviewer:latest"}}}
-	_, err = inContainer.runOnce(ctx, providerConfig{name: "claude"})
-	assert.EqualError(t, err, `harness: untrusted step "review" cannot run in a container`)
-
-	managed := &harnessExecutor{step: ir.Step{Name: "review"}}
-	_, err = managed.runOnce(ctx, providerConfig{name: "opencode", managed: true, required: true})
-	assert.EqualError(t, err, `harness: untrusted step "review" cannot use the managed OpenCode service`)
-}
-
 func TestWaitForCanceledContainerRun(t *testing.T) {
 	t.Parallel()
 
@@ -2466,34 +2420,6 @@ func TestWaitForCanceledContainerRun(t *testing.T) {
 	})
 }
 
-// TestValidateHarnessStep_ScriptWithContainerRejected proves the script + container
-// combination fails fast at DAG-load validation rather than at run time. The
-// containerized harness provider runs via Client.Run which has no stdin, so a
-// script piped to stdin on the host path cannot be delivered.
-func TestValidateHarnessStep_ScriptWithContainerRejected(t *testing.T) {
-	step := ir.Step{
-		Name:           "review",
-		Commands:       []ir.CommandEntry{{Command: "do the thing"}},
-		Script:         "extra stdin context",
-		Container:      &ir.Container{Image: "localhost/reviewer:latest"},
-		ExecutorConfig: ir.ExecutorConfig{Config: map[string]any{"provider": "claude"}},
-	}
-	err := validateHarnessStep(step)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "script")
-	assert.Contains(t, err.Error(), "container")
-
-	// Same step WITHOUT a container is valid (script on the host path is fine).
-	stepNoContainer := step
-	stepNoContainer.Container = nil
-	require.NoError(t, validateHarnessStep(stepNoContainer))
-
-	// Same step WITHOUT a script is valid (containerized harness, no stdin needed).
-	stepNoScript := step
-	stepNoScript.Script = ""
-	require.NoError(t, validateHarnessStep(stepNoScript))
-}
-
 // TestBuildHarnessContainerRunConfig_AcceptsResourceLimits proves the harness
 // container config can carry DAG resource limits: ApplyResourceLimitsToConfig
 // (which runContainerOnce calls before InitializeClient, mirroring the docker
@@ -2512,8 +2438,8 @@ func TestBuildHarnessContainerRunConfig_AcceptsResourceLimits(t *testing.T) {
 	applied := dockerexec.ApplyResourceLimitsToConfig(cfg, limits)
 	require.True(t, applied, "image-mode harness config must accept resource limits")
 	require.NotNil(t, cfg.Host)
-	assert.Equal(t, int64(500)*1_000_000, cfg.Host.Resources.NanoCPUs)
-	assert.Equal(t, int64(1024*1024*1024), cfg.Host.Resources.Memory)
+	assert.Equal(t, int64(500)*1_000_000, cfg.Host.NanoCPUs)
+	assert.Equal(t, int64(1024*1024*1024), cfg.Host.Memory)
 }
 
 func TestMergedContainerEnv(t *testing.T) {
@@ -2675,44 +2601,6 @@ func TestExtractPrompt(t *testing.T) {
 	})
 }
 
-func TestGetProvider(t *testing.T) {
-	for _, name := range ir.BuiltinCLIHarnessProviderNames() {
-		t.Run(name, func(t *testing.T) {
-			p, err := getProvider(name)
-			require.NoError(t, err)
-			assert.Equal(t, name, p.name)
-		})
-	}
-}
-
-func TestBuiltinCLIProvidersStayInSyncWithCoreList(t *testing.T) {
-	registered := make([]string, 0, len(providers))
-	for name := range providers {
-		registered = append(registered, name)
-	}
-	sort.Strings(registered)
-
-	assert.Equal(t, ir.BuiltinCLIHarnessProviderNames(), registered)
-}
-
-func TestRegisterProviderPanicsOnDuplicate(t *testing.T) {
-	dupName := "duplicate-test-provider"
-	delete(providers, dupName)
-	t.Cleanup(func() {
-		delete(providers, dupName)
-	})
-
-	provider := &providerDescriptor{name: dupName}
-	registerProvider(provider)
-	require.PanicsWithValue(
-		t,
-		`harness: duplicate provider registration "duplicate-test-provider"`,
-		func() {
-			registerProvider(provider)
-		},
-	)
-}
-
 func TestExitCodeFromError(t *testing.T) {
 	assert.Equal(t, 0, exitCodeFromError(nil))
 	assert.Equal(t, 1, exitCodeFromError(assert.AnError))
@@ -2724,17 +2612,6 @@ func writeHarnessTestBinary(t *testing.T, name, content string) string {
 	path := filepath.Join(t.TempDir(), name)
 	require.NoError(t, os.WriteFile(path, []byte(content), 0o755))
 	return path
-}
-
-func mustReadAll(t *testing.T, reader io.Reader) string {
-	t.Helper()
-
-	if reader == nil {
-		return ""
-	}
-	data, err := io.ReadAll(reader)
-	require.NoError(t, err)
-	return string(data)
 }
 
 func mustFallback(t *testing.T, value any) []map[string]any {
@@ -2774,8 +2651,6 @@ func newHarnessTestContext(t *testing.T, dag *ir.DAG, step ir.Step, envs ...stri
 	return runtime.WithEnv(ctx, runtime.NewEnv(ctx, step))
 }
 
-const subagentReply = `[{"info":{"id":"msg-1","role":"user"},"parts":[]},{"info":{"id":"msg-2","role":"assistant","parentID":"msg-1","finish":"stop","time":{"completed":1}},"parts":[{"type":"text","text":"done"}]}]`
-
 const subagentReplyV2 = `[{"id":"msg-1","type":"user","text":"p","time":{"created":1}},{"id":"msg-2","type":"assistant","time":{"created":2,"completed":3},"content":[{"type":"text","text":"done"}],"finish":"stop"},{"id":"msg-3","type":"idle","outcome":"succeeded","time":{"created":4}}]`
 
 func subagentHost(t *testing.T, configure func(*managedTestHost)) *managedTestHost {
@@ -2814,17 +2689,21 @@ func TestOpenCodeFamilySelectsByParent(t *testing.T) {
 	assert.True(t, other.idle(), "an unrelated session's family ignores the other active sessions")
 }
 
+// The subagent stays busy for status polls past the second in which an idle
+// root still counts as starting, so a step that overlooked the subagent would
+// succeed while it runs.
 func TestManagedOpenCodeSuccessWaitsForSubagent(t *testing.T) {
 	t.Parallel()
 
 	host := subagentHost(t, func(h *managedTestHost) { h.busy["session-child"] = true })
 	exec := resumedSubagentExecutor(t)
+	exec.reconcileInterval = 20 * time.Millisecond
+	busyPolls := int(time.Second/exec.reconcileInterval) + 5
 	var childDone atomic.Bool
 	go func() {
-		for host.count("GET /session/status") < 1 {
-			time.Sleep(20 * time.Millisecond)
+		for host.count("GET /session/status") < busyPolls {
+			time.Sleep(10 * time.Millisecond)
 		}
-		time.Sleep(300 * time.Millisecond)
 		childDone.Store(true)
 		host.setBusy("session-child", false)
 	}()
@@ -2916,6 +2795,8 @@ func TestManagedOpenCodeLeftoverJob(t *testing.T) {
 			host := subagentHost(t, func(h *managedTestHost) { h.shellJob = "sh_1" })
 			exec := resumedSubagentExecutor(t)
 			exec.agentSession.SessionOwned = owned
+			exec.reconcileInterval = 20 * time.Millisecond
+			exec.jobGracePeriod = 100 * time.Millisecond
 
 			stdout, err := exec.runManagedOpenCode(runtime.WithEnv(t.Context(), runtime.Env{}), providerConfig{flags: map[string]any{}}, host.config)
 

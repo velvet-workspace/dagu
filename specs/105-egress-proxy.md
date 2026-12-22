@@ -18,19 +18,23 @@ This spec defines `dagu egress-proxy serve`:
 - the upstream route, which adds the real key of a model API
 - destinations that only a client with the proxy credential can reach
 - its log lines and its errors
+- what a deployment that sends the traffic of a worker through it sets
 
 This spec does not define:
 
-- the network of a deployment and the environment of an agent worker. See
-  [Spec 092](092-agent-workers.md#deployment-requirements).
-- the AI gateway, which carries the model traffic of a `claude` step without the proxy. See
-  Spec 094.
+- the model gateway, which carries the model traffic of a step with a model connection without
+  the proxy. See [Spec 094](094-ai-gateway.md).
 
 ## Goal
 
-An agent worker reaches the outside only through this proxy and the coordinator. The proxy limits
-where requests go, keeps the destinations of trusted steps closed to the agent, and can add a model
-API key that the agent never sees.
+In the [deployment](#deployment) of this spec, a worker that runs agent steps reaches the outside
+only through this proxy and the coordinator. The proxy limits where requests go. It opens some
+destinations to each client that sends the proxy credential, and answers a client without it with
+the status 407. It authenticates a client only by that credential, not by its address or user. The
+credential reaches a step as a step secret, with the limits of [Spec
+103](103-step-secrets.md#limits). The proxy can also add a model API key to each request that it
+sends to the upstream. The key leaves the proxy in that request, and an answer of the upstream can
+echo it.
 
 ```text
   request from a client
@@ -72,12 +76,14 @@ refuses the others with the status 403.
 ## Key injection
 
 These options add a route to one upstream, with the real key of a model API. The route serves a CLI
-provider other than `claude`. A `claude` step names an endpoint instead (Spec 094).
+with no adapter. A step of a CLI with an adapter that names a model connection uses
+that connection instead
+([Spec 093](093-model-connections.md#policy), Spec 094).
 
 | Option | Rule |
 | --- | --- |
 | `--upstream <url>` | The scheme is `http` or `https`. No query and no fragment. The host and port of the URL MUST match an entry of `--allow` or of `--allow-with-credential`. |
-| `--upstream-auth <form>` | `x-api-key` (default), `bearer` or `anthropic-oauth`. |
+| `--upstream-auth <form>` | `x-api-key` (default) or `bearer`. |
 | `--upstream-key-env <name>` | The variable that holds the key. |
 | `--upstream-key-file <path>` | The file that holds the key. Dagu removes the last line end. The file has at most 16384 bytes. |
 
@@ -91,14 +97,11 @@ A request in origin form, such as `POST /v1/messages`, goes to the upstream. The
 
 1. joins the path of the upstream URL and the path of the request, and keeps the query
 2. removes the client headers `x-api-key`, `authorization` and `proxy-authorization`
-3. sets `x-api-key: <key>`, or `authorization: Bearer <key>` with the forms `bearer` and
-   `anthropic-oauth`
-4. with the form `anthropic-oauth`, adds `oauth-2025-04-20` to the list of `anthropic-beta` when the
-   list does not have it, and keeps the betas of the client
-5. sends the request under the same rules as the other destinations
+3. sets `x-api-key: <key>`, or `authorization: Bearer <key>` with the form `bearer`
+4. sends the request under the same rules as the other destinations
 
-The form `anthropic-oauth` is for an OAuth token of a subscription. Claude Code sends the beta
-`oauth-2025-04-20` with such a token. A client with a placeholder API key does not send it.
+The key is a provider's API key, never a subscription token
+([Spec 093](093-model-connections.md#status)).
 
 A request in origin form with the method `TRACE` or `TRACK` gets the status 405 and does not reach
 the upstream, because the answer would echo the key to the client.
@@ -116,16 +119,17 @@ has the first 12 hexadecimal digits of the SHA-256, not the value. The line has 
 path can hold a secret.
 
 ```text
-egress proxy: allow POST api.anthropic.com:443 (upstream): client credential x-api-key sha256:4097889236a2 replaced by the key sha256:0123456789ab (anthropic-oauth)
+egress proxy: allow POST api.anthropic.com:443 (upstream): client credential x-api-key sha256:4097889236a2 replaced by the key sha256:0123456789ab (x-api-key)
 ```
 
 `4097889236a2` is the start of the SHA-256 of `placeholder`.
 
 ## Destinations with a proxy credential
 
-These options open a destination only to a client that sends the proxy credential. A trusted step,
-such as a clone or a push, gets the credential as a step secret
-([Spec 103](103-untrusted-steps.md#step-secrets)). The agent does not get it.
+These options open a destination only to a client that sends the proxy credential. A step that is
+not an agent step, such as a clone or a push, gets the credential as a step secret
+([Spec 103](103-step-secrets.md)). Dagu does not give it to an agent step. [Spec
+103](103-step-secrets.md#limits) states what the agent can still read.
 
 | Option | Rule |
 | --- | --- |
@@ -160,18 +164,36 @@ The upstream can be a destination of `--allow-with-credential`. The upstream rou
 credential, because the proxy itself opens the connection. A client cannot open a tunnel to the
 same host without the credential, so it cannot send a key of its own there.
 
-A trusted step gives the credential to git in the proxy URL, in a step variable. The token and the
+A step gives the credential to git in the proxy URL, in a step variable. The token and the
 credential are never in an argument:
 
 ```yaml
   - id: clone
-    untrusted: false
     secrets: [GIT_TOKEN, PROXY_CREDENTIAL]
     env:
       - https_proxy: http://git:${PROXY_CREDENTIAL}@egress-proxy:8081
       - GIT_HTTP_PROXY_AUTHMETHOD: basic
     run: |
       git -c credential.helper='!f() { echo username=x-access-token; echo "password=$GIT_TOKEN"; }; f' clone "$REPO" repo
+```
+
+## Deployment
+
+Dagu does not check this section.
+
+**Network.** The worker reaches only the coordinator and the proxy, and no DNS query of the worker
+leaves the deployment. The proxy runs outside the network namespace of the worker: a separate
+container on Docker, a separate pod on Kubernetes. Dagu does not check the routes of the worker and
+does not stop a DNS query.
+
+**Environment of the worker.** The deployment sets the proxy variables that the clients of its
+steps honour, and passes them to the steps with `env_passthrough`. Its proxy exclusions name the
+coordinator, `127.0.0.1` and `localhost`, so that loopback traffic to the relay, the tool bridge and
+the MCP gateway of a step never goes to the proxy. Dagu adds `127.0.0.1` and `localhost` to
+`NO_PROXY` and `no_proxy` of a step that uses the relay ([Spec 094](094-ai-gateway.md#the-relay)).
+
+```yaml
+env_passthrough: [HTTP_PROXY, HTTPS_PROXY, NO_PROXY, http_proxy, https_proxy, no_proxy]
 ```
 
 ## Errors
@@ -198,8 +220,9 @@ These cases give an HTTP status:
 ## Examples
 
 A proxy for runs of the provider `claude`. The model traffic goes through the relay, so the proxy
-has no upstream. It opens GitHub only to a client that sends the proxy credential: the steps clone
-and push. The agent reaches no destination:
+has no upstream. It opens GitHub to each client that sends the proxy credential, such as the steps
+clone and push, and answers a request without it with the status 407. It allows no other
+destination:
 
 ```text
 dagu egress-proxy serve --listen 0.0.0.0:8081 \
@@ -209,7 +232,7 @@ dagu egress-proxy serve --listen 0.0.0.0:8081 \
 
 A request to `http://example.com/` through this proxy gets the status 403.
 
-A proxy with key injection, for a CLI provider other than `claude` that uses the OpenAI API:
+A proxy with key injection, for a CLI with no adapter that uses the OpenAI API:
 
 ```text
 dagu egress-proxy serve --listen 0.0.0.0:8081 \
@@ -224,7 +247,7 @@ sends `POST https://api.openai.com/v1/chat/completions` with the real key.
 ## Limits
 
 - An agent can send data to a destination that the proxy allows.
-- A destination of `--allow` is open to the agent. Put a destination that only trusted steps need in
+- A destination of `--allow` is open to the agent. Put a destination that only the other steps need in
   `--allow-with-credential`.
 - The proxy sees the name of a `CONNECT`, not the name inside TLS. A destination of `--allow` whose
   servers also serve a destination of `--allow-with-credential`, such as two hosts behind one CDN,
@@ -238,6 +261,9 @@ sends `POST https://api.openai.com/v1/chat/completions` with the real key.
   the deployment limits who reaches the proxy.
 - An upstream endpoint that echoes request headers returns the key to the client. The proxy does not
   scan answers. It refuses only `TRACE` and `TRACK`.
+- The proxy does not check what the key is, and passes `anthropic-beta` as the client sends it. With
+  the form `bearer`, a subscription token given as the key reaches the API, and the API accepts it
+  when the client sends the beta that the token needs.
 
 ## Open items
 

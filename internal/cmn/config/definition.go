@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package config
@@ -20,6 +20,7 @@ type Definition struct {
 	CORSAllowedOrigins []string     `mapstructure:"cors_allowed_origins"`
 	AllowedHosts       []string     `mapstructure:"allowed_hosts"`
 	IPAccess           *IPAccessDef `mapstructure:"ip_access"`
+	Server             *ServerDef   `mapstructure:"server"`
 
 	// Core settings
 	Debug                  bool         `mapstructure:"debug"`
@@ -29,6 +30,7 @@ type Definition struct {
 	TZ                     string       `mapstructure:"tz"`
 	EnvPassthrough         []string     `mapstructure:"env_passthrough"`
 	EnvPassthroughPrefixes []string     `mapstructure:"env_passthrough_prefixes"`
+	LoginShellPath         string       `mapstructure:"login_shell_path"`
 	OpenCode               *OpenCodeDef `mapstructure:"opencode"`
 	Browser                *BrowserDef  `mapstructure:"browser"`
 
@@ -97,12 +99,16 @@ type Definition struct {
 	Terminal   *TerminalDef   `mapstructure:"terminal"`
 	Audit      *AuditDef      `mapstructure:"audit"`
 	EventStore *EventStoreDef `mapstructure:"event_store"`
+	DAGRuns    *DAGRunsDef    `mapstructure:"dag_runs"`
 	Webhooks   *WebhooksDef   `mapstructure:"webhooks"`
 	SSE        *SSEDef        `mapstructure:"sse"`
+	A2A        *A2ADef        `mapstructure:"a2a"`
 	GitSync    *GitSyncDef    `mapstructure:"git_sync"`
 	Tunnel     *TunnelDef     `mapstructure:"tunnel"`
 	License    *LicenseDef    `mapstructure:"license"`
 	Cloud      *CloudDef      `mapstructure:"cloud"`
+	// Conversations configures the agent conversations of chat steps.
+	Conversations *ConversationsDef `mapstructure:"conversations"`
 }
 
 // OpenCodeDef configures the process-local managed OpenCode service.
@@ -166,17 +172,24 @@ type IPAccessDef struct {
 	TrustedProxies []string `mapstructure:"trusted_proxies"`
 }
 
+// ServerDef holds the settings under server.
+type ServerDef struct {
+	LocalSocket     *bool  `mapstructure:"local_socket"`
+	LocalSocketUser string `mapstructure:"local_socket_user"`
+}
+
 // -----------------------------------------------------------------------------
 // Authentication Configuration
 // -----------------------------------------------------------------------------
 
 // AuthDef configures authentication for the application.
 type AuthDef struct {
-	Mode    *string              `mapstructure:"mode"` // "none", "basic", or "builtin"
-	Basic   *AuthBasicDef        `mapstructure:"basic"`
-	OIDC    *AuthOIDCDef         `mapstructure:"oidc"`
-	Proxy   *AuthTrustedProxyDef `mapstructure:"proxy"`
-	Builtin *AuthBuiltinDef      `mapstructure:"builtin"`
+	Mode     *string              `mapstructure:"mode"` // "none", "basic", or "builtin"
+	Basic    *AuthBasicDef        `mapstructure:"basic"`
+	OIDC     *AuthOIDCDef         `mapstructure:"oidc"`
+	Proxy    *AuthTrustedProxyDef `mapstructure:"proxy"`
+	Builtin  *AuthBuiltinDef      `mapstructure:"builtin"`
+	External *AuthExternalDef     `mapstructure:"external"`
 }
 
 // AuthBasicDef configures basic authentication credentials.
@@ -188,8 +201,9 @@ type AuthBasicDef struct {
 
 // AuthBuiltinDef configures builtin authentication with RBAC.
 type AuthBuiltinDef struct {
-	Token        *TokenConfigDef  `mapstructure:"token"`
-	InitialAdmin *InitialAdminDef `mapstructure:"initial_admin"`
+	Token           *TokenConfigDef     `mapstructure:"token"`
+	InitialAdmin    *InitialAdminDef    `mapstructure:"initial_admin"`
+	ServiceAccounts []ServiceAccountDef `mapstructure:"service_accounts"`
 }
 
 // TokenConfigDef configures JWT token settings.
@@ -204,6 +218,18 @@ type InitialAdminDef struct {
 	Username     string `mapstructure:"username"`
 	Password     string `mapstructure:"password"`
 	PasswordFile string `mapstructure:"password_file"`
+}
+
+// ServiceAccountDef declares a service account that builtin auth keeps as
+// declared, with the key in api_key_file as its only API key.
+type ServiceAccountDef struct {
+	Name            string   `mapstructure:"name"`
+	Description     string   `mapstructure:"description"`
+	Role            string   `mapstructure:"role"`
+	AllowedSurfaces []string `mapstructure:"allowed_surfaces"`
+	APIKeyFile      string   `mapstructure:"api_key_file"`
+	// APIKey receives the content of APIKeyFile. The key has no inline form.
+	APIKey string `mapstructure:"-"`
 }
 
 // AuthOIDCDef configures OIDC authentication.
@@ -270,6 +296,30 @@ type TrustedProxyRoleMappingDef struct {
 	DefaultProjectAccess *string                          `mapstructure:"default_project_access" yaml:"default_project_access"`
 }
 
+// AuthExternalDef configures the external authorization hook.
+type AuthExternalDef struct {
+	Enabled *bool                     `mapstructure:"enabled"`
+	Token   *ExternalIdentityTokenDef `mapstructure:"token"`
+	AuthZEN *ExternalAuthZENDef       `mapstructure:"authzen"`
+}
+
+// ExternalIdentityTokenDef configures verification of the gateway identity token.
+type ExternalIdentityTokenDef struct {
+	Header         string `mapstructure:"header"`
+	Issuer         string `mapstructure:"issuer"`
+	Audience       string `mapstructure:"audience"`
+	MaxAge         string `mapstructure:"max_age"` // Default: 60s
+	PublicKeysFile string `mapstructure:"public_keys_file"`
+}
+
+// ExternalAuthZENDef configures the AuthZEN policy decision point.
+type ExternalAuthZENDef struct {
+	BaseURL   string `mapstructure:"base_url"`
+	Timeout   string `mapstructure:"timeout"`   // Default: 2s
+	CacheTTL  string `mapstructure:"cache_ttl"` // Default: 0 (no cache)
+	TokenFile string `mapstructure:"token_file"`
+}
+
 // PermissionsDef configures UI and API permissions.
 type PermissionsDef struct {
 	WriteDAGs *bool `mapstructure:"write_dags"`
@@ -298,6 +348,7 @@ type PathsDef struct {
 	EventStoreDir      string `mapstructure:"event_store_dir"`
 	BaseConfig         string `mapstructure:"base_config"`
 	CalendarsDir       string `mapstructure:"calendars_dir"`
+	A2ADir             string `mapstructure:"a2a_dir"`
 	AltDagsDir         string `mapstructure:"alt_dags_dir"`
 	DAGRunsDir         string `mapstructure:"dag_runs_dir"`
 	DAGRunWorkDir      string `mapstructure:"dag_run_work_dir"`
@@ -481,7 +532,7 @@ type SchedulerDef struct {
 	Port                    int    `mapstructure:"port"`
 	LockStaleThreshold      string `mapstructure:"lock_stale_threshold"`      // Default: 30s
 	LockRetryInterval       string `mapstructure:"lock_retry_interval"`       // Default: 5s
-	ZombieDetectionInterval string `mapstructure:"zombie_detection_interval"` // Default: 45s, 0 to disable
+	ZombieDetectionInterval string `mapstructure:"zombie_detection_interval"` // Default: 45s; 0 disables the scheduler's check, and the coordinator then uses 45s
 	RetryFailureWindow      string `mapstructure:"retry_failure_window"`      // Default: 24h, 0 to disable retry scanning. Current limitation: the window is evaluated from the original DAG-run timestamp/day bucket, not the latest failed attempt timestamp.
 	FailoverRecoveryWindow  string `mapstructure:"failover_recovery_window"`  // Default: 2m, 0 to disable
 	HeartbeatInterval       string `mapstructure:"heartbeat_interval"`        // Deprecated: use proc.heartbeat_interval
@@ -535,6 +586,11 @@ type AuditDef struct {
 	RetentionDays *int  `mapstructure:"retention_days"` // Default: 7
 }
 
+// DAGRunsDef configures stored DAG runs.
+type DAGRunsDef struct {
+	RetentionDays *int `mapstructure:"retention_days"` // Default: 0
+}
+
 // EventStoreDef configures the centralized event store.
 type EventStoreDef struct {
 	Enabled       *bool `mapstructure:"enabled"`        // Default: true
@@ -544,6 +600,17 @@ type EventStoreDef struct {
 // WebhooksDef configures webhook trigger endpoints.
 type WebhooksDef struct {
 	MaxPayloadSize *int `mapstructure:"max_payload_size"` // Default: 1MiB
+}
+
+// ConversationsDef configures the agent conversations of chat steps.
+type ConversationsDef struct {
+	MaxSize *int64 `mapstructure:"max_size"` // Default: 256MiB
+}
+
+// A2ADef configures publishing workflows as A2A agents.
+type A2ADef struct {
+	Enabled *bool   `mapstructure:"enabled"`  // Default: false
+	MaxWait *string `mapstructure:"max_wait"` // Default: 30s
 }
 
 // SSEDef configures multiplexed SSE streaming.
@@ -569,6 +636,9 @@ type GitSyncDef struct {
 	AutoSync    *GitSyncAutoSyncDef `mapstructure:"auto_sync"`
 	PushEnabled *bool               `mapstructure:"push_enabled"` // Default: true
 	Commit      *GitSyncCommitDef   `mapstructure:"commit"`
+
+	// InventoryPath is the node inventory file, from the repository root.
+	InventoryPath string `mapstructure:"inventory_path"`
 }
 
 // GitSyncAuthDef configures Git authentication.

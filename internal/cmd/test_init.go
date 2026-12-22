@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -36,7 +36,7 @@ func checkInitArgs(opts testOptions, args []string) error {
 
 // initUnfinished ends the report of a written case whose run did not
 // finish, since no run observed its expect.
-const initUnfinished = "the run did not finish, so the written expect is status: succeeded, not the run's result"
+const initUnfinished = "The run did not finish, so the written expect is status: succeeded, not the run's result."
 
 // factsOfRun checks a case's run against the run's own facts, which pass
 // once the run finishes.
@@ -50,6 +50,9 @@ func factsOfRun(_ dagtest.Expect, tc *testCase, status *ir.DAGRunStatus) dagtest
 // finish, expects status: succeeded, and its report follows the path. An
 // interrupted run writes nothing.
 func runTestInit(ctx *Context, dagPath string, opts testOptions) error {
+	if err := ctx.refuseBlocked(dagPath); err != nil {
+		return &exitStatusError{code: testExitInvalid, err: err}
+	}
 	draft, err := dagtest.NewDraft(ctx, dagPath, testLoadOptions(ctx)...)
 	if err != nil {
 		return &exitStatusError{code: testExitInvalid, err: err}
@@ -72,14 +75,15 @@ func runTestInit(ctx *Context, dagPath string, opts testOptions) error {
 		return err
 	}
 	result.file = testReportPath(abs)
-	report := &testReport{out: ctx.Command.OutOrStdout()}
+	out := ctx.Command.OutOrStdout()
+	report := &testReport{out: out, color: paletteFor(out), verbose: opts.verbose}
 	report.printf("%s\n", result.file)
 	if result.result() == resultPass {
 		return nil
 	}
 	report.writeCase(result)
 	if result.result() == resultFail {
-		report.printf("  %s\n", initUnfinished)
+		report.writeDetail(stylePlain, initUnfinished)
 	}
 	// The report already names why the written case does not pass.
 	ctx.Command.SilenceErrors = true

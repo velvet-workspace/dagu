@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //go:build !windows
@@ -66,9 +66,4 @@ func TestCloseBrowserWaitsForProcessGroup(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("did not return after the process group exited")
 	}
-}
-
-// profileHolders reports nothing: profile removal has not failed on Unix.
-func profileHolders(string) string {
-	return ""
 }

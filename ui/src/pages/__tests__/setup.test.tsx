@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -18,6 +18,9 @@ import { useAuth } from '@/contexts/AuthContext';
 import { UserPreferencesProvider } from '@/contexts/UserPreference';
 import { I18nProvider } from '@/i18n/I18nProvider';
 import SetupPage from '../setup';
+import { preloadStaticCatalogs } from '@/test/catalogs';
+
+preloadStaticCatalogs();
 
 const navigateMock = vi.fn();
 const setupMock = vi.fn();
@@ -175,6 +178,20 @@ describe('SetupPage', () => {
       user: { id: '1', username: 'admin-user', role: 'admin' },
     });
     expect(navigateMock).toHaveBeenCalledWith('/', { replace: true });
+  });
+
+  // A new install can reuse the URL of an earlier one, whose dismissed
+  // getting started checklist and Dagu Cloud offer this browser still keeps.
+  it('shows the first steps again on a new install at a used URL', async () => {
+    localStorage.setItem('dagu.gettingStarted:local', 'dismissed');
+    localStorage.setItem('dagu.monitoringOffer:local', 'dismissed');
+    renderPage();
+
+    createAdmin();
+
+    await waitFor(() => expect(completeSetupMock).toHaveBeenCalled());
+    expect(localStorage.getItem('dagu.gettingStarted:local')).toBeNull();
+    expect(localStorage.getItem('dagu.monitoringOffer:local')).toBeNull();
   });
 
   // Links such as the startup banner's point at a section of a page.

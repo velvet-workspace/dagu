@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -261,6 +261,7 @@ func TestListDAGsIgnoresPinStoreError(t *testing.T) {
 
 // Pins never change DAG files, so Git sync read-only mode allows them.
 func TestPinDAGAllowedInGitSyncReadOnlyMode(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t, test.WithConfigMutator(func(cfg *config.Config) {
 		cfg.GitSync.Enabled = true
 		cfg.GitSync.PushEnabled = false

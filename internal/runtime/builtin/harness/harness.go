@@ -1,9 +1,10 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package harness
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -12,14 +13,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	goruntime "runtime"
+	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/runenv"
 
+	"github.com/dagucloud/dagu/v2/internal/agentcli"
 	"github.com/dagucloud/dagu/v2/internal/cmn/cmdutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
@@ -29,10 +33,10 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	dockerexec "github.com/dagucloud/dagu/v2/internal/runtime/builtin/docker"
+	"github.com/dagucloud/dagu/v2/internal/runtime/builtin/internal/agenttools"
 	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
 	"github.com/dagucloud/dagu/v2/internal/runtime/modelusage"
 	"github.com/dagucloud/dagu/v2/internal/runtime/resourcelimit"
-	"github.com/dagucloud/dagu/v2/internal/runtime/untrusted"
 	"github.com/goccy/go-yaml"
 	dockerclient "github.com/moby/moby/client"
 )
@@ -46,17 +50,35 @@ var _ executor.ProgressCallbackAware = (*harnessExecutor)(nil)
 var _ executor.NodeStatusDeterminer = (*harnessExecutor)(nil)
 var _ executor.PushBackAware = (*harnessExecutor)(nil)
 var _ executor.PushBackPreviousStdoutAware = (*harnessExecutor)(nil)
+var _ executor.RepeatCheckAware = (*harnessExecutor)(nil)
+var _ executor.SecretMaskerAware = (*harnessExecutor)(nil)
 
 const failedStdoutTailLimit = 1024
 
 type providerConfig struct {
-	name       string
-	provider   *providerDescriptor
+	name string
+	// cli is the built-in CLI of the attempt, or nil for an entry of
+	// harnesses, which definition holds.
+	cli        *agentcli.CLI
 	definition *ir.HarnessDefinition
 	flags      map[string]any
-	managed    bool
-	required   bool
-	modeReason string
+	// args go after the prefix arguments of the CLI: the adapter of a model
+	// connection can add them.
+	args []string
+	// mode is how an attempt of a CLI that has a managed server runs.
+	mode agentcli.ManagedMode
+	// skillAgent is the agent of the provider in the skills installer, or
+	// nil when the installer does not know the provider.
+	skillAgent *agentcli.SkillAgent
+	// skillRoot is the folder of the working directory whose skills folder
+	// gets the skills of the step for the attempt, or "" when the step has
+	// none.
+	skillRoot string
+	// connection is the model connection of an attempt of a CLI with an
+	// adapter, or "". model and effort are the model and the effort level
+	// of an attempt on it, or "" for none.
+	connection    string
+	model, effort string
 }
 
 type containerRunResult struct {
@@ -67,6 +89,8 @@ type containerRunResult struct {
 type harnessExecutor struct {
 	mu                     sync.Mutex
 	process                *cmdutil.ManagedProcess
+	skillCancel            context.CancelFunc
+	gatewayCancel          context.CancelFunc
 	acpCancel              context.CancelFunc
 	acpClient              *acpHarnessClient
 	acpStopCode            int
@@ -78,6 +102,7 @@ type harnessExecutor struct {
 	stderrTail             *executor.TailWriter
 	step                   ir.Step
 	configs                []providerConfig
+	skills                 []ir.HarnessSkill
 	prompt                 string
 	script                 string // piped to stdin if present
 	workDir                string
@@ -86,12 +111,27 @@ type harnessExecutor struct {
 	pushBackInputs         map[string]string
 	pushBackIteration      int
 	pushBackPreviousStdout string
+	repeatCheck            *executor.RepeatCheck
 	agentSession           *ir.AgentSession
 	progressCallback       func()
+	maskSecrets            func(values ...string)
 	managedHost            opencodehost.Config
 	promptSubmitted        bool
 	determinedStatus       ir.NodeStatus
 	hasDeterminedStatus    bool
+	// reconcileInterval and jobGracePeriod replace managedReconcileInterval
+	// and managedJobGracePeriod when set.
+	reconcileInterval time.Duration
+	jobGracePeriod    time.Duration
+	// mcpSession is the MCP gateway policy of the latest attempt, whose
+	// holds of a 429 the next attempt keeps.
+	mcpSession *agenttools.MCPSession
+	// projectSkills are the skills of the skills directory that each attempt
+	// gets in the working directory.
+	projectSkills []ir.SkillEntry
+	// skillPrompt ends the prompt of the current attempt: it names the
+	// skills of the step and where the attempt's provider finds them.
+	skillPrompt string
 
 	// container-run state (SDK path); set under mu while a containerized step runs
 	containerClient *dockerexec.Client
@@ -184,6 +224,8 @@ func (e *harnessExecutor) stop(req cmdutil.StopRequest) error {
 	}
 	acpCancel, acpClient := e.acpCancel, e.acpClient
 	managedCancel := e.managedCancel
+	skillCancel := e.skillCancel
+	gatewayCancel := e.gatewayCancel
 	process := e.process
 	cli := e.containerClient
 	containerCancel := e.containerCancel
@@ -192,6 +234,12 @@ func (e *harnessExecutor) stop(req cmdutil.StopRequest) error {
 	e.sharedContainerCancel = nil
 	e.mu.Unlock()
 
+	if skillCancel != nil && req.Intent.IsTermination() {
+		skillCancel()
+	}
+	if gatewayCancel != nil && req.Intent.IsTermination() {
+		gatewayCancel()
+	}
 	if acpCancel != nil && req.Intent.IsTermination() {
 		// A graceful stop lets the agent end its turn; the run escalates to a
 		// forced stop once max_clean_up_time_sec elapses.
@@ -227,6 +275,12 @@ func (e *harnessExecutor) stop(req cmdutil.StopRequest) error {
 	return stopErr
 }
 
+// SetSecretMasker implements executor.SecretMaskerAware: the step's logs
+// and outputs mask the relay secret of each attempt on a model connection.
+func (e *harnessExecutor) SetSecretMasker(mask func(values ...string)) {
+	e.maskSecrets = mask
+}
+
 func (e *harnessExecutor) SetPushBackContext(inputs map[string]string, iteration int) {
 	e.pushBackInputs = maps.Clone(inputs)
 	e.pushBackIteration = iteration
@@ -236,13 +290,38 @@ func (e *harnessExecutor) SetPushBackPreviousStdout(path string) {
 	e.pushBackPreviousStdout = path
 }
 
+func (e *harnessExecutor) SetRepeatCheck(check executor.RepeatCheck) {
+	e.repeatCheck = &check
+}
+
+// effectivePrompt is the prompt with the context of a push-back and of a
+// failed repeat check, when the step has them.
 func (e *harnessExecutor) effectivePrompt() string {
+	prompt := e.pushBackPrompt()
+	if e.repeatCheck == nil {
+		return prompt
+	}
+	var sb strings.Builder
+	sb.WriteString(prompt)
+	sb.WriteString("\n\n## Repeat Context\n\n")
+	if e.repeatCheck.Limit > 0 {
+		fmt.Fprintf(&sb, "Attempt: %d of %d\n", e.repeatCheck.Attempt, e.repeatCheck.Limit)
+	} else {
+		fmt.Fprintf(&sb, "Attempt: %d\n", e.repeatCheck.Attempt)
+	}
+	fmt.Fprintf(&sb, "The check `%s` failed. Last output: %s\n", e.repeatCheck.Command, e.repeatCheck.OutputFile)
+	sb.WriteString("The work is done only when this check passes. Read the output and fix what it reports, even if the task above does not mention it.")
+	return sb.String()
+}
+
+func (e *harnessExecutor) pushBackPrompt() string {
+	prompt := e.prompt + e.skillPrompt
 	if e.pushBackIteration == 0 {
-		return e.prompt
+		return prompt
 	}
 
 	var sb strings.Builder
-	sb.WriteString(e.prompt)
+	sb.WriteString(prompt)
 	sb.WriteString("\n\n## Push-back Context\n\n")
 	fmt.Fprintf(&sb, "Push-back iteration: %d\n", e.pushBackIteration)
 	if e.pushBackPreviousStdout != "" {
@@ -269,6 +348,23 @@ func (e *harnessExecutor) Run(ctx context.Context) error {
 	var lastErr error
 
 	for i, cfg := range e.configs {
+		if cfg.skillRoot != "" {
+			if _, err := e.provisionSkills(ctx, cfg); err != nil {
+				e.mu.Lock()
+				stopCode := e.acpStopCode
+				stopped := e.stopRequested
+				e.mu.Unlock()
+				switch {
+				case errors.Is(ctx.Err(), context.DeadlineExceeded):
+					e.exitCode = 124
+				case stopped && stopCode != 0:
+					e.exitCode = stopCode
+				default:
+					e.exitCode = 1
+				}
+				return err
+			}
+		}
 		stdout, err := e.runOnce(ctx, cfg)
 		if err == nil {
 			e.exitCode = 0
@@ -303,6 +399,15 @@ func (e *harnessExecutor) Run(ctx context.Context) error {
 		}
 		if e.isStopRequested() {
 			// A graceful stop leaves ctx intact; a stopped step starts no fallback.
+			e.mu.Lock()
+			stopCode := e.acpStopCode
+			e.mu.Unlock()
+			if stopCode != 0 {
+				e.exitCode = stopCode
+			}
+			return err
+		}
+		if _, final := errors.AsType[noFallbackError](err); final {
 			return err
 		}
 		if i+1 < len(e.configs) {
@@ -326,10 +431,6 @@ func (e *harnessExecutor) Run(ctx context.Context) error {
 	return nil
 }
 
-// RunsUntrusted implements executor.UntrustedRunner: each process of the
-// harness starts through untrusted.StartManagedProcess.
-func (*harnessExecutor) RunsUntrusted() {}
-
 func (e *harnessExecutor) isStopRequested() bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -339,34 +440,20 @@ func (e *harnessExecutor) isStopRequested() bool {
 // runOnce dispatches one provider attempt to its protocol and execution backend.
 func (e *harnessExecutor) runOnce(ctx context.Context, cfg providerConfig) (*os.File, error) {
 	hasRootContainer := rootContainerConfigured(ctx)
-	if untrusted.FromContext(ctx) != nil {
-		// An untrusted step runs its agent as a process of the host, never in a
-		// container or in the managed OpenCode service of the server (Spec 103).
-		if e.step.Container != nil || hasRootContainer {
-			return nil, fmt.Errorf("harness: untrusted step %q cannot run in a container", e.step.Name)
-		}
-		if cfg.managed {
-			if cfg.required {
-				return nil, fmt.Errorf("harness: untrusted step %q cannot use the managed OpenCode service", e.step.Name)
-			}
-			_, _ = fmt.Fprintln(e.stderrWriter(), "harness: using legacy OpenCode CLI because the step is untrusted")
-			cfg.managed = false
-		}
-	}
 	if cfg.definition != nil && cfg.definition.Protocol == ir.HarnessProtocolACP {
 		// An ACP agent does not report what its models used.
 		modelusage.FromContext(ctx).MarkNotReported(cfg.name)
-		return e.runACP(ctx, cfg)
+		return e.runACP(ctx, cfg, agentcli.FoldScript(e.effectivePrompt(), e.script))
 	}
-	if cfg.managed && e.step.Container == nil && !hasRootContainer {
+	if cfg.mode.Managed && e.step.Container == nil && !hasRootContainer {
 		host, available, err := opencodehost.ConfigFromContext(ctx)
-		if err != nil && cfg.required {
+		if err != nil && cfg.mode.Required {
 			return nil, fmt.Errorf("harness: managed OpenCode is unavailable: %w", err)
 		}
 		fallbackReported := false
 		if err == nil && available {
 			stdout, managedErr := e.runManagedOpenCode(ctx, cfg, host)
-			if managedErr == nil || cfg.required || ctx.Err() != nil || e.isStopRequested() {
+			if managedErr == nil || cfg.mode.Required || ctx.Err() != nil || e.isStopRequested() {
 				return stdout, managedErr
 			}
 			e.mu.Lock()
@@ -385,23 +472,26 @@ func (e *harnessExecutor) runOnce(ctx context.Context, cfg providerConfig) (*os.
 			_, _ = fmt.Fprintf(e.stderrWriter(), "harness: managed OpenCode is unavailable; using legacy CLI: %v\n", err)
 			fallbackReported = true
 		}
-		if cfg.required {
+		if cfg.mode.Required {
 			return nil, errors.New("harness: managed OpenCode requires a Dagu server or worker execution host")
 		}
 		if !fallbackReported {
 			_, _ = fmt.Fprintln(e.stderrWriter(), "harness: using legacy OpenCode CLI because no managed execution host is available")
 		}
-	} else if cfg.managed {
-		if cfg.required {
+	} else if cfg.mode.Managed {
+		if cfg.mode.Required {
 			return nil, errors.New("harness: managed OpenCode is not supported inside containers")
 		}
 		_, _ = fmt.Fprintln(e.stderrWriter(), "harness: using legacy OpenCode CLI because the step runs in a container")
-	} else if cfg.modeReason != "" {
-		_, _ = fmt.Fprintln(e.stderrWriter(), "harness: using legacy OpenCode CLI: "+cfg.modeReason)
+	} else if cfg.mode.Reason != "" {
+		_, _ = fmt.Fprintln(e.stderrWriter(), "harness: using legacy OpenCode CLI: "+cfg.mode.Reason)
 	}
 
-	// A coding agent's command line does not report what its models used.
-	modelusage.FromContext(ctx).MarkNotReported(cfg.name)
+	// Dagu reads no usage of a CLI in a container, which runs on its own
+	// sign-in. On the host, the attempt reads it (runHostSubprocessOnce).
+	if e.step.Container != nil || hasRootContainer {
+		modelusage.FromContext(ctx).MarkNotReported(cfg.name)
+	}
 
 	if e.step.Container != nil {
 		return e.runContainerOnce(ctx, cfg)
@@ -420,8 +510,34 @@ func rootContainerConfigured(ctx context.Context) bool {
 }
 
 // runHostSubprocessOnce runs the agent CLI as a host subprocess (the
-// non-container path). Unchanged from the original runOnce behavior.
+// non-container path). An attempt on a model connection runs it through the
+// relay of the attempt, which reads the usage of its models from the
+// answers; one on the CLI's own sign-in has the CLI export that usage to a
+// receiver of the attempt, when the CLI can.
 func (e *harnessExecutor) runHostSubprocessOnce(ctx context.Context, cfg providerConfig) (*os.File, error) {
+	at, err := e.startAttempt(ctx, cfg, nil)
+	if err != nil {
+		e.exitCode = 1
+		return nil, err
+	}
+	defer at.close(ctx)
+	cfg, stderr, conn := at.cfg, at.stepLog, at.conn
+	var usage *usageReceiver
+	if conn == nil {
+		if usage = startUsageReceiver(ctx, cfg, stderr); usage != nil {
+			defer usage.close()
+			cfg.args = append(slices.Clone(cfg.args), usage.args()...)
+		}
+	}
+	var gateway *attemptGateway
+	if e.step.HarnessMCPServers != nil {
+		if gateway, err = e.startAttemptGateway(ctx, cfg, stderr, at.files); err != nil {
+			e.exitCode = 1
+			return nil, err
+		}
+		defer gateway.close()
+	}
+
 	e.mu.Lock()
 	// Checked under the lock that registers the backend, so a stop either
 	// keeps it from starting or finds it to stop.
@@ -431,13 +547,16 @@ func (e *harnessExecutor) runHostSubprocessOnce(ctx context.Context, cfg provide
 	}
 
 	env := runtime.GetEnv(ctx)
-	tw := executor.NewTailWriterWithEncoding(e.stderrWriter(), 0, env.LogEncodingCharset)
+	tw := executor.NewTailWriterWithEncoding(stderr, 0, env.LogEncodingCharset)
 	e.stderrTail = tw
 	args, stdin, err := cfg.buildInvocation(e.effectivePrompt(), e.script)
 	if err != nil {
 		e.exitCode = 1
 		e.mu.Unlock()
 		return nil, err
+	}
+	if gateway != nil {
+		args = slices.Concat(gateway.args, args)
 	}
 
 	stdout, err := newStdoutSpool()
@@ -454,6 +573,15 @@ func (e *harnessExecutor) runHostSubprocessOnce(ctx context.Context, cfg provide
 		e.mu.Unlock()
 		return nil, err
 	}
+	if conn != nil {
+		cmd.Env = conn.environ(cmd.Env)
+	}
+	if usage != nil {
+		cmd.Env = usage.environ(cmd.Env)
+	}
+	if gateway != nil {
+		cmd.Env = agentcli.LoopbackNoProxy(append(cmd.Env, gateway.env...))
+	}
 
 	if cmd.Dir != "" {
 		if err := os.MkdirAll(cmd.Dir, 0o750); err != nil {
@@ -464,10 +592,31 @@ func (e *harnessExecutor) runHostSubprocessOnce(ctx context.Context, cfg provide
 		}
 	}
 
-	return e.startAndWaitLocked(ctx, cmd, stdout, tw, env.LogEncodingCharset)
+	out, err := e.startAndWaitLocked(ctx, cmd, stdout, tw, env.LogEncodingCharset)
+	// The CLI has exited, so the relay settles the reason that the gateway
+	// gave the latest request, and the relay or the receiver the usage of
+	// every model request, whatever the outcome of the attempt.
+	var reason error
+	if conn != nil {
+		reason = conn.settle()
+	}
+	if !conn.meteredUsage() && !usage.settle(ctx) {
+		modelusage.FromContext(ctx).MarkNotReported(cfg.name)
+	}
+	if err == nil && gateway != nil {
+		if missed := gateway.missed(); missed != nil {
+			e.exitCode = 1
+			_ = cleanupStdoutSpool(out)
+			return nil, missed
+		}
+	}
+	if err != nil && conn != nil {
+		return out, conn.failed(err, reason)
+	}
+	return out, err
 }
 
-func (e *harnessExecutor) invocationCommand(ctx context.Context, cfg providerConfig, args []string, stdin io.Reader, stdout *os.File, stderr io.Writer) (*exec.Cmd, error) {
+func (e *harnessExecutor) invocationCommand(ctx context.Context, cfg providerConfig, args []string, stdin []byte, stdout *os.File, stderr io.Writer) (*exec.Cmd, error) {
 	envs := runtime.AllEnvsMap(ctx)
 	binaryPath, err := resolveBinaryPath(cfg.binaryName(), e.workDir, envs)
 	if err != nil {
@@ -477,7 +626,7 @@ func (e *harnessExecutor) invocationCommand(ctx context.Context, cfg providerCon
 		return nil, fmt.Errorf("harness: failed to resolve binary %q: %w", cfg.binaryName(), err)
 	}
 
-	cmd := exec.CommandContext(ctx, binaryPath, args...)
+	cmd := exec.CommandContext(ctx, binaryPath, args...) //nolint:gosec // Running the DAG's harness CLI is the step's purpose.
 	// The managed process owns cancellation so the entire process group stops
 	// before the cancellation result is reported.
 	cmd.Cancel = nil
@@ -494,7 +643,7 @@ func (e *harnessExecutor) invocationCommand(ctx context.Context, cfg providerCon
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	if stdin != nil {
-		cmd.Stdin = stdin
+		cmd.Stdin = bytes.NewReader(stdin)
 	}
 	return cmd, nil
 }
@@ -615,16 +764,6 @@ func (e *harnessExecutor) runContainerOnce(ctx context.Context, cfg providerConf
 		e.mu.Unlock()
 		return nil, err
 	}
-	if stdin != nil {
-		// Client.Run has no stdin. The script + container combination is rejected
-		// earlier at validation (validateHarnessStep); this guards the remaining
-		// stdin source — a custom harness with prompt_mode: stdin — which can only
-		// be known after provider resolution. The CLI providers we containerize
-		// (claude/codex/copilot) pass the prompt as argv, not stdin.
-		e.exitCode = 1
-		e.mu.Unlock()
-		return nil, fmt.Errorf("harness: containerized harness does not support stdin input (prompt_mode: stdin); use a provider that passes the prompt as arguments")
-	}
 
 	expanded, err := dockerexec.EvalContainerFields(ctx, *e.step.Container)
 	if err != nil {
@@ -726,7 +865,7 @@ func (e *harnessExecutor) runContainerOnce(ctx context.Context, cfg providerConf
 	// cancel branch waits for it to unwind rather than stopping the container here.
 	runDone := make(chan containerRunResult, 1)
 	go func() {
-		ec, re := cli.Run(runCtx, runCmd, stdout, tw)
+		ec, re := cli.Run(runCtx, runCmd, stdin, stdout, tw)
 		runDone <- containerRunResult{exitCode: ec, err: re}
 	}()
 
@@ -795,11 +934,6 @@ func (e *harnessExecutor) runSharedContainerOnce(ctx context.Context, cfg provid
 		e.mu.Unlock()
 		return nil, err
 	}
-	if stdin != nil {
-		e.exitCode = 1
-		e.mu.Unlock()
-		return nil, fmt.Errorf("harness: containerized harness does not support stdin input (prompt_mode: stdin); use a provider that passes the prompt as arguments")
-	}
 
 	cli := dockerexec.GetContainerClient(ctx)
 	if cli == nil {
@@ -827,7 +961,7 @@ func (e *harnessExecutor) runSharedContainerOnce(ctx context.Context, cfg provid
 	}()
 
 	runCmd := append([]string{cfg.binaryName()}, args...)
-	exitCode, runErr := cli.Exec(runCtx, runCmd, stdout, tw, dockerexec.ExecOptions{
+	exitCode, runErr := cli.Exec(runCtx, runCmd, stdin, stdout, tw, dockerexec.ExecOptions{
 		Env:               sharedContainerHarnessEnv(env.UserEnvsMap()),
 		Direct:            true,
 		TerminateOnCancel: true,
@@ -888,7 +1022,7 @@ func sharedContainerHarnessEnv(userEnv map[string]string) []string {
 }
 
 func (e *harnessExecutor) startAndWaitLocked(ctx context.Context, cmd *exec.Cmd, stdout *os.File, tw *executor.TailWriter, logEncoding string) (*os.File, error) {
-	process, err := untrusted.StartManagedProcess(ctx, cmd)
+	process, err := cmdutil.StartManagedProcess(cmd)
 	if err != nil {
 		e.exitCode = exitCodeFromError(err)
 		_ = cleanupStdoutSpool(stdout)
@@ -896,6 +1030,7 @@ func (e *harnessExecutor) startAndWaitLocked(ctx context.Context, cmd *exec.Cmd,
 		return nil, formatProcessFailure(err, tw.Tail(), "")
 	}
 	e.process = process
+	provisioning := e.skillCancel != nil
 	if guard := resourcelimit.FromContext(ctx); guard != nil {
 		if err := guard.AssignProcess(process.PID()); err != nil {
 			logger.Warn(ctx, "Resource limits requested but process assignment failed", tag.Error(err))
@@ -911,7 +1046,13 @@ func (e *harnessExecutor) startAndWaitLocked(ctx context.Context, cmd *exec.Cmd,
 
 	select {
 	case <-ctx.Done():
-		_ = e.stop(cmdutil.StopRequest{Intent: cmdutil.ForceTermination(), Reason: cmdutil.StopReasonTimeout})
+		req := cmdutil.StopRequest{Intent: cmdutil.ForceTermination(), Reason: cmdutil.StopReasonTimeout}
+		if provisioning {
+			// Internal cleanup must not overwrite the externally requested stop code.
+			_, _ = process.Stop(req)
+		} else {
+			_ = e.stop(req)
+		}
 		<-waitDone
 		e.exitCode = 124
 		_ = cleanupStdoutSpool(stdout)
@@ -964,94 +1105,30 @@ func (e *harnessExecutor) stderrWriter() io.Writer {
 	return e.stderr
 }
 
-// reservedKeys are config keys consumed by the harness executor itself, not passed as CLI flags.
-var reservedKeys = map[string]bool{
-	"provider":       true,
-	"fallback":       true,
-	"managed":        true,
-	acpPermissionKey: true,
-}
-
-// configToFlags converts config map entries into CLI flags.
-// Keys become --key, values are type-dependent:
-//   - string → --key value
-//   - bool true → --key (false is omitted)
-//   - number → --key N
-//   - []any → --key v1 --key v2 (repeated)
-//
-// Reserved keys are skipped. Built-in providers normalize snake_case keys to
-// kebab-case. Keys are sorted for deterministic output.
-func configToFlags(cfg map[string]any, definition *ir.HarnessDefinition) []string {
-	keys := make([]string, 0, len(cfg))
-	for k := range cfg {
-		if reservedKeys[k] {
-			continue
-		}
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-
-	var args []string
-	for _, key := range keys {
-		flag := flagTokenForKey(key, definition)
-		switch v := cfg[key].(type) {
-		case bool:
-			if v {
-				args = append(args, flag)
-			}
-		case string:
-			if v != "" {
-				args = append(args, flag, v)
-			}
-		case int:
-			args = append(args, flag, strconv.Itoa(v))
-		case int8:
-			args = append(args, flag, strconv.FormatInt(int64(v), 10))
-		case int16:
-			args = append(args, flag, strconv.FormatInt(int64(v), 10))
-		case int32:
-			args = append(args, flag, strconv.FormatInt(int64(v), 10))
-		case int64:
-			args = append(args, flag, strconv.FormatInt(v, 10))
-		case uint:
-			args = append(args, flag, strconv.FormatUint(uint64(v), 10))
-		case uint8:
-			args = append(args, flag, strconv.FormatUint(uint64(v), 10))
-		case uint16:
-			args = append(args, flag, strconv.FormatUint(uint64(v), 10))
-		case uint32:
-			args = append(args, flag, strconv.FormatUint(uint64(v), 10))
-		case uint64:
-			args = append(args, flag, strconv.FormatUint(v, 10))
-		case float32:
-			args = append(args, flag, strconv.FormatFloat(float64(v), 'f', -1, 32))
-		case float64:
-			if v == float64(int(v)) {
-				args = append(args, flag, strconv.Itoa(int(v)))
-			} else {
-				args = append(args, flag, strconv.FormatFloat(v, 'f', -1, 64))
-			}
-		case []string:
-			for _, item := range v {
-				args = append(args, flag, item)
-			}
-		case []any:
-			for _, item := range v {
-				args = append(args, flag, fmt.Sprint(item))
-			}
-		}
-	}
-	return args
-}
-
 func newHarness(ctx context.Context, step ir.Step) (executor.Executor, error) {
 	if err := validatePromptCommand(step); err != nil {
 		return nil, err
 	}
-
-	cfg := normalizeConfigMap(step.ExecutorConfig.Config)
-	var defs ir.HarnessDefinitions
+	if len(step.HarnessPromptFiles) > 0 {
+		return nil, fmt.Errorf("harness: prompt files must be resolved before executor creation")
+	}
 	env := runtime.GetEnv(ctx)
+	uses, err := checkModelConnections(ctx, step, env.DAG)
+	if err != nil {
+		return nil, err
+	}
+
+	var skills []ir.HarnessSkill
+	if raw, ok := step.ExecutorConfig.Config["skills"]; ok {
+		var err error
+		skills, err = ir.ParseHarnessSkills(raw)
+		if err != nil {
+			return nil, err
+		}
+	}
+	cfg := normalizeConfigMap(step.ExecutorConfig.Config)
+	delete(cfg, "skills")
+	var defs ir.HarnessDefinitions
 	if env.DAG != nil {
 		defs = env.DAG.Harnesses
 	}
@@ -1060,27 +1137,70 @@ func newHarness(ctx context.Context, step ir.Step) (executor.Executor, error) {
 		return nil, err
 	}
 	dropInheritedRemoteOptions(&configs[0], step.ExecutorConfig.Metadata)
+	if err := checkArgs(configs); err != nil {
+		return nil, err
+	}
+	for _, use := range uses {
+		useModelConnection(&configs[use.Attempt], use)
+	}
 
 	prompt := extractPrompt(step)
+	projectSkills := workDirSkills(step, configs[0])
+	if len(skills) > 0 || len(projectSkills) > 0 {
+		for i := range configs {
+			if err := configureSkillProvider(&configs[i], len(skills) > 0); err != nil {
+				return nil, err
+			}
+			if err := validateSkillWorkingDirectory(configs[i], env.WorkingDir); err != nil {
+				return nil, err
+			}
+		}
+	}
+	if err := checkMCPServers(step, env.DAG, configs, prompt); err != nil {
+		return nil, err
+	}
 
-	return &harnessExecutor{
-		stdout:  os.Stdout,
-		stderr:  os.Stderr,
-		step:    step,
-		configs: configs,
-		prompt:  prompt,
-		script:  step.Script,
-		workDir: env.WorkingDir,
-	}, nil
+	e := &harnessExecutor{
+		stdout:        os.Stdout,
+		stderr:        os.Stderr,
+		step:          step,
+		configs:       configs,
+		skills:        skills,
+		projectSkills: projectSkills,
+		prompt:        prompt,
+		script:        step.Script,
+		workDir:       env.WorkingDir,
+	}
+	if step.AgentRun != nil {
+		return newAgentHarness(ctx, e)
+	}
+	return e, nil
+}
+
+// workDirSkills returns the skills of the skills directory that each attempt
+// of step gets in the working directory: those of a harness.run step, and
+// those of an agent.run step whose provider, that of cfg, takes them there
+// (Spec 091 "Skills").
+func workDirSkills(step ir.Step, cfg providerConfig) []ir.SkillEntry {
+	run := step.AgentRun
+	if run == nil {
+		return step.HarnessSkills
+	}
+	if _, ok := cfg.provider().Skills().(agentcli.SkillWorkDir); !ok || run.CLI == nil {
+		return nil
+	}
+	return run.CLI.Skills
 }
 
 // dropInheritedRemoteOptions removes DAG-level options that a step inherited
 // before its provider resolved to a remote ACP agent, which accepts none.
 // Options set on the step itself remain, so the attempt still rejects them.
+// A DAG-level session is dropped for any ACP agent, local or remote.
 func dropInheritedRemoteOptions(cfg *providerConfig, metadata map[string]any) {
-	if cfg.definition == nil || !cfg.definition.IsRemote() {
+	if cfg.definition == nil || cfg.definition.Protocol != ir.HarnessProtocolACP {
 		return
 	}
+	remote := cfg.definition.IsRemote()
 	var keys []string
 	switch inherited := metadata[ir.HarnessInheritedOptionsKey].(type) {
 	case []string:
@@ -1093,7 +1213,7 @@ func dropInheritedRemoteOptions(cfg *providerConfig, metadata map[string]any) {
 		}
 	}
 	for _, key := range keys {
-		if !reservedKeys[key] {
+		if key == acpSessionKey || (remote && !agentcli.IsReservedKey(key)) {
 			delete(cfg.flags, key)
 		}
 	}
@@ -1116,29 +1236,68 @@ func buildProviderConfigs(cfg map[string]any, defs ir.HarnessDefinitions) ([]pro
 	configs := make([]providerConfig, 0, len(attempts))
 	for i := range attempts {
 		resolved, err := resolveProvider(attempts[i], defs)
+		if err == nil {
+			err = takeArgs(attempts[i])
+		}
 		if err != nil {
 			if i == 0 {
 				return nil, err
 			}
 			return nil, fmt.Errorf("harness: invalid fallback[%d]: %w", i-1, err)
 		}
-		resolved.flags = mergeProviderDefaultConfig(resolved.provider, attempts[i])
-		if resolved.name == "opencode" && resolved.definition == nil {
-			mode, managedErr := opencodehost.Mode(resolved.flags)
+		if resolved.definition == nil || resolved.definition.Protocol != ir.HarnessProtocolACP {
+			// Only an ACP agent takes these as opaque strings; a CLI keeps the coercion of its flags.
+			for _, key := range []string{acpSessionKey, acpSessionConfigKey} {
+				if value, ok := attempts[i][key]; ok {
+					attempts[i][key] = normalizeConfigValue(value)
+				}
+			}
+		}
+		resolved.flags = mergeProviderDefaultConfig(resolved.cli, attempts[i])
+		if managed := resolved.provider().Invocation().Managed; managed != nil {
+			mode, managedErr := managed(resolved.flags)
 			if managedErr != nil {
 				if i == 0 {
 					return nil, managedErr
 				}
 				return nil, fmt.Errorf("harness: invalid fallback[%d]: %w", i-1, managedErr)
 			}
-			resolved.managed = mode.Managed
-			resolved.required = mode.Required
-			resolved.modeReason = mode.Reason
+			resolved.mode = mode
 		}
 		configs = append(configs, resolved)
 	}
 
 	return configs, nil
+}
+
+// checkArgs fails when an attempt of configs holds args beside a key that
+// its provider cannot take (Spec 067 "Arguments"). It runs once the
+// provider of each attempt has resolved and the options that a remote ACP
+// agent does not inherit are gone.
+func checkArgs(configs []providerConfig) error {
+	for i, cfg := range configs {
+		if err := cfg.provider().ArgsError(cfg.flags); err != nil {
+			if i == 0 {
+				return err
+			}
+			return fmt.Errorf("harness: invalid fallback[%d]: %w", i-1, err)
+		}
+	}
+	return nil
+}
+
+// takeArgs replaces args in attempt with its strings, which Invocation.Flags
+// passes as written.
+func takeArgs(attempt map[string]any) error {
+	if _, ok := attempt[ir.HarnessArgsKey]; !ok {
+		return nil
+	}
+	args, err := ir.HarnessArgs(attempt)
+	if err != nil {
+		return fmt.Errorf("harness: %w", err)
+	}
+	attempt[ir.HarnessArgsKey] = args
+	return nil
 }
 
 func extractFallbackConfigs(cfg map[string]any) (map[string]any, []map[string]any, error) {
@@ -1185,33 +1344,22 @@ func resolveProvider(cfg map[string]any, defs ir.HarnessDefinitions) (providerCo
 	if isTemplatedValue(providerName) {
 		return providerConfig{}, fmt.Errorf("harness: unresolved provider template %q", providerName)
 	}
-	if defs != nil {
-		if def, ok := defs[providerName]; ok && def != nil {
-			return providerConfig{
-				name:       providerName,
-				definition: cloneDefinition(def),
-			}, nil
-		}
-	}
-	if ir.IsBuiltinCLIHarnessProvider(providerName) {
-		provider, err := getProvider(providerName)
-		if err != nil {
-			return providerConfig{}, err
-		}
-		return providerConfig{
-			name:     provider.name,
-			provider: provider,
-		}, nil
+	provider := agentcli.Resolve(providerName, defs)
+	switch {
+	case provider.Definition != nil:
+		return providerConfig{name: providerName, definition: cloneDefinition(provider.Definition)}, nil
+	case provider.CLI != nil:
+		return providerConfig{name: providerName, cli: provider.CLI}, nil
 	}
 	return providerConfig{}, fmt.Errorf("harness: unknown provider %q; registered: %v", providerName, knownProviders(defs))
 }
 
-func mergeProviderDefaultConfig(provider *providerDescriptor, cfg map[string]any) map[string]any {
+func mergeProviderDefaultConfig(cli *agentcli.CLI, cfg map[string]any) map[string]any {
 	merged := cloneConfigMap(cfg)
-	if provider == nil {
+	if cli == nil {
 		return merged
 	}
-	defaults := maps.Clone(provider.defaultConfig)
+	defaults := maps.Clone(cli.Harness.Defaults)
 	if len(defaults) == 0 {
 		return merged
 	}
@@ -1229,6 +1377,12 @@ func normalizeConfigMap(cfg map[string]any) map[string]any {
 
 	normalized := make(map[string]any, len(cfg))
 	for key, value := range cfg {
+		// ACP session IDs and option values are opaque strings: "001" stays
+		// "001". So is each argument of args, which the CLI gets as written.
+		if key == acpSessionKey || key == acpSessionConfigKey || key == ir.HarnessArgsKey {
+			normalized[key] = cloneConfigValue(value)
+			continue
+		}
 		normalized[key] = normalizeConfigValue(value)
 	}
 	return normalized
@@ -1346,16 +1500,6 @@ func validateHarnessStep(step ir.Step) error {
 	if err := validatePromptCommand(step); err != nil {
 		return err
 	}
-	// A containerized harness step runs the agent via the Moby SDK Client.Run,
-	// which has no stdin; script input is piped to stdin only on the host
-	// subprocess path. Reject the script + container combination at validation
-	// time (fail fast at DAG load) instead of letting it pass and fail at run
-	// time, since the executor advertises both Script and Container capability.
-	// Use container.exec or drop script: to run a scripted harness in a container.
-	if step.Container != nil && strings.TrimSpace(step.Script) != "" {
-		return ir.NewValidationError("script", nil,
-			fmt.Errorf("action %q does not support script with a container; the containerized agent has no stdin", "harness"))
-	}
 	cfg := step.ExecutorConfig.Config
 	if cfg == nil {
 		return ir.NewValidationError("with", nil, fmt.Errorf("config is required"))
@@ -1368,6 +1512,17 @@ func validateHarnessStep(step ir.Step) error {
 }
 
 func validatePromptCommand(step ir.Step) error {
+	if len(step.HarnessPromptFiles) > 0 {
+		if len(step.Commands) > 0 || step.AgentRun != nil {
+			return ir.NewValidationError("with.prompt_files", nil, fmt.Errorf("with.prompt and with.prompt_files are mutually exclusive"))
+		}
+		return nil
+	}
+	if step.AgentRun != nil {
+		// An agent.run step keeps its prompt in the compiled form, not in the
+		// command, so that no command substitution can run on it.
+		return nil
+	}
 	if len(step.Commands) > 1 {
 		return ir.NewValidationError("command", nil, fmt.Errorf("action %q supports only one command", "harness"))
 	}
@@ -1395,6 +1550,11 @@ func validateProviderConfigs(cfg map[string]any) error {
 }
 
 func validateProviderConfig(cfg map[string]any, allowFallback bool) error {
+	for _, key := range []string{"prompt_files", "prompt-files"} {
+		if _, exists := cfg[key]; exists {
+			return fmt.Errorf("harness: prompt_files is a step input, not a provider option")
+		}
+	}
 	if _, exists := cfg["binary"]; exists {
 		return fmt.Errorf("harness: config.binary is not supported; define a named harness under top-level harnesses and reference it via config.provider")
 	}
@@ -1402,6 +1562,9 @@ func validateProviderConfig(cfg map[string]any, allowFallback bool) error {
 		return fmt.Errorf("harness: config.prompt_args is not supported; define a named harness under top-level harnesses and reference it via config.provider")
 	}
 	if !allowFallback {
+		if _, exists := cfg["skills"]; exists {
+			return fmt.Errorf("harness: declare skills on the step, not inside fallback providers")
+		}
 		if _, exists := cfg["fallback"]; exists {
 			return fmt.Errorf("harness: config.fallback is not supported inside fallback providers")
 		}
@@ -1412,92 +1575,31 @@ func validateProviderConfig(cfg map[string]any, allowFallback bool) error {
 	return nil
 }
 
+// provider returns the provider of the attempt.
+func (cfg providerConfig) provider() agentcli.Provider {
+	return agentcli.Provider{Name: cfg.name, Definition: cfg.definition, CLI: cfg.cli}
+}
+
+// invocation returns how the attempt runs its CLI.
+func (cfg providerConfig) invocation() agentcli.Invocation {
+	return cfg.provider().Invocation()
+}
+
 func (cfg providerConfig) binaryName() string {
-	if cfg.provider != nil {
-		return cfg.provider.binary
-	}
-	if cfg.definition != nil {
-		return cfg.definition.Binary
-	}
-	return ""
+	return cfg.invocation().Binary
 }
 
-func (cfg providerConfig) buildInvocation(prompt, script string) ([]string, io.Reader, error) {
-	if cfg.provider != nil {
-		return cfg.provider.buildInvocation(cfg.flags, prompt, script)
+func (cfg providerConfig) buildInvocation(prompt, script string) ([]string, []byte, error) {
+	args, stdin, err := cfg.invocation().Args(agentcli.Attempt{Options: cfg.flags, Args: cfg.args}, prompt, script)
+	if err != nil {
+		return nil, nil, fmt.Errorf("harness: %w for provider %q", err, cfg.name)
 	}
-
-	if cfg.definition == nil {
-		return nil, nil, fmt.Errorf("harness: provider %q is not configured", cfg.name)
-	}
-
-	args := append([]string(nil), cfg.definition.PrefixArgs...)
-	flags := configToFlags(cfg.flags, cfg.definition)
-
-	switch cfg.definition.PromptMode {
-	case ir.HarnessPromptModeArg:
-		promptArgs := []string{prompt}
-		if cfg.definition.PromptPosition == ir.HarnessPromptPositionAfterFlags {
-			args = append(args, flags...)
-			args = append(args, promptArgs...)
-		} else {
-			args = append(args, promptArgs...)
-			args = append(args, flags...)
-		}
-		if script == "" {
-			return args, nil, nil
-		}
-		return args, strings.NewReader(script), nil
-	case ir.HarnessPromptModeFlag:
-		promptArgs := []string{cfg.definition.PromptFlag, prompt}
-		if cfg.definition.PromptPosition == ir.HarnessPromptPositionAfterFlags {
-			args = append(args, flags...)
-			args = append(args, promptArgs...)
-		} else {
-			args = append(args, promptArgs...)
-			args = append(args, flags...)
-		}
-		if script == "" {
-			return args, nil, nil
-		}
-		return args, strings.NewReader(script), nil
-	case ir.HarnessPromptModeStdin:
-		args = append(args, flags...)
-		return args, strings.NewReader(promptAndScript(prompt, script)), nil
-	default:
-		return nil, nil, fmt.Errorf("harness: unsupported prompt_mode %q for provider %q", cfg.definition.PromptMode, cfg.name)
-	}
-}
-
-func flagTokenForKey(key string, definition *ir.HarnessDefinition) string {
-	if definition != nil && definition.OptionFlags != nil {
-		if token, ok := definition.OptionFlags[key]; ok && strings.TrimSpace(token) != "" {
-			return token
-		}
-	}
-	if definition == nil {
-		key = strings.ReplaceAll(key, "_", "-")
-	}
-	if definition != nil && definition.FlagStyle == ir.HarnessFlagStyleSingleDash {
-		return "-" + key
-	}
-	return "--" + key
-}
-
-func promptAndScript(prompt, script string) string {
-	switch {
-	case prompt == "":
-		return script
-	case script == "":
-		return prompt
-	default:
-		return prompt + "\n\n" + script
-	}
+	return args, stdin, nil
 }
 
 func knownProviders(defs ir.HarnessDefinitions) []string {
 	known := make(map[string]struct{})
-	for _, name := range ir.BuiltinCLIHarnessProviderNames() {
+	for _, name := range agentcli.Names() {
 		known[name] = struct{}{}
 	}
 	for name, def := range defs {
@@ -1540,10 +1642,7 @@ func resolveBinaryPath(binaryName, workDir string, envs map[string]string) (stri
 		return resolved, nil
 	}
 
-	pathValue := ""
-	if envs != nil {
-		pathValue = envs["PATH"]
-	}
+	pathValue := envPathValue(envs)
 	if pathValue == "" {
 		pathValue = os.Getenv("PATH")
 	}
@@ -1579,6 +1678,19 @@ func resolveBinaryPath(binaryName, workDir string, envs map[string]string) (stri
 		return "", lastErr
 	}
 	return "", &exec.Error{Name: binaryName, Err: exec.ErrNotFound}
+}
+
+// envPathValue returns PATH from envs; Windows env names are case-insensitive.
+func envPathValue(envs map[string]string) string {
+	if v := envs["PATH"]; v != "" || goruntime.GOOS != "windows" {
+		return v
+	}
+	for k, v := range envs {
+		if strings.EqualFold(k, "PATH") && v != "" {
+			return v
+		}
+	}
+	return ""
 }
 
 func hasPathSeparator(path string) bool {

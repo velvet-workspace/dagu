@@ -1,10 +1,11 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -33,8 +34,27 @@ func hostIssues(body api.ValidateDAGSpec200JSONResponse) []api.ValidationIssue {
 	return issues
 }
 
-func TestEditorIssuesMissingCommand(t *testing.T) {
+// The validate endpoint keeps nothing of a request, so the tests of the host
+// issues on a server of the default configuration share it.
+func TestEditorIssuesOnHost(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t)
+	for _, tt := range []struct {
+		name string
+		run  func(*testing.T, test.Server)
+	}{
+		{"MissingCommand", editorIssuesMissingCommand},
+		{"ExistingCommand", editorIssuesExistingCommand},
+		{"UnknowableCommand", editorIssuesUnknowableCommand},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			tt.run(t, server)
+		})
+	}
+}
+
+func editorIssuesMissingCommand(t *testing.T, server test.Server) {
 	command := missingCommand(t)
 	body := validateIssues(t, server,
 		fmt.Sprintf("steps:\n  - name: a\n    command: echo a\n  - name: b\n    command: %s --flag\n", command))
@@ -57,8 +77,7 @@ func TestEditorIssuesMissingCommand(t *testing.T) {
 	assert.Equal(t, "steps[1].command", *issue.FieldPath)
 }
 
-func TestEditorIssuesExistingCommand(t *testing.T) {
-	server := test.SetupServer(t)
+func editorIssuesExistingCommand(t *testing.T, server test.Server) {
 	executable, err := os.Executable()
 	require.NoError(t, err)
 
@@ -70,8 +89,7 @@ func TestEditorIssuesExistingCommand(t *testing.T) {
 }
 
 // The server host says nothing about these commands, so they get no warning.
-func TestEditorIssuesUnknowableCommand(t *testing.T) {
-	server := test.SetupServer(t)
+func editorIssuesUnknowableCommand(t *testing.T, server test.Server) {
 	command := missingCommand(t)
 
 	specs := map[string]string{
@@ -90,23 +108,22 @@ func TestEditorIssuesUnknowableCommand(t *testing.T) {
 	}
 }
 
-// The warning reveals which paths exist on the server, so only a caller that
-// may edit DAGs gets it.
+// The warning reveals which paths exist on the server, so a caller that may
+// not edit DAGs has no spec validated.
 func TestEditorIssuesMissingCommandNeedsWrite(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t, test.WithConfigMutator(func(cfg *config.Config) {
 		cfg.Server.Permissions[config.PermissionWriteDAGs] = false
 	}))
 
-	body := validateIssues(t, server,
-		fmt.Sprintf("steps:\n  - name: a\n    command: %s\n", missingCommand(t)))
-
-	require.True(t, body.Valid)
-	assert.Empty(t, hostIssues(body))
-	assert.Empty(t, body.Warnings)
+	server.Client().Post("/api/v1/dags/validate", api.ValidateDAGSpecJSONRequestBody{
+		Spec: fmt.Sprintf("steps:\n  - name: a\n    command: %s\n", missingCommand(t)),
+	}).ExpectStatus(http.StatusForbidden).Send(t)
 }
 
 // A worker runs the steps of a distributed DAG on its own host.
 func TestEditorIssuesMissingCommandOnWorker(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t, test.WithCoordinatorEnabled())
 
 	body := validateIssues(t, server,

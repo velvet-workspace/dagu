@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -77,6 +77,10 @@ func (s notificationServiceStub) SaveChannel(ctx context.Context, channel *notif
 }
 
 func (s notificationServiceStub) DeleteChannel(context.Context, string) error {
+	return nil
+}
+
+func (s notificationServiceStub) CheckChannelUnused(context.Context, string) error {
 	return nil
 }
 

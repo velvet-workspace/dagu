@@ -1,11 +1,10 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
 
 import (
 	"context"
-	"os"
 	"slices"
 	"strings"
 
@@ -102,10 +101,6 @@ func (o runOptions) withTestOptions(agentOpts agent.Options) agent.Options {
 	return agentOpts
 }
 
-func dagDefinitionIDFromEnv() string {
-	return os.Getenv(runenv.EnvKeyDAGDefinitionID)
-}
-
 func parallelItemFromEnv(env []string) string {
 	prefix := runenv.EnvKeyParallelItem + "="
 	for _, e := range slices.Backward(env) {
@@ -125,20 +120,21 @@ func withPreparedLocalExecution(
 	run func(dagrun.Attempt) error,
 ) error {
 	prepared, err := intake.PrepareLocalExecution(ctx.Context, intake.LocalRequest{
-		ProcRepository:  ctx.Persistence.ProcRepository,
-		DAG:             dag,
-		DAGRunID:        dagRunID,
-		DefinitionID:    opts.definitionID,
-		Root:            opts.root,
-		Parent:          opts.parent,
-		TriggerType:     opts.triggerType,
-		TriggerActor:    opts.triggerActor,
-		ScheduleTime:    opts.scheduleTime,
-		ScheduleWindow:  opts.scheduleWindow,
-		ProfileName:     opts.profileName,
-		LogBaseDir:      ctx.projectPaths().LogDir,
-		ArtifactBaseDir: ctx.projectPaths().ArtifactDir,
-		BuildAttempt:    buildAttempt,
+		ProcRepository:   ctx.Persistence.ProcRepository,
+		DAGRunRepository: ctx.Persistence.DAGRunRepository,
+		DAG:              dag,
+		DAGRunID:         dagRunID,
+		DefinitionID:     opts.definitionID,
+		Root:             opts.root,
+		Parent:           opts.parent,
+		TriggerType:      opts.triggerType,
+		TriggerActor:     opts.triggerActor,
+		ScheduleTime:     opts.scheduleTime,
+		ScheduleWindow:   opts.scheduleWindow,
+		ProfileName:      opts.profileName,
+		LogBaseDir:       ctx.projectPaths().LogDir,
+		ArtifactBaseDir:  ctx.projectPaths().ArtifactDir,
+		BuildAttempt:     buildAttempt,
 	})
 	if err != nil {
 		logger.Debug(ctx, "Failed to prepare local execution", tag.Error(err))

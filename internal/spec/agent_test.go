@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec_test
@@ -429,5 +429,5 @@ tasks:
 	require.NotNil(t, dag.AgentStep(), "an agent DAG carries a synthesized agent step")
 
 	warnings := spec.DeprecatedSyntaxWarnings([]byte(legacy))
-	assert.Contains(t, warnings, "Deprecated DAG syntax: type: controller is deprecated; use type: agent")
+	assert.Contains(t, warnings, "DAG: type: controller is deprecated. Use type: agent.")
 }

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package agent
@@ -16,6 +16,18 @@ import (
 // delay.
 func SetRunningStatusSnapshotForTest(a *Agent, snapshot <-chan time.Time) {
 	a.runningStatusSnapshot = snapshot
+}
+
+// SetCancelRequestPollForTest makes the agent check for a durable cancel
+// request at interval instead of the default interval.
+func SetCancelRequestPollForTest(a *Agent, interval time.Duration) {
+	a.cancelRequestPoll = interval
+}
+
+// SetStopResendForTest makes the agent send a stop that is under way again
+// at interval instead of the default interval.
+func SetStopResendForTest(a *Agent, interval time.Duration) {
+	a.stopResend = interval
 }
 
 // RetryNodesForTest returns runtime retry nodes for the supplied DAG and status.

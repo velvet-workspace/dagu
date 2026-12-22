@@ -1,13 +1,7 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import {
-  fireEvent,
-  render,
-  screen,
-  waitFor,
-  within,
-} from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   JSON_PARSE_LIMIT,
@@ -106,7 +100,10 @@ describe('jsonPieces', () => {
 });
 
 describe('JsonValue', () => {
-  afterEach(() => vi.restoreAllMocks());
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.useRealTimers();
+  });
 
   const clipboard = () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
@@ -136,6 +133,7 @@ describe('JsonValue', () => {
 
   // The copy control shows its result: a Check, with the copied label.
   it('swaps the copy button to a Check after a copy', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
     clipboard();
     render(<JsonValue value='{"orders":42}' />);
     fireEvent.click(screen.getByRole('button', { name: 'Copy value' }));
@@ -143,13 +141,11 @@ describe('JsonValue', () => {
       await screen.findByRole('button', { name: 'Copied' })
     ).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Copy value' })).toBeNull();
-    await waitFor(
-      () =>
-        expect(
-          screen.getByRole('button', { name: 'Copy value' })
-        ).toBeInTheDocument(),
-      { timeout: 3000 }
-    );
+    // The Check shows for 2 s.
+    await act(() => vi.advanceTimersByTimeAsync(2000));
+    expect(
+      screen.getByRole('button', { name: 'Copy value' })
+    ).toBeInTheDocument();
   });
 
   it('shows the original single-line value with the Raw button', () => {
@@ -214,6 +210,24 @@ describe('JsonValue', () => {
     expect(screen.queryByRole('button', { name: 'Raw' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'Copy value' }));
     expect(writeText).toHaveBeenCalledWith('42');
+  });
+
+  it('shows a value with an address as a link that opens in a new tab', () => {
+    const writeText = clipboard();
+    const url = 'https://jobs.example.com/123';
+    render(<JsonValue value={url} href={url} />);
+    const link = screen.getByRole('link', { name: url });
+    expect(link).toHaveAttribute('href', url);
+    expect(link).toHaveAttribute('target', '_blank');
+    expect(link).toHaveAttribute('rel', 'noopener noreferrer');
+    fireEvent.click(screen.getByRole('button', { name: 'Copy value' }));
+    expect(writeText).toHaveBeenCalledWith(url);
+  });
+
+  // Spec 012: no output is linked automatically.
+  it('shows a URL with no address as text', () => {
+    render(<JsonValue value="https://jobs.example.com/123" />);
+    expect(screen.queryByRole('link')).toBeNull();
   });
 
   it('folds a long value and opens it with Show more', () => {

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime
@@ -9,6 +9,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dagucloud/dagu/v2/internal/agentcli"
+	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/connection"
@@ -21,13 +23,31 @@ import (
 // output masks. No variable name holds a space, so it never shadows one.
 const connectionTokenLabel = "connection token"
 
-// stepConnection returns the name of the connection whose token step
-// sends, or "".
-func stepConnection(step ir.Step) string {
-	if name := registry.ExecutorCapabilitiesFor(step.ExecutorConfig.Type).Connection; name != nil {
-		return name(step)
+// stepConnection returns the name of the connection whose token step, of
+// the DAG that ctx runs, sends, or "".
+func stepConnection(ctx context.Context, step ir.Step) string {
+	name := registry.ExecutorCapabilitiesFor(step.ExecutorConfig.Type).Connection
+	if name == nil {
+		return ""
 	}
-	return ""
+	var dag *ir.DAG
+	if rCtx, ok := LookupDAGContext(ctx); ok {
+		dag = rCtx.DAG
+	}
+	return name(dag, step)
+}
+
+// usesModelConnection reports whether step, of the DAG that ctx runs, is a
+// harness.run step whose CLI uses a model connection, its own or, under
+// ai.require_connections, llm.connection, and so gets a relay secret while
+// it runs (Spec 093 "Adapters").
+func usesModelConnection(ctx context.Context, step ir.Step) bool {
+	var defs ir.HarnessDefinitions
+	var llm *ir.LLMConfig
+	if rCtx, ok := LookupDAGContext(ctx); ok && rCtx.DAG != nil {
+		defs, llm = rCtx.DAG.Harnesses, rCtx.DAG.LLM
+	}
+	return len(agentcli.ModelConnections(step, defs, llm, config.GetConfig(ctx).AI.RequireConnections)) > 0
 }
 
 // withConnectionToken gets the token of the connection that step uses
@@ -36,13 +56,19 @@ func stepConnection(step ir.Step) string {
 // token, and the step's executor takes the same one. A failure is left to
 // the executor, which reports it in the step's terms.
 func withConnectionToken(ctx context.Context, step ir.Step) context.Context {
-	name := stepConnection(step)
+	name := stepConnection(ctx, step)
 	rCtx, ok := LookupDAGContext(ctx)
 	if name == "" || !ok || rCtx.Connections == nil {
 		return ctx
 	}
 	conn, err := rCtx.Connections.Connection(ctx, name)
 	if err != nil {
+		return ctx
+	}
+	// A step fails before it sends the token of a connection it refuses,
+	// so getting one would only cost a refresh or a coordinator request.
+	accepts := registry.ExecutorCapabilitiesFor(step.ExecutorConfig.Type).AcceptsConnection
+	if accepts != nil && !accepts(conn.Provider) {
 		return ctx
 	}
 	// A step's token is for the connection's only resource.
@@ -58,7 +84,7 @@ func withConnectionToken(ctx context.Context, step ir.Step) context.Context {
 // of step uses its connection, and a func that returns the record (Spec 107
 // §Run Records). For a step that uses no connection, the func returns nil.
 func watchConnection(ctx context.Context, step ir.Step) (context.Context, func() *ir.NodeConnection) {
-	name := stepConnection(step)
+	name := stepConnection(ctx, step)
 	if name == "" {
 		return ctx, func() *ir.NodeConnection { return nil }
 	}

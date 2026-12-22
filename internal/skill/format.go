@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package skill
@@ -24,6 +24,9 @@ import (
 var allowedKeys = []string{"name", "description", "license", "compatibility", "metadata", "allowed-tools"}
 
 var xmlTagPattern = regexp.MustCompile(`</?[A-Za-z][^<>]*>`)
+
+// NamePattern describes the rule of a name for a message.
+const NamePattern = "1 to 64 characters: lower case letters, digits and single hyphens, no hyphen at the start or at the end"
 
 // maxShownLength is the number of characters of a value that an issue quotes,
 // so a large SKILL.md gives short messages.

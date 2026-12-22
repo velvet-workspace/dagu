@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -87,6 +87,16 @@ steps:
     const before = stepHashes(spec);
     const after = stepHashes(spec.replace('echo a', 'echo A'));
     expect(after.get('b')).not.toBe(before.get('b'));
+  });
+
+  it('follows the step before it in a text that inherits chain', () => {
+    const spec =
+      'steps:\n  - name: a\n    run: echo a\n  - name: b\n    run: echo b\n';
+    const changed = spec.replace('echo a', 'echo A');
+    expect(stepHashes(changed, undefined, 'chain').get('b')).not.toBe(
+      stepHashes(spec, undefined, 'chain').get('b')
+    );
+    expect(stepHashes(changed).get('b')).toBe(stepHashes(spec).get('b'));
   });
 
   // A chain step with no name or id is still the step before the next one.

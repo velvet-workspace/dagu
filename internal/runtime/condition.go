@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime
@@ -7,9 +7,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os/exec"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/cmdutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
@@ -395,9 +397,9 @@ func runShellCommand(ctx context.Context, shell []string, commandToRun string, w
 	args := make([]string, len(shell)-1)
 	copy(args, shell[1:])
 	args = appendShellCommandFlag(shell[0], args)
-	args = append(args, commandToRun)
+	args = append(args, withPowerShellCoreModules(shell[0], commandToRun))
 	cmd := exec.CommandContext(ctx, shell[0], args...) // nolint:gosec
-	prepareConditionCommand(cmd)
+	prepareConditionCommand(ctx, cmd)
 	cmd.Env = append(cmd.Env, AllEnvs(ctx)...)
 	if workingDir != "" {
 		cmd.Dir = workingDir
@@ -406,6 +408,20 @@ func runShellCommand(ctx context.Context, shell []string, commandToRun string, w
 		return commandCheckError(ctx, err)
 	}
 	return nil
+}
+
+// withPowerShellCoreModules imports the core modules before a PowerShell
+// command, as a step script does, so its first cmdlet does not make Windows
+// PowerShell analyze every installed module. A using directive must be the
+// first statement, so such a command runs unchanged.
+func withPowerShellCoreModules(shell, command string) string {
+	if !cmdutil.IsPowerShell(shell) {
+		return command
+	}
+	if fields := strings.Fields(command); len(fields) > 0 && strings.EqualFold(fields[0], "using") {
+		return command
+	}
+	return cmdutil.PowerShellImportCoreModules + "; " + command
 }
 
 func appendShellCommandFlag(shell string, args []string) []string {
@@ -441,7 +457,7 @@ func hasShellCommandFlag(shell string, args []string) bool {
 
 func runDirectCommand(ctx context.Context, commandToRun string, workingDir string) error {
 	cmd := exec.CommandContext(ctx, commandToRun)
-	prepareConditionCommand(cmd)
+	prepareConditionCommand(ctx, cmd)
 	cmd.Env = append(cmd.Env, AllEnvs(ctx)...)
 	if workingDir != "" {
 		cmd.Dir = workingDir
@@ -452,25 +468,49 @@ func runDirectCommand(ctx context.Context, commandToRun string, workingDir strin
 	return nil
 }
 
+// conditionOutputWaitDelay bounds how long a check whose output is kept waits,
+// after it exits, for a process it left running to release that output.
+const conditionOutputWaitDelay = time.Second
+
+// conditionOutputKey carries the writer that receives a command check's output.
+type conditionOutputKey struct{}
+
+// withConditionOutput makes the command checks run under ctx write their
+// stdout and stderr to out.
+func withConditionOutput(ctx context.Context, out io.Writer) context.Context {
+	return context.WithValue(ctx, conditionOutputKey{}, out)
+}
+
 // prepareConditionCommand groups the check's process and points the context
 // kill at that group, so abort or timeout also reaps children the check
-// spawned. Stdout and stderr stay unset: the result is the exit status alone,
-// and without output pipes a lingering descendant cannot delay it.
-func prepareConditionCommand(cmd *exec.Cmd) {
+// spawned. Stdout and stderr stay unset unless ctx carries an output writer:
+// the result is the exit status alone, and without output pipes a lingering
+// descendant cannot delay it. With a writer, a lingering descendant delays it
+// by at most conditionOutputWaitDelay, after which its output is dropped.
+func prepareConditionCommand(ctx context.Context, cmd *exec.Cmd) {
 	cmdutil.SetupCommand(cmd)
 	cmd.Cancel = func() error {
 		return cmdutil.TerminateProcessGroup(cmd, cmdutil.ForceTermination())
+	}
+	if out, ok := ctx.Value(conditionOutputKey{}).(io.Writer); ok && out != nil {
+		cmd.Stdout = out
+		cmd.Stderr = out
+		cmd.WaitDelay = conditionOutputWaitDelay
 	}
 }
 
 // commandCheckError classifies a failed command-check run. A context that is
 // canceled or past its deadline means the check was interrupted by abort or
 // timeout rather than answered no, so the error propagates as an evaluation
-// error for the owning DAG or step. Any other failure, including a non-zero
-// exit and a process that never started, is a not-met result.
+// error for the owning DAG or step. A check that exited zero while a process
+// it left running held its output is met. Any other failure, including a
+// non-zero exit and a process that never started, is a not-met result.
 func commandCheckError(ctx context.Context, err error) error {
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return fmt.Errorf("%w: %w", errConditionInterrupted, ctxErr)
+	}
+	if errors.Is(err, exec.ErrWaitDelay) {
+		return nil
 	}
 	return fmt.Errorf("%w: %s", ErrConditionNotMet, err)
 }

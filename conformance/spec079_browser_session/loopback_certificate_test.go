@@ -1,30 +1,27 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec079_browser_session_test
 
 import (
-	"crypto/ecdsa"
-	"crypto/elliptic"
-	"crypto/rand"
 	"crypto/tls"
 	"crypto/x509"
-	"crypto/x509/pkix"
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/dagucloud/dagu/v2/conformance/harness"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"software.sslmate.com/src/go-pkcs12"
@@ -35,13 +32,13 @@ import (
 func TestLoopbackServerAuthority(t *testing.T) {
 	t.Parallel()
 	s := newSessionEnv(t)
-	ca := newTestCA(t, "Loopback CA")
-	certificate := ca.issueServer(t, []string{"localhost", "portal.localhost"}, []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")})
+	ca := harness.NewTestCA(t, "Loopback CA")
+	certificate := serverCertificate(t, ca, "localhost", "portal.localhost", "127.0.0.1", "::1")
 	v4 := serveCertificate(t, "127.0.0.1:0", certificate, nil, "Loopback portal")
 	v6 := serveCertificate(t, "[::1]:0", certificate, nil, "Loopback portal")
 	_, v6Port, err := net.SplitHostPort(v6)
 	require.NoError(t, err)
-	s.dagu.WriteFile("ca.pem", ca.pem())
+	s.dagu.WriteFile("ca.pem", ca.PEM())
 	writeBrowserConfig(t, s.env, "browser:\n  trusted_cas:\n    - hosts: [127.0.0.1, localhost, \"::1\", portal.localhost]\n      ca_file: "+s.dagu.ProjectPath("ca.pem")+"\n")
 
 	id, opened := openSession(t, s, "https://"+v4+"/")
@@ -61,18 +58,18 @@ func TestLoopbackServerAuthority(t *testing.T) {
 func TestLoopbackClientCertificate(t *testing.T) {
 	t.Parallel()
 	s := newSessionEnv(t)
-	clientCA, serverCA := newTestCA(t, "Loopback Client CA"), newTestCA(t, "Loopback Server CA")
-	certificate := serverCA.issueServer(t, []string{"localhost"}, []net.IP{net.ParseIP("127.0.0.1"), net.ParseIP("::1")})
-	v4 := serveCertificate(t, "127.0.0.1:0", certificate, clientCA.cert, "Hello")
-	v6 := serveCertificate(t, "[::1]:0", certificate, clientCA.cert, "Hello")
+	clientCA, serverCA := harness.NewTestCA(t, "Loopback Client CA"), harness.NewTestCA(t, "Loopback Server CA")
+	certificate := serverCertificate(t, serverCA, "localhost", "127.0.0.1", "::1")
+	v4 := serveCertificate(t, "127.0.0.1:0", certificate, clientCA.Cert, "Hello")
+	v6 := serveCertificate(t, "[::1]:0", certificate, clientCA.Cert, "Hello")
 	_, v6Port, err := net.SplitHostPort(v6)
 	require.NoError(t, err)
-	cert, key := clientCA.issue(t, "client-1", x509.ExtKeyUsageClientAuth)
+	cert, key := clientCA.Issue(t, "client-1", x509.ExtKeyUsageClientAuth)
 	data, err := pkcs12.Modern.Encode(key, cert, nil, certificatePassphrase)
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(s.dagu.ProjectPath("client.p12"), data, 0o600))
 	s.dagu.WriteFile("client.passphrase", certificatePassphrase+"\n")
-	s.dagu.WriteFile("ca.pem", serverCA.pem())
+	s.dagu.WriteFile("ca.pem", serverCA.PEM())
 	writeBrowserConfig(t, s.env, fmt.Sprintf(`browser:
   client_certificates:
     - hosts: ["127.0.0.1", "localhost", "::1"]
@@ -96,17 +93,17 @@ func TestLoopbackClientCertificate(t *testing.T) {
 func TestLoopbackTrustStaysOnItsHost(t *testing.T) {
 	t.Parallel()
 	s := newSessionEnv(t)
-	loopbackCA, otherCA := newTestCA(t, "Loopback CA"), newTestCA(t, "Other CA")
-	loopbackCert := loopbackCA.issueServer(t, []string{"portal.localhost"}, []net.IP{net.ParseIP("127.0.0.1")})
-	otherCert := otherCA.issueServer(t, []string{"outside.test"}, nil)
+	loopbackCA, otherCA := harness.NewTestCA(t, "Loopback CA"), harness.NewTestCA(t, "Other CA")
+	loopbackCert := serverCertificate(t, loopbackCA, "portal.localhost", "127.0.0.1")
+	otherCert := serverCertificate(t, otherCA, "outside.test")
 	v4 := serveCertificate(t, "127.0.0.1:0", loopbackCert, nil, "Loopback portal")
-	other := serveCertificate(t, "127.0.0.1:0", otherCert, nil, "Outside")
+	other, handshakeFailures := serveHandshakes(t, otherCert)
 	plain := strings.TrimPrefix(httptestNew(t, func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = io.WriteString(w, "<!doctype html><title>Outside plain</title><h1>Outside plain</h1>")
 	}), "http://")
 	proxy, proxyURL := startHostProxy(t, map[string]string{"outside.test:443": other, "outside.test:80": plain})
-	s.dagu.WriteFile("ca.pem", loopbackCA.pem())
+	s.dagu.WriteFile("ca.pem", loopbackCA.PEM())
 	writeBrowserConfig(t, s.env, "browser:\n  trusted_cas:\n    - hosts: [127.0.0.1, portal.localhost]\n      ca_file: "+s.dagu.ProjectPath("ca.pem")+"\n")
 
 	id, opened := openSession(t, s, "https://"+v4+"/", "--proxy", proxyURL)
@@ -117,9 +114,13 @@ func TestLoopbackTrustStaysOnItsHost(t *testing.T) {
 	assert.NotContains(t, proxy.requests(), "127.0.0.1:"+portOf(t, v4))
 	assert.NotContains(t, proxy.requests(), "portal.localhost:"+portOf(t, v4))
 
-	visited := s.session(`{"goto":"https://outside.test/"}`, "do", id)
-	visited.ExpectExitCode(0)
-	assert.Contains(t, fmt.Sprint(printed(t, visited)["outline"]), "ERR_CERT_AUTHORITY_INVALID")
+	// The browser rejects a certificate by aborting the handshake with a
+	// certificate alert. Its error page differs by Chrome version and language.
+	s.session(`{"goto":"https://outside.test/"}`, "do", id).ExpectExitCode(0)
+	certificateAlert := regexp.MustCompile(`remote error: tls: .*certificate`)
+	assert.Eventually(t, func() bool {
+		return certificateAlert.MatchString(handshakeFailures())
+	}, harness.WaitTimeout(t), 50*time.Millisecond)
 	assert.Contains(t, proxy.requests(), "outside.test:443")
 
 	s.session(`{"goto":"http://outside.test/"}`, "do", id).ExpectExitCode(0)
@@ -127,27 +128,12 @@ func TestLoopbackTrustStaysOnItsHost(t *testing.T) {
 	assert.Contains(t, proxy.requests(), "http://outside.test/")
 }
 
-func (ca *testCA) issueServer(t *testing.T, dns []string, ips []net.IP) tls.Certificate {
+// serverCertificate issues a server certificate for hosts, each a DNS name
+// or an IP address, as a TLS server presents it.
+func serverCertificate(t *testing.T, ca *harness.TestCA, hosts ...string) tls.Certificate {
 	t.Helper()
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	require.NoError(t, err)
-	serial, err := rand.Int(rand.Reader, big.NewInt(1<<62))
-	require.NoError(t, err)
-	template := &x509.Certificate{
-		SerialNumber: serial,
-		Subject:      pkix.Name{CommonName: "loopback"},
-		DNSNames:     dns,
-		IPAddresses:  ips,
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(24 * time.Hour),
-		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
-	}
-	der, err := x509.CreateCertificate(rand.Reader, template, ca.cert, &key.PublicKey, ca.key)
-	require.NoError(t, err)
-	cert, err := x509.ParseCertificate(der)
-	require.NoError(t, err)
-	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key, Leaf: cert}
+	cert, key := ca.Issue(t, "loopback", x509.ExtKeyUsageServerAuth, hosts...)
+	return tls.Certificate{Certificate: [][]byte{cert.Raw}, PrivateKey: key, Leaf: cert}
 }
 
 // serveCertificate serves greeting on address and returns host:port.
@@ -189,6 +175,39 @@ func writeBrowserConfig(t *testing.T, env []string, body string) {
 	}
 	require.NotEmpty(t, home)
 	require.NoError(t, os.WriteFile(filepath.Join(home, "config.yaml"), []byte(body), 0o600))
+}
+
+// serveHandshakes completes TLS handshakes with certificate at a loopback
+// address. It returns the address and a function that reports the handshake
+// errors so far, one per line.
+func serveHandshakes(t *testing.T, certificate tls.Certificate) (string, func() string) {
+	t.Helper()
+	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{Certificates: []tls.Certificate{certificate}, MinVersion: tls.VersionTLS12})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	var mu sync.Mutex
+	var failures []string
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			go func() {
+				defer func() { _ = conn.Close() }()
+				if err := conn.(*tls.Conn).Handshake(); err != nil {
+					mu.Lock()
+					failures = append(failures, err.Error())
+					mu.Unlock()
+				}
+			}()
+		}
+	}()
+	return listener.Addr().String(), func() string {
+		mu.Lock()
+		defer mu.Unlock()
+		return strings.Join(failures, "\n")
+	}
 }
 
 // openSession opens rawURL and closes the session when the test ends.

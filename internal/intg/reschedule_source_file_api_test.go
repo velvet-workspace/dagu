@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package intg_test
@@ -18,6 +18,8 @@ import (
 )
 
 func TestAPIRescheduleQueuedFileRunUsesStoredSourceFile(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	server := test.SetupServer(t, test.WithConfigMutator(func(cfg *config.Config) {
 		cfg.Queues.Enabled = true
 		cfg.Queues.Config = []config.QueueConfig{

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
@@ -27,6 +27,8 @@ func runSchemaCmd(args ...string) (string, error) {
 }
 
 func TestSchemaCommand(t *testing.T) {
+	t.Parallel()
+
 	t.Run("DAGRoot", func(t *testing.T) {
 		out, err := runSchemaCmd("schema", "dag")
 		require.NoError(t, err)

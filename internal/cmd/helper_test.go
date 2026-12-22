@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -807,6 +807,24 @@ func TestWaitStatusPollFailedRun(t *testing.T) {
 	err := waitForDAGCompletionWithProgress(ctx, &ir.DAG{Name: "deploy"}, "run", client, nil, clock.after)
 	require.ErrorContains(t, err, "DAG run failed with status: failed")
 	assert.Equal(t, 2, client.calls)
+}
+
+// A dispatched run reads not_started until its worker starts it, so the
+// wait goes on, as for a child run on a worker.
+func TestWaitStatusPollNotStartedRun(t *testing.T) {
+	t.Parallel()
+
+	client := &statusSequenceClient{polls: []statusPoll{
+		{status: polledStatus(ir.NotStarted, ir.NodeNotStarted)},
+		{status: polledStatus(ir.Running, ir.NodeRunning)},
+		{status: polledStatus(ir.Succeeded, ir.NodeSucceeded)},
+	}}
+	clock := &readyAfter{}
+	ctx := &Context{Context: context.Background(), Config: &config.Config{}, Quiet: true}
+
+	err := waitForDAGCompletionWithProgress(ctx, &ir.DAG{Name: "deploy"}, "run", client, nil, clock.after)
+	require.NoError(t, err)
+	assert.Equal(t, 3, client.calls)
 }
 
 func TestWaitStatusPollCancel(t *testing.T) {

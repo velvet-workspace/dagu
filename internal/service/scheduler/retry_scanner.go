@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package scheduler
@@ -41,7 +41,9 @@ type RetryScanner struct {
 	isSuspended      IsSuspendedFunc
 	// isPaused alone holds the retries of a backfill run, which a
 	// suspension does not stop.
-	isPaused    IsPausedFunc
+	isPaused IsPausedFunc
+	// isDisabled holds the retries of every run of a disabled DAG.
+	isDisabled  IsDisabledFunc
 	retryWindow time.Duration
 	clock       Clock
 }
@@ -78,7 +80,43 @@ func (s *RetryScanner) held(ctx context.Context, status *ir.DAGRunStatus, dag *i
 		}
 		return s.isPaused(ctx)
 	}
-	return isSuspendedDAG(ctx, s.isSuspended, status, dag, "")
+	return isSuspendedRun(ctx, s.isSuspended, status, dag)
+}
+
+// heldDisabled reports whether a due retry must wait because the DAG of the
+// run is disabled, a backfill run's too. dag is the DAG saved with the run,
+// read here when nil. Only a due retry asks, since the answer reads the
+// DAG's current definition.
+func (s *RetryScanner) heldDisabled(ctx context.Context, status *ir.DAGRunStatus, dag *ir.DAG) bool {
+	if s.isDisabled == nil {
+		return false
+	}
+	if dag == nil {
+		dag = s.savedDAG(ctx, status)
+	}
+	if !s.isDisabled(ctx, dag) {
+		return false
+	}
+	logger.Debug(ctx, "Retry scanner skipped DAG run",
+		tag.DAG(status.Name),
+		tag.RunID(status.DAGRunID),
+		slog.String("skip_reason", "dag_disabled"),
+	)
+	return true
+}
+
+// savedDAG returns the DAG saved with the run of status, or nil when it
+// cannot be read.
+func (s *RetryScanner) savedDAG(ctx context.Context, status *ir.DAGRunStatus) *ir.DAG {
+	attempt, err := s.dagRunRepository.FindAttempt(ctx, status.DAGRun())
+	if err != nil {
+		return nil
+	}
+	dag, err := attempt.ReadDAG(ctx)
+	if err != nil {
+		return nil
+	}
+	return dag
 }
 
 func (s *RetryScanner) Start(ctx context.Context) {
@@ -180,6 +218,9 @@ func (s *RetryScanner) processFailedRunFromSummary(
 		}
 		return nil
 	}
+	if s.heldDisabled(ctx, listed, nil) {
+		return nil
+	}
 
 	queued, err := queuedomain.EnqueueRetry(ctx, s.dagRunRepository, s.queueStore, nil, listed, queuedomain.EnqueueRetryOptions{
 		AutoRetry: true,
@@ -191,6 +232,14 @@ func (s *RetryScanner) processFailedRunFromSummary(
 				tag.DAG(listed.Name),
 				tag.RunID(listed.DAGRunID),
 				slog.String("skip_reason", "retry_disabled"),
+			)
+			return nil
+		}
+		if errors.Is(err, queuedomain.ErrAutoRetryUnsettled) {
+			logger.Debug(ctx, "Retry scanner skipped DAG run",
+				tag.DAG(listed.Name),
+				tag.RunID(listed.DAGRunID),
+				slog.String("skip_reason", "unsettled_failure"),
 			)
 			return nil
 		}
@@ -277,6 +326,9 @@ func (s *RetryScanner) processFailedRunLegacy(
 		}
 		return nil
 	}
+	if s.heldDisabled(ctx, latestStatus, dagSnapshot) {
+		return nil
+	}
 
 	queued, err := queuedomain.EnqueueRetry(ctx, s.dagRunRepository, s.queueStore, dagSnapshot, latestStatus, queuedomain.EnqueueRetryOptions{
 		AutoRetry: true,
@@ -288,6 +340,14 @@ func (s *RetryScanner) processFailedRunLegacy(
 				tag.DAG(latestStatus.Name),
 				tag.RunID(latestStatus.DAGRunID),
 				slog.String("skip_reason", "retry_disabled"),
+			)
+			return nil
+		}
+		if errors.Is(err, queuedomain.ErrAutoRetryUnsettled) {
+			logger.Debug(ctx, "Retry scanner skipped DAG run",
+				tag.DAG(latestStatus.Name),
+				tag.RunID(latestStatus.DAGRunID),
+				slog.String("skip_reason", "unsettled_failure"),
 			)
 			return nil
 		}
@@ -322,6 +382,9 @@ func (s *RetryScanner) evaluateRetryDecision(
 ) retryDecision {
 	if metadata.limit <= 0 {
 		return retryDecision{reason: "retry_policy_missing"}
+	}
+	if status.HasUnsettledFailure() {
+		return retryDecision{reason: "unsettled_failure"}
 	}
 	if status.AutoRetryCount >= metadata.limit {
 		return retryDecision{reason: "retry_exhausted"}

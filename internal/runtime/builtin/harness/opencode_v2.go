@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package harness
@@ -178,7 +178,7 @@ func (c *openCodeClient) messagesV2(ctx context.Context, sessionID string) ([]op
 			} `json:"cursor"`
 		}
 		err = func() error {
-			defer resp.Body.Close()
+			defer func() { _ = resp.Body.Close() }()
 			if resp.StatusCode != http.StatusOK {
 				return c.apiError(resp, http.MethodGet, "/session/"+url.PathEscape(sessionID)+"/message")
 			}

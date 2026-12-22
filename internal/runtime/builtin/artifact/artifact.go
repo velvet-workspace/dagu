@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package artifact
@@ -447,7 +447,7 @@ func cleanArtifactPath(raw string, allowRoot bool) (string, error) {
 		return "", fmt.Errorf("%w: artifact path must be relative", errConfig)
 	}
 	if slices.Contains(strings.Split(normalized, "/"), "..") {
-		return "", fmt.Errorf("%w: artifact path must not contain ..", errConfig)
+		return "", fmt.Errorf("%w: artifact path must not contain .. segments", errConfig)
 	}
 
 	clean := path.Clean(normalized)

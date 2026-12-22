@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package sqlite
@@ -35,7 +35,7 @@ func TestSQLiteDriver_SupportsAdvisoryLock(t *testing.T) {
 func TestSQLiteDriver_AcquireAdvisoryLock(t *testing.T) {
 	t.Parallel()
 	driver := &SQLiteDriver{}
-	_, err := driver.AcquireAdvisoryLock(nil, nil, "test")
+	_, err := driver.AcquireAdvisoryLock(t.Context(), nil, "test")
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "not supported")
 }

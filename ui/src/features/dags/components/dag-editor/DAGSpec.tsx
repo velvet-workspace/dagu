@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 /**
@@ -25,6 +25,7 @@ import { AlertTriangle, FileCode, Save } from 'lucide-react';
 import React, { useEffect } from 'react';
 import { flushSync } from 'react-dom';
 import type { KeyedMutator } from 'swr';
+import { isMap } from 'yaml';
 import type { components, paths } from '../../../../api/v1/schema';
 import { Button } from '@/components/ui/button';
 import {
@@ -37,6 +38,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { useErrorModal } from '@/components/ui/error-modal';
 import { useSimpleToast } from '@/components/ui/simple-toast';
 import { useRemoteNode } from '../../../../contexts/RemoteNodeContext';
+import { useRequestProject } from '@/contexts/ProjectContext';
 import { useSchema } from '../../../../contexts/SchemaContext';
 import { useUnsavedChanges } from '../../../../contexts/UnsavedChangesContext';
 import { useClient, useQuery } from '../../../../hooks/api';
@@ -66,12 +68,15 @@ import {
 } from './customActionSchema';
 import type { QuickFixSource } from './quickFixProvider';
 import { childDocumentSpan, replaceSpan } from './childDocument';
-import { DocumentTabs } from './DocumentTabs';
+import { listedConnections } from './connectionSchema';
+import { DocumentPicker } from './DocumentPicker';
 import { buildIssueMarkers } from './issueMarkers';
 import { issueRows } from './issueRows';
 import { IssuesPopover } from './IssuesPopover';
 import { DraftRecoveryCard } from './DraftRecoveryCard';
 import { NoticeLine, type NoticeLineItem } from './NoticeLine';
+import { useCompletionWorkspace } from './useCompletionWorkspace';
+import { useEditorConnections } from './useEditorConnections';
 import { YamlTools } from './YamlTools';
 import { attributeIssues } from '@/features/visual-editor/doc/issues';
 import { applyTextEdits } from '@/features/visual-editor/doc/patch';
@@ -88,6 +93,7 @@ import {
   parseDagDocLenient,
   resolveStepNames,
 } from '@/features/visual-editor/doc/parse';
+import { parseDocumentAsServer } from '@/features/visual-editor/doc/serverYaml';
 import {
   plainIssueMessage,
   refineIssue,
@@ -114,7 +120,9 @@ import type {
   CodeEditorLike,
   VisualEditorValidation,
 } from '@/features/visual-editor';
+import { useCanvasToolbarHost } from '@/features/visual-editor/canvas/toolbarHost';
 import type {
+  DagType,
   EditResult,
   StepCommandGates,
   TextEdit,
@@ -243,10 +251,45 @@ const NO_RUN_GATES: StepCommandGates = {
   hasSubRuns: () => false,
 };
 const ignoreStepCommand = () => undefined;
+
+/**
+ * The type of the base config: the type of a built DAG whose text has no
+ * `type` key. A text that sets the type tells nothing of the base config.
+ */
+function inheritedTypeOf(
+  built: readonly [
+    string | null | undefined,
+    components['schemas']['DAGDetails'] | undefined,
+  ][]
+): DagType {
+  for (const [text, dag] of built) {
+    if (text == null || !dag?.type) continue;
+    const doc = parseDocumentAsServer(text);
+    if (isMap(doc.contents) && doc.contents.has('type')) continue;
+    return dag.type;
+  }
+  return 'graph';
+}
+
 let parsedDraft: {
   text: string;
   model: ReturnType<typeof parseDagDoc>;
 } | null = null;
+
+/**
+ * Whether a validated draft did not build: it comes back without steps and
+ * with an error.
+ */
+function isUnbuilt(result: {
+  dag?: components['schemas']['DAGDetails'];
+  issues: components['schemas']['ValidationIssue'][];
+}): boolean {
+  return (
+    !!result.dag &&
+    !result.dag.steps?.length &&
+    result.issues.some((issue) => issue.severity === 'error')
+  );
+}
 
 /**
  * The name that the draft gives the step with this server name. The DAG of
@@ -319,6 +362,7 @@ function DAGSpec({
 }: Props) {
   const { ts } = useI18n();
   const remoteNode = useRemoteNode();
+  const project = useRequestProject();
   const client = useClient();
   const { schema: baseSchema } = useSchema();
   const { showError } = useErrorModal();
@@ -437,7 +481,8 @@ function DAGSpec({
 
   // Unsaved text stays in browser storage and is offered back after a reload.
   const { draft, discard: discardDraft } = useDraftRecovery({
-    storageKey: `dagu:draft:${remoteNode}:${fileName}`,
+    // Two projects may each have a workflow of the same file name.
+    storageKey: `dagu:draft:${remoteNode}:${project ? `${project}/` : ''}${fileName}`,
     serverText: serverSpec ?? undefined,
     currentText: currentValue ?? undefined,
     isDirty: localHasUnsavedChanges,
@@ -547,7 +592,8 @@ function DAGSpec({
   // buffer, so the saved spec is validated once each time it changes. The
   // definition that the server builds from it also changes with an inherited
   // base configuration or another node; the last result shows until the new
-  // one comes.
+  // one comes. Validation is for those who may write the DAG; the others take
+  // the scope that comes with the saved spec.
   const savedContext = React.useMemo(
     () => JSON.stringify([remoteNode, data?.dag ?? null]),
     [remoteNode, data?.dag]
@@ -560,6 +606,7 @@ function DAGSpec({
 
   React.useEffect(() => {
     if (
+      !editable ||
       serverSpec == null ||
       (savedValidation?.spec === serverSpec &&
         savedValidation.context === savedContext)
@@ -594,6 +641,7 @@ function DAGSpec({
     };
   }, [
     client,
+    editable,
     fileName,
     remoteNode,
     savedContext,
@@ -614,15 +662,16 @@ function DAGSpec({
               savedResult.issues
             ),
           }
-        : { dag: data?.dag, issues: [] };
+        : {
+            dag: data?.dag,
+            issues: [],
+            referenceScope: data?.referenceScope,
+          };
     }
     // A draft that does not build comes back without steps and without
     // reference data: the saved ones stay, so the views of the step keep
     // its outputs, its upstream steps and its neighbours while it is fixed.
-    const unbuilt =
-      !!liveValidation.dag &&
-      !liveValidation.dag.steps?.length &&
-      liveValidation.issues.some((issue) => issue.severity === 'error');
+    const unbuilt = isUnbuilt(liveValidation);
     return {
       dag: unbuilt
         ? (savedResult?.dag ?? data?.dag)
@@ -642,6 +691,36 @@ function DAGSpec({
     savedResult,
     serverSpec,
   ]);
+
+  const completionWorkspace = useCompletionWorkspace(
+    data?.dag,
+    localHasUnsavedChanges && liveValidation && !isUnbuilt(liveValidation)
+      ? liveValidation.dag
+      : undefined,
+    localHasUnsavedChanges
+  );
+  const savedWorkspace = useCompletionWorkspace(data?.dag, undefined, false);
+  const editorConnections = useEditorConnections(
+    completionWorkspace,
+    remoteNode,
+    currentValue,
+    {
+      name: fileName,
+      spec: serverSpec ?? undefined,
+      workspace: savedWorkspace,
+    }
+  );
+
+  // The validation trails the text: after a `type` key is removed, the type
+  // of the last built DAG is still the one that the key set.
+  const inheritedType = React.useMemo(
+    () =>
+      inheritedTypeOf([
+        [liveValidation?.spec, liveValidation?.dag],
+        [serverSpec, savedResult?.dag ?? data?.dag],
+      ]),
+    [liveValidation, serverSpec, savedResult, data?.dag]
+  );
 
   // A child workflow edits its own document of the file: its editor gets the
   // text of that document, and each edit goes back into the file.
@@ -670,18 +749,28 @@ function DAGSpec({
   const latestReference = React.useRef({
     text: '',
     scope: undefined as ReferenceEditorState['scope'],
+    inheritedType: undefined as ReferenceEditorState['inheritedType'],
   });
   latestReference.current = {
     text: currentValue ?? serverSpec ?? '',
     scope: visualValidation.referenceScope,
+    inheritedType,
   };
   const referenceState = React.useCallback((): ReferenceEditorState => {
-    const { text, scope } = latestReference.current;
+    const { text, scope, inheritedType } = latestReference.current;
     const cached = referenceSource.current;
-    if (cached.text !== text || cached.state.scope !== scope) {
+    if (
+      cached.text !== text ||
+      cached.state.scope !== scope ||
+      cached.state.inheritedType !== inheritedType
+    ) {
       referenceSource.current = {
         text,
-        state: { scope, model: parseDagDoc(text) },
+        state: {
+          scope,
+          model: parseDagDoc(text, inheritedType),
+          inheritedType,
+        },
       };
     }
     return referenceSource.current.state;
@@ -789,12 +878,14 @@ function DAGSpec({
       ),
       mergeCustomActionHints(inheritedCustomActions, effectiveLocalActions),
       effectiveLocalHarnesses,
-      calendarNames
+      calendarNames,
+      listedConnections(editorConnections)
     );
   }, [
     baseSchema,
     calendarsSettled,
     calendarNames,
+    editorConnections,
     effectiveLocalActions,
     effectiveLocalHarnesses,
     effectiveLegacyDefinitions,
@@ -883,8 +974,8 @@ function DAGSpec({
     ]
   );
   const shownValidation = React.useMemo<VisualEditorValidation>(
-    () => ({ ...visualValidation, issues: allIssues }),
-    [visualValidation, allIssues]
+    () => ({ ...visualValidation, issues: allIssues, inheritedType }),
+    [visualValidation, allIssues, inheritedType]
   );
   const lineOfIssue = React.useCallback(
     (issue: components['schemas']['ValidationIssue']): number | null =>
@@ -1038,6 +1129,7 @@ function DAGSpec({
   // From md the toggles of the toolbar row swap the docks: the YAML dock has
   // no header, and so no switch button.
   const phone = !useMediaQuery(WIDE_QUERY, true);
+  const hostedCanvas = useCanvasToolbarHost() !== undefined;
   // The step that the YAML shows alone: the schema docs follow it.
   const [yamlStepPath, setYamlStepPath] = React.useState<string[] | null>(null);
   // Where the visual editor puts its controls in the bar of the YAML drawer.
@@ -1767,8 +1859,8 @@ function DAGSpec({
   // A file with several documents shows one at a time. The parent is the
   // one that the editor edits; a sub-DAG shows read-only, as its YAML is part
   // of the same text.
-  const documentTabs = hasLocalDags ? (
-    <DocumentTabs
+  const documentPicker = hasLocalDags ? (
+    <DocumentPicker
       value={activeTab}
       onChange={switchDocument}
       documents={[
@@ -1782,6 +1874,9 @@ function DAGSpec({
       ]}
     />
   ) : null;
+  // The workspace hides its canvas toolbar row on phones.
+  const pickerInPhoneRow = phone && hostedCanvas;
+  const toolbarPicker = pickerInPhoneRow ? null : documentPicker;
 
   // Opening a step that calls a workflow opens that workflow: the child run
   // in the shown run, else the tab of a child workflow of this file, else
@@ -2276,6 +2371,11 @@ function DAGSpec({
                   )}
 
                 <div className="flex min-h-80 min-w-0 flex-1 flex-col">
+                  {pickerInPhoneRow && documentPicker && (
+                    <div className="flex shrink-0 items-center px-2 py-1 [&>button]:min-h-10 [&>button]:max-w-full">
+                      {documentPicker}
+                    </div>
+                  )}
                   {activeTab === 'parent' ? (
                     <React.Suspense fallback={null}>
                       <InspectorViewProvider
@@ -2330,6 +2430,7 @@ function DAGSpec({
                           }
                           customActions={visualCustomActions}
                           harnesses={effectiveLocalHarnesses}
+                          connections={editorConnections}
                           yamlEditorRef={yamlEditorRef}
                           yamlVisible={sectionOpen}
                           onYamlVisibleChange={setSectionOpen}
@@ -2338,7 +2439,7 @@ function DAGSpec({
                           initialYamlMode={yamlKind}
                           initialWorkflowOpen={workflowOpen}
                           onWorkflowOpenChange={setWorkflowOpen}
-                          toolbarStart={documentTabs}
+                          toolbarStart={toolbarPicker}
                           toolbarTrail={specActions}
                           yamlTools={
                             yamlKind === 'file' ? yamlTools : undefined
@@ -2415,7 +2516,7 @@ function DAGSpec({
                         editable={editable}
                         isDirty={localHasUnsavedChanges}
                         savedText={savedChildText}
-                        toolbarStart={documentTabs}
+                        toolbarStart={toolbarPicker}
                         toolbarTrail={childTrail}
                         onRevertToSave={
                           editable ? requestChildRevert : undefined
@@ -2454,7 +2555,7 @@ function DAGSpec({
                         workflowPanel={<WorkflowPanel dag={preview.dag} />}
                         // The order of the parent: selector, Workflow, YAML,
                         // then the actions.
-                        toolbarStart={documentTabs}
+                        toolbarStart={toolbarPicker}
                         toolbarTrail={childTrail}
                         onSelectStep={(name) => {
                           setSelectedSpecStepName(name);

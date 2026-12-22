@@ -1,9 +1,10 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
   LineCounter,
   Scalar,
+  isAlias,
   isMap,
   isNode,
   isPair,
@@ -15,6 +16,7 @@ import type {
   ApiDAGDetails,
   ApiStep,
   DagDocModel,
+  ModelDefaults,
   DagType,
   StepKey,
   StepNameMap,
@@ -38,11 +40,16 @@ import { parseAllDocumentsAsServer } from './serverYaml';
 /**
  * Parses the text into the model of the DAG. Only document 0 is the DAG;
  * later documents are counted and never read. Never throws: a failure of the
- * parser gives a model with `ok: false`.
+ * parser gives a model with `ok: false`. `inheritedType` is the type of a DAG
+ * whose text has no `type` key: the type of the base config, which the
+ * server reports as the type of the built DAG.
  */
-export function parseDagDoc(text: string): DagDocModel {
+export function parseDagDoc(
+  text: string,
+  inheritedType: DagType = 'graph'
+): DagDocModel {
   try {
-    return buildModel(text);
+    return buildModel(text, inheritedType);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     return modelWithoutSteps(
@@ -62,12 +69,17 @@ export function parseDagDoc(text: string): DagDocModel {
  * A text with another error, for example a tab in the top level keys, gives
  * the result of `parseDagDoc`: `ok` is false and the model has no steps.
  */
-export function parseDagDocLenient(text: string): DagDocModel {
-  const strict = parseDagDoc(text);
+export function parseDagDocLenient(
+  text: string,
+  inheritedType: DagType = 'graph'
+): DagDocModel {
+  const strict = parseDagDoc(text, inheritedType);
   if (strict.ok) return strict;
   try {
     const salvage = salvageText(text);
-    if (salvage) return buildModel(salvage.padded, { text, salvage });
+    if (salvage) {
+      return buildModel(salvage.padded, inheritedType, { text, salvage });
+    }
   } catch {
     // The strict result stands.
   }
@@ -79,7 +91,11 @@ interface Original {
   salvage: Salvage;
 }
 
-function buildModel(source: string, original?: Original): DagDocModel {
+function buildModel(
+  source: string,
+  inheritedType: DagType,
+  original?: Original
+): DagDocModel {
   const text = source;
   // The parser can read a copy of the text with other line starts, and does
   // not count all the blank lines that replace a broken entry: the line
@@ -95,7 +111,7 @@ function buildModel(source: string, original?: Original): DagDocModel {
     lineCounter.addNewLine(at + 1);
   }
   const doc = docs[0];
-  if (!doc) return modelWithoutSteps(text, true, 0, 'graph', []);
+  if (!doc) return modelWithoutSteps(text, true, 0, inheritedType, []);
   if (doc.errors.length > 0) {
     const errors = doc.errors.map((e) => ({
       message: plainMessage(e.message),
@@ -106,7 +122,7 @@ function buildModel(source: string, original?: Original): DagDocModel {
       text,
       false,
       docs.length,
-      safeDagType(doc),
+      safeDagType(doc, inheritedType),
       errors
     );
   }
@@ -129,14 +145,65 @@ function buildModel(source: string, original?: Original): DagDocModel {
       column: item.column,
     })),
     documentCount: docs.length,
-    dagType: getDagType(doc),
+    dagType: getDagType(doc, inheritedType),
     hasLLM: hasLLMBlock(doc),
     stepsForm: stepsFormOf(doc),
     steps: steps.map((s) => stepView(s, doc, ctx)),
     handlers: handlers.map((s) => stepView(s, doc, ctx)),
   };
+  const defaults = modelDefaultsOf(doc);
+  if (defaults) model.modelDefaults = defaults;
   if (original) model.sanitizedText = text;
   return model;
+}
+
+function isNullValue(node: unknown): boolean {
+  return node === null || (isScalar(node) && node.value === null);
+}
+
+function stringAt(map: unknown, key: string): string | undefined {
+  if (!isMap(map)) return undefined;
+  const value = map.get(key);
+  return typeof value === 'string' ? value : undefined;
+}
+
+/** The DAG-level keys that model steps inherit, or none. */
+function modelDefaultsOf(doc: Document): ModelDefaults | undefined {
+  if (!isMap(doc.contents)) return undefined;
+  const defaults: ModelDefaults = {};
+  // The block with its aliases resolved, as the loader reads it.
+  const node = doc.contents.get('llm', true);
+  const llm = isAlias(node) ? node.resolve(doc) : node;
+  if (isMap(llm)) {
+    const block = llm.toJS(doc) as Record<string, unknown>;
+    const text = (key: string) => {
+      const value = block[key];
+      return typeof value === 'string' ? value : undefined;
+    };
+    defaults.llm = {
+      connection: text('connection'),
+      model: text('model'),
+      replacesConnection: 'provider' in block || Array.isArray(block.model),
+      block,
+    };
+  }
+  const harness = doc.contents.get('harness');
+  if (isMap(harness)) {
+    defaults.harness = {
+      provider: stringAt(harness, 'provider'),
+      connection: stringAt(harness, 'connection'),
+      model: stringAt(harness, 'model'),
+    };
+  }
+  const harnesses = doc.contents.get('harnesses');
+  if (isMap(harnesses)) {
+    defaults.harnesses = harnesses.items.flatMap((pair) =>
+      isScalar(pair.key) && !isNullValue(pair.value)
+        ? [String(pair.key.value)]
+        : []
+    );
+  }
+  return Object.keys(defaults).length > 0 ? defaults : undefined;
 }
 
 function modelWithoutSteps(
@@ -160,9 +227,9 @@ function modelWithoutSteps(
 }
 
 /** The `type:` of a document that has errors, when it can still be read. */
-function safeDagType(doc: Document): DagType {
+function safeDagType(doc: Document, inheritedType: DagType): DagType {
   try {
-    return getDagType(doc);
+    return getDagType(doc, inheritedType);
   } catch {
     return 'graph';
   }

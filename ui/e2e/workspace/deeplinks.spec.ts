@@ -1,19 +1,17 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import type { APIRequestContext, Page } from '@playwright/test';
-import {
-  startDAG,
-  uniqueName,
-  waitForDAGAvailable,
-  waitForRunStatus,
-  writeLocalDAG,
-} from '../helpers/e2e';
+import type { Page } from '@playwright/test';
+import type { RunStatusLabel } from '../helpers/e2e';
 import {
   adminToken,
+  createDAG,
+  deleteDAG,
   expect,
   expectAt,
+  runToEnd,
   signIn,
+  subRunOf,
   test as base,
   type FixtureDAG,
 } from './fixtures';
@@ -58,38 +56,37 @@ steps:
     run: echo deeplink-child-output
 `;
 
-const test = base.extend<{
-  /** Writes the YAML under a unique name; the DAG is deleted after the test. */
-  inlineDAG: (spec: string, prefix?: string) => Promise<FixtureDAG>;
-}>({
-  inlineDAG: async ({ request }, use) => {
-    const token = await adminToken(request);
-    const created: string[] = [];
-    await use(async (spec, prefix = 'e2e-ws-deep') => {
-      const dagName = uniqueName(prefix);
-      const fileName = await writeLocalDAG(dagName, spec);
-      created.push(fileName);
-      await waitForDAGAvailable(request, token, fileName);
-      return { dagName, fileName };
-    });
-    for (const fileName of created) {
-      await request.delete(
-        `/api/v1/dags/${encodeURIComponent(fileName)}?remoteNode=local`,
-        { headers: { Authorization: `Bearer ${token}` } }
-      );
-    }
-  },
-});
+// The step log of every run of the shared DAG holds this line.
+const MARKER = 'deep-link-marker';
 
-async function runToEnd(
-  request: APIRequestContext,
-  token: string,
-  dag: FixtureDAG
-): Promise<string> {
-  const runId = await startDAG(request, token, dag.fileName);
-  await waitForRunStatus(request, token, dag.dagName, runId, ['succeeded']);
-  return runId;
-}
+/** A labelled DAG with three finished runs, oldest first. */
+type LinkDAG = FixtureDAG & { runs: [string, string, string] };
+
+const test = base.extend<
+  object,
+  {
+    /**
+     * The DAG that the links open. The links only read it, so the tests of a
+     * worker share it and its runs.
+     */
+    linkDAG: LinkDAG;
+  }
+>({
+  linkDAG: [
+    async ({ workerAPI }, use) => {
+      const dag = await createDAG(
+        workerAPI,
+        labelledSpec(MARKER),
+        'e2e-ws-deep'
+      );
+      const runs: string[] = [];
+      for (let i = 0; i < 3; i++) runs.push(await runToEnd(workerAPI, dag));
+      await use({ ...dag, runs: runs as LinkDAG['runs'] });
+      await deleteDAG(workerAPI, dag.fileName);
+    },
+    { scope: 'worker', timeout: 120_000 },
+  ],
+});
 
 /** The query of every link: the keys that each redirect must keep. */
 const CARRY = `remoteNode=local&workspace=${WORKSPACE}`;
@@ -100,6 +97,7 @@ function withCarry(target: string): string {
 
 type Zone =
   | 'editor'
+  | 'yaml'
   | 'dock'
   | 'history'
   | 'overview'
@@ -113,22 +111,30 @@ type Zone =
  * the launcher panel that the URL shows.
  */
 async function expectZone(page: Page, zone: Zone): Promise<void> {
-  if (zone === 'editor') {
+  if (zone === 'editor' || zone === 'yaml') {
     await expect(page.getByTestId('ww-pane')).toBeVisible({ timeout: 30_000 });
+    if (zone === 'yaml') {
+      await expect(page.getByTestId('ndv')).toHaveAttribute(
+        'data-state',
+        'docked',
+        { timeout: 30_000 }
+      );
+      await expect(page.getByTestId('yaml-file-body')).toBeVisible();
+    }
     return;
   }
   if (zone === 'dock' || zone === 'history') {
-    await expect(page.getByTestId('ww-dock')).toHaveAttribute(
-      'data-state',
-      'open',
-      { timeout: 30_000 }
-    );
+    const dock = page.getByTestId('ww-dock');
+    await expect(dock).toHaveAttribute('data-state', 'open', {
+      timeout: 30_000,
+    });
     if (zone === 'history') {
       await expect(
-        page
-          .getByTestId('ww-dock')
-          .getByRole('tab', { name: 'History', exact: true })
+        dock.getByRole('tab', { name: 'History', exact: true })
       ).toHaveAttribute('aria-selected', 'true');
+      await expect(
+        dock.getByRole('grid', { name: 'Steps by run' })
+      ).toBeVisible({ timeout: 30_000 });
     }
     return;
   }
@@ -159,42 +165,6 @@ const ZONE_TABS = {
   wiki: 'Wiki',
 } as const;
 
-/** The sub-run that the step of a finished root run started. */
-async function subRunOf(
-  request: APIRequestContext,
-  token: string,
-  dagName: string,
-  dagRunId: string,
-  step: string
-): Promise<string> {
-  let subRunId = '';
-  await expect
-    .poll(
-      async () => {
-        const response = await request.get(
-          `/api/v1/dag-runs/${encodeURIComponent(dagName)}/${encodeURIComponent(dagRunId)}?remoteNode=local`,
-          { headers: { Authorization: `Bearer ${token}` } }
-        );
-        if (!response.ok()) return '';
-        const body = (await response.json()) as {
-          dagRunDetails: {
-            nodes?: {
-              step: { name: string };
-              subRuns?: { dagRunId: string }[];
-            }[];
-          };
-        };
-        subRunId =
-          body.dagRunDetails.nodes?.find((node) => node.step.name === step)
-            ?.subRuns?.[0]?.dagRunId ?? '';
-        return subRunId;
-      },
-      { timeout: 30_000 }
-    )
-    .not.toBe('');
-  return subRunId;
-}
-
 test.describe('workspace deep links', () => {
   test.beforeEach(async ({ page }) => {
     await signIn(page);
@@ -202,18 +172,31 @@ test.describe('workspace deep links', () => {
 
   // R2, R3, R5, R6, R9, R10 (the panel paths) and R11.
   // parity:shell-docs-redirect parity:page-legacy-docs-redirect
+  // parity:shell-remote-node
   test('opens each workflow tab path in its zone or panel', async ({
     page,
-    request,
-    inlineDAG,
+    linkDAG,
     gotoWorkspace,
   }) => {
     test.setTimeout(180_000);
-    const dag = await inlineDAG(labelledSpec('tab-paths'));
-    const { fileName } = dag;
-    // The History tab of the Run panel needs a run.
-    await runToEnd(request, await adminToken(request), dag);
-    const base = `/dags/${encodeURIComponent(fileName)}`;
+    // The History tab of the Run panel needs a run: the DAG has runs.
+    const base = `/dags/${encodeURIComponent(linkDAG.fileName)}`;
+
+    // R11, D6: the redirect replaces the history entry, so Back leaves the
+    // workflow. A pushed redirect would bring Back to /executions and then
+    // redirect again to the workflow route.
+    await test.step('R11 /executions?step', async () => {
+      const previous = page.url();
+      await gotoWorkspace(page, withCarry(`${base}/executions?step=hello`));
+      await expectAt(page, base, {
+        step: 'hello',
+        remoteNode: 'local',
+        workspace: WORKSPACE,
+      });
+      await expectZone(page, 'editor');
+      await page.goBack();
+      await expect(page).toHaveURL(previous);
+    });
     const rows: {
       rule: string;
       from: string;
@@ -222,14 +205,14 @@ test.describe('workspace deep links', () => {
       zone: Zone;
     }[] = [
       { rule: 'R3', from: '/status', to: '', zone: 'editor' },
-      // The old Spec tab was the YAML: the editor drops ?yaml. The panel
-      // itself is in the YAML test of legacy-links.spec.ts.
+      // The old Spec tab was the YAML: the editor drops ?yaml and opens the
+      // YAML panel.
       {
         rule: 'R5',
         from: '/spec',
         to: '',
         query: { yaml: null },
-        zone: 'editor',
+        zone: 'yaml',
       },
       { rule: 'R11', from: '/unknown-tab', to: '', zone: 'editor' },
       {
@@ -298,6 +281,51 @@ test.describe('workspace deep links', () => {
     }
   });
 
+  test('switches between the main DAG and a child from the DAG list', async ({
+    page,
+    inlineDAG,
+    gotoWorkspace,
+  }) => {
+    const children = [
+      'extract-orders-from-source-system',
+      'normalize-customer-records-from-import',
+      'publish-daily-report-to-operations',
+      'reconcile-orders-with-warehouse',
+    ];
+    const spec = children.reduce(
+      (text, name) =>
+        `${text}---\nname: ${name}\nsteps:\n  - name: child-step\n    run: echo child\n`,
+      labelledSpec('parent')
+    );
+    const dag = await inlineDAG(spec, 'e2e-ws-dag-picker');
+    await gotoWorkspace(
+      page,
+      withCarry(`/dags/${encodeURIComponent(dag.fileName)}/spec`)
+    );
+
+    const lastName = children.at(-1)!;
+    const jump = page.getByRole('button', { name: /^DAG list:/ });
+    // The hosted toolbar is hidden in the workspace-mobile project.
+    await expect(jump).toBeVisible();
+    const graph = page.getByRole('button', { name: 'Graph', exact: true });
+    if (await graph.isVisible()) await graph.click();
+    await jump.click();
+    await page.getByRole('menuitemradio', { name: lastName }).click();
+    await expect(page.getByRole('menu')).toBeHidden();
+    await expect(jump).toHaveText(lastName);
+
+    await jump.click();
+    await expect(
+      page.getByRole('menuitemradio', { name: lastName })
+    ).toHaveAttribute('aria-checked', 'true');
+    const main = page.getByRole('menuitemradio').first();
+    await expect(main).toHaveAccessibleName(`${dag.dagName} main`);
+    await main.click();
+    await expect(jump).toHaveText(dag.dagName);
+    await jump.click();
+    await expect(main).toHaveAttribute('aria-checked', 'true');
+  });
+
   // R4. parity:run-page-subrun-deeplink parity:shell-subdag-run-load
   test('opens /spec of a sub-run on the root run of that sub-run', async ({
     page,
@@ -306,16 +334,10 @@ test.describe('workspace deep links', () => {
     gotoWorkspace,
   }) => {
     test.setTimeout(150_000);
-    const token = await adminToken(request);
     const parent = await inlineDAG(PARENT_WITH_CHILD, 'e2e-ws-deep-parent');
-    const rootId = await runToEnd(request, token, parent);
-    const subId = await subRunOf(
-      request,
-      token,
-      parent.dagName,
-      rootId,
-      'call-child'
-    );
+    const api = { request, token: parent.token };
+    const rootId = await runToEnd(api, parent);
+    const subId = await subRunOf(api, parent.dagName, rootId, 'call-child');
 
     await gotoWorkspace(
       page,
@@ -337,56 +359,90 @@ test.describe('workspace deep links', () => {
     ).toBeVisible({ timeout: 30_000 });
   });
 
-  // R11: the old Executions route is the workflow route. It redirects, with
-  // replace, to /dags/:f with every key; ?run opens the Run panel on the run
-  // (parity:chg-classic-executions-link).
-  test('redirects /executions to the workflow route', async ({
-    page,
-    request,
-    inlineDAG,
-    gotoWorkspace,
-  }) => {
-    // A phone shows the run in its run picker: phone.spec covers it.
-    test.skip(
-      (page.viewportSize()?.width ?? 0) < 768,
-      'the timeline bars need a wide window'
-    );
-    test.setTimeout(150_000);
-    const token = await adminToken(request);
-    const dag = await inlineDAG(labelledSpec('classic-links'));
-    const runId = await runToEnd(request, token, dag);
-    const base = `/dags/${encodeURIComponent(dag.fileName)}`;
-    const carried = { remoteNode: 'local', workspace: WORKSPACE };
+  test(
+    'keeps the sub-run canvas above activity in short viewports',
+    { tag: '@desktop' },
+    async ({ page, request, inlineDAG, gotoWorkspace }) => {
+      const parent = await inlineDAG(PARENT_WITH_CHILD, 'e2e-ws-child-layout');
+      const api = { request, token: parent.token };
+      const rootId = await runToEnd(api, parent);
+      const subId = await subRunOf(api, parent.dagName, rootId, 'call-child');
 
-    await test.step('/executions?run', async () => {
-      await gotoWorkspace(page, withCarry(`${base}/executions?run=${runId}`));
-      await expectAt(page, base, { ...carried, run: runId });
-      // ?run in the URL at load opens the Run panel on that run.
-      await expectZone(page, 'editor');
-      await expectZone(page, 'dock');
-      await expect(page.getByTestId(`ww-run-bar-${runId}`)).toHaveAttribute(
-        'aria-selected',
-        'true',
-        { timeout: 30_000 }
+      await page.setViewportSize({ width: 1568, height: 713 });
+      await gotoWorkspace(
+        page,
+        withCarry(
+          `/dags/${encodeURIComponent(parent.fileName)}?run=${rootId}&subRun=${subId}`
+        )
       );
-    });
+      const dialog = page.getByRole('dialog', { name: 'deeplink-child' });
+      const canvas = dialog.getByRole('region', { name: 'Workflow canvas' });
+      const activity = dialog.getByRole('region', { name: 'Activity' });
+      await expect(canvas).toBeVisible({ timeout: 30_000 });
 
-    await test.step('/executions', async () => {
-      await gotoWorkspace(page, withCarry(`${base}/executions`));
-      // No run in the link: the page names the latest run.
-      await expectAt(page, base, { ...carried, run: runId });
-      await expectZone(page, 'editor');
-    });
-  });
-});
+      for (const height of [713, 500]) {
+        await page.setViewportSize({ width: 1568, height });
+        await expect
+          .poll(async () => {
+            const graph = await canvas.boundingBox();
+            const panel = await activity.boundingBox();
+            return graph && panel ? graph.y + graph.height - panel.y : Infinity;
+          })
+          .toBeLessThanOrEqual(0);
+      }
 
-test.describe('workspace deep links to runs', () => {
-  // The run list, the NDV and the dock need the desktop layout.
-  test.skip(
-    ({ viewport }) => (viewport?.width ?? 0) < 768,
-    'desktop layout only'
+      const log = activity.getByRole('tab', { name: 'Run log' });
+      await log.click();
+      await expect(log).toHaveAttribute('aria-selected', 'true');
+    }
   );
 
+  // R11: the old Executions route is the workflow route. It redirects, with
+  // replace, to /dags/:f with every key; ?run opens the Run panel on the run
+  // (parity:chg-classic-executions-link parity:history-selection-url).
+  // The timeline bars need a wide window. A phone shows the run in its run
+  // picker: phone.spec covers it.
+  test(
+    'redirects /executions to the workflow route',
+    { tag: '@desktop' },
+    async ({ page, linkDAG, gotoWorkspace }) => {
+      test.setTimeout(150_000);
+      const [, older, latest] = linkDAG.runs;
+      const base = `/dags/${encodeURIComponent(linkDAG.fileName)}`;
+      const carried = { remoteNode: 'local', workspace: WORKSPACE };
+
+      await test.step('/executions?run', async () => {
+        await gotoWorkspace(page, withCarry(`${base}/executions?run=${older}`));
+        await expectAt(page, base, { ...carried, run: older });
+        // ?run in the URL at load opens the Run panel on that run, in the
+        // one pane of the tab.
+        await expectZone(page, 'editor');
+        await expectZone(page, 'dock');
+        await expect(page.getByTestId(`ww-run-bar-${older}`)).toHaveAttribute(
+          'aria-selected',
+          'true',
+          { timeout: 30_000 }
+        );
+        await expect(page.getByTestId('ww-pane')).toHaveCount(1);
+      });
+
+      await test.step('/executions', async () => {
+        await gotoWorkspace(page, withCarry(`${base}/executions`));
+        // No run in the link: the page names the latest run, and the Run
+        // panel stays collapsed.
+        await expectAt(page, base, { ...carried, run: latest });
+        await expectZone(page, 'editor');
+        await expect(page.getByTestId('ww-dock')).toHaveAttribute(
+          'data-state',
+          'collapsed'
+        );
+      });
+    }
+  );
+});
+
+// The run list, the NDV and the dock need the desktop layout.
+test.describe('workspace deep links to runs', { tag: '@desktop' }, () => {
   test.beforeEach(async ({ page }) => {
     await signIn(page);
   });
@@ -396,19 +452,14 @@ test.describe('workspace deep links to runs', () => {
   // parity:history-selection-url
   test('opens the run links of the legacy table on the run', async ({
     page,
-    request,
-    inlineDAG,
+    linkDAG,
     gotoWorkspace,
   }) => {
-    test.setTimeout(240_000);
-    const token = await adminToken(request);
-    const dag = await inlineDAG(labelledSpec('run-links'));
+    test.setTimeout(150_000);
+    const dag = linkDAG;
     // Oldest first. The History grid of the Run panel shows the runs in this
-    // order, so ?idx=2 names the third run.
-    const runs: string[] = [];
-    for (let i = 0; i < 4; i++) {
-      runs.push(await runToEnd(request, token, dag));
-    }
+    // order, so ?idx=1 names the second run.
+    const runs = linkDAG.runs;
     const base = `/dags/${encodeURIComponent(dag.fileName)}`;
     const carried = {
       remoteNode: 'local',
@@ -422,9 +473,9 @@ test.describe('workspace deep links to runs', () => {
     await test.step('R1 /status?dagRunId', async () => {
       await gotoWorkspace(
         page,
-        withCarry(`${base}/status?dagRunId=${runs[3]}`)
+        withCarry(`${base}/status?dagRunId=${runs[0]}`)
       );
-      await expectAt(page, base, { ...carried, run: runs[3] });
+      await expectAt(page, base, { ...carried, run: runs[0] });
       await expect(
         page
           .getByRole('heading', { level: 1, name: dag.dagName, exact: true })
@@ -445,12 +496,7 @@ test.describe('workspace deep links to runs', () => {
         dagRunName: null,
         ...carried,
       });
-      await expectZone(page, 'editor');
-      await expect(page.getByTestId('ndv')).toHaveAttribute(
-        'data-state',
-        'docked',
-        { timeout: 30_000 }
-      );
+      await expectZone(page, 'yaml');
     });
 
     await test.step('R6 /webhook?dagRunId', async () => {
@@ -459,9 +505,9 @@ test.describe('workspace deep links to runs', () => {
         withCarry(`${base}/webhook?dagRunId=${runs[1]}`)
       );
       // A panel is not about one run: the link's run goes, and the page names
-      // the latest run (the last of the four).
+      // the latest run.
       await expectAt(page, base, {
-        run: runs[3],
+        run: runs[2],
         dagRunId: null,
         panel: null,
         ...carried,
@@ -488,9 +534,9 @@ test.describe('workspace deep links to runs', () => {
     });
 
     await test.step('R8 /history?idx', async () => {
-      await gotoWorkspace(page, withCarry(`${base}/history?idx=2`));
+      await gotoWorkspace(page, withCarry(`${base}/history?idx=1`));
       await expectAt(page, base, {
-        run: runs[2],
+        run: runs[1],
         dock: 'history',
         idx: null,
         ...carried,
@@ -498,7 +544,7 @@ test.describe('workspace deep links to runs', () => {
       // The redirect waits for the run history and opens the Run panel on
       // its History tab; the run is selected on the grid.
       await expectZone(page, 'history');
-      await expect(cell(runs[2])).toHaveAttribute('aria-selected', 'true', {
+      await expect(cell(runs[1])).toHaveAttribute('aria-selected', 'true', {
         timeout: 30_000,
       });
     });
@@ -508,15 +554,11 @@ test.describe('workspace deep links to runs', () => {
   // parity:execution-log-viewer
   test('opens the dock log of ?step&dock=log', async ({
     page,
-    request,
-    inlineDAG,
+    linkDAG,
     gotoWorkspace,
   }) => {
     test.setTimeout(150_000);
-    const token = await adminToken(request);
-    const dag = await inlineDAG(labelledSpec('dock-log-marker'));
-    await runToEnd(request, token, dag);
-    const base = `/dags/${encodeURIComponent(dag.fileName)}`;
+    const base = `/dags/${encodeURIComponent(linkDAG.fileName)}`;
 
     await gotoWorkspace(page, withCarry(`${base}?step=hello&dock=log`));
     const dock = page.getByTestId('ww-dock');
@@ -527,7 +569,7 @@ test.describe('workspace deep links to runs', () => {
     const log = dock.getByTestId('ww-step-run');
     await expect(log).toHaveAttribute('data-step', 'hello');
     await expect(log).toHaveAttribute('data-variant', 'logs');
-    await expect(log).toContainText('dock-log-marker', { timeout: 30_000 });
+    await expect(log).toContainText(MARKER, { timeout: 30_000 });
 
     await expectAt(page, base, {
       step: 'hello',
@@ -537,49 +579,17 @@ test.describe('workspace deep links to runs', () => {
     });
   });
 
-  // R8 and D6: a link to a run opens the Run panel on it, also when the
-  // redirect adds ?run after the history loads.
-  test('opens the Run panel on /history?idx', async ({
-    page,
-    request,
-    inlineDAG,
-    gotoWorkspace,
-  }) => {
-    test.setTimeout(150_000);
-    const token = await adminToken(request);
-    const dag = await inlineDAG(labelledSpec('history-idx'));
-    const runs: string[] = [];
-    for (let i = 0; i < 2; i++) runs.push(await runToEnd(request, token, dag));
-    const base = `/dags/${encodeURIComponent(dag.fileName)}`;
-
-    await gotoWorkspace(page, withCarry(`${base}/history?idx=1`));
-    await expectAt(page, base, {
-      run: runs[1],
-      idx: null,
-      remoteNode: 'local',
-      workspace: WORKSPACE,
-    });
-    await expect(page.getByTestId('ww-dock')).toHaveAttribute(
-      'data-state',
-      'open',
-      { timeout: 10_000 }
-    );
-  });
-
   // ?def=run shows the definition that the run used, read-only, in place of
   // the editor. The old Executions route keeps the key, and the back button
   // of the snapshot returns to the current definition.
   test('opens the read-only definition of ?run&def=run', async ({
     page,
-    request,
-    inlineDAG,
+    linkDAG,
     gotoWorkspace,
   }) => {
     test.setTimeout(150_000);
-    const token = await adminToken(request);
-    const dag = await inlineDAG(labelledSpec('def-run-marker'));
-    const runId = await runToEnd(request, token, dag);
-    const base = `/dags/${encodeURIComponent(dag.fileName)}`;
+    const runId = linkDAG.runs[1];
+    const base = `/dags/${encodeURIComponent(linkDAG.fileName)}`;
     const carried = { remoteNode: 'local', workspace: WORKSPACE };
 
     await gotoWorkspace(
@@ -605,15 +615,11 @@ test.describe('workspace deep links to runs', () => {
   // parity:drawer-url-sync
   test('opens the node view of ?step&ndv=expanded over the collapsed dock', async ({
     page,
-    request,
-    inlineDAG,
+    linkDAG,
     gotoWorkspace,
   }) => {
     test.setTimeout(150_000);
-    const token = await adminToken(request);
-    const dag = await inlineDAG(labelledSpec('ndv-marker'));
-    await runToEnd(request, token, dag);
-    const base = `/dags/${encodeURIComponent(dag.fileName)}`;
+    const base = `/dags/${encodeURIComponent(linkDAG.fileName)}`;
 
     await gotoWorkspace(
       page,
@@ -645,16 +651,10 @@ test.describe('workspace deep links to runs', () => {
     const token = await adminToken(request);
     // No workspace label: the old link names no workspace.
     const dag = await fixtureDAG('visual-params.yaml', 'e2e-ws-deep-show');
-    const older = await startDAG(request, token, dag.fileName);
-    await waitForRunStatus(request, token, dag.dagName, older, [
-      'succeeded',
-      'partially_succeeded',
-    ]);
-    const newer = await startDAG(request, token, dag.fileName);
-    await waitForRunStatus(request, token, dag.dagName, newer, [
-      'succeeded',
-      'partially_succeeded',
-    ]);
+    const api = { request, token };
+    const finished: RunStatusLabel[] = ['succeeded', 'partially_succeeded'];
+    const older = await runToEnd(api, dag, finished);
+    await runToEnd(api, dag, finished);
     // The source file name of the run may come with or without '.yaml'.
     const workflowPath = new RegExp(`^/dags/${dag.dagName}(\\.yaml)?$`);
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec_test
@@ -190,7 +190,7 @@ func TestLoad(t *testing.T) {
 			name:        "UnknownField",
 			content:     "invalidKey: test\n",
 			useFile:     true,
-			errContains: "has invalid keys: invalidKey",
+			errContains: `DAG: unknown field "invalidKey".`,
 		},
 		{
 			name:        "InvalidYAML",
@@ -202,13 +202,13 @@ func TestLoad(t *testing.T) {
 			name:        "RemovedExecutorKeyHint",
 			content:     "steps:\n  - name: a\n    executor: docker\n",
 			useFile:     true,
-			errContains: `"executor" has been removed; use "action"`,
+			errContains: `Step "a": unknown field "executor". It has been removed; use "action"`,
 		},
 		{
 			name:        "LegacyCamelCaseKeyHint",
 			content:     "steps:\n  - name: a\n    run: \"true\"\n    retryPolicy:\n      limit: 2\n",
 			useFile:     true,
-			errContains: "use snake_case keys (retryPolicy -> retry_policy)",
+			errContains: `Step "a": unknown field "retryPolicy". Did you mean "retry_policy"?`,
 		},
 		{
 			name:        "RenamedPreconditionKeyHint",
@@ -255,9 +255,29 @@ steps:
 		// Non-metadata fields from YAML should NOT be populated in metadata-only mode
 		assert.Empty(t, dag.LogDir, "LogDir should be empty in metadata-only mode")
 		assert.Nil(t, dag.MailOn, "MailOn should be nil in metadata-only mode")
+		// The scheduler reads the retention to remove the runs past it.
+		assert.Equal(t, 90, dag.HistRetentionDays)
 		// Defaults are still applied by InitializeDefaults (not from YAML)
-		assert.Equal(t, 30, dag.HistRetentionDays, "HistRetentionDays should be default (30), not YAML value (90)")
 		assert.Equal(t, 5*time.Second, dag.MaxCleanUpTime, "MaxCleanUpTime should be default (5s), not YAML value (60s)")
+	})
+	t.Run("MetadataOnlyRetentionOverBase", func(t *testing.T) {
+		t.Parallel()
+
+		base := createTempYAMLFile(t, "hist_retention_days: 30\n")
+		opts := []spec.LoadOption{spec.WithBaseConfig(base), spec.OnlyMetadata(), spec.WithoutEval(), spec.SkipSchemaValidation()}
+
+		inherited, err := spec.Load(context.Background(), createTempYAMLFile(t, "steps:\n  - run: \"true\"\n"), opts...)
+		require.NoError(t, err)
+		assert.Equal(t, 30, inherited.HistRetentionDays)
+
+		days, err := spec.Load(context.Background(), createTempYAMLFile(t, "hist_retention_days: 365\nsteps:\n  - run: \"true\"\n"), opts...)
+		require.NoError(t, err)
+		assert.Equal(t, 365, days.HistRetentionDays)
+
+		runs, err := spec.Load(context.Background(), createTempYAMLFile(t, "hist_retention_runs: 3\nsteps:\n  - run: \"true\"\n"), opts...)
+		require.NoError(t, err)
+		assert.Zero(t, runs.HistRetentionDays)
+		assert.Equal(t, 3, runs.HistRetentionRuns)
 	})
 	t.Run("MetadataOnlySkipsExecutionValidation", func(t *testing.T) {
 		t.Parallel()
@@ -907,6 +927,70 @@ func TestSchedulingInheritance(t *testing.T) {
 	}
 }
 
+// disabled: true disables a DAG, also when it comes from the base config,
+// and a DAG file can enable itself again. A later document of the file runs
+// only within a run of the first, so it is never disabled by itself.
+// Metadata loads, which the scheduler uses, read it too.
+func TestDisabled(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name, base, authored string
+		disabled             bool
+	}{
+		{name: "Default"},
+		{name: "True", authored: "disabled: true\n", disabled: true},
+		{name: "False", authored: "disabled: false\n"},
+		{name: "Inherit", base: "disabled: true\n", disabled: true},
+		{name: "Override", base: "disabled: true\n", authored: "disabled: false\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			basePath := filepath.Join(t.TempDir(), "base.yaml")
+			require.NoError(t, os.WriteFile(basePath, []byte(tc.base), 0600))
+			path := createTempYAMLFile(t, tc.authored+"steps:\n  - call: child\n---\nname: child\nsteps:\n  - run: echo tick\n")
+			for _, metadata := range []bool{false, true} {
+				opts := []spec.LoadOption{spec.WithoutEval(), spec.WithBaseConfig(basePath)}
+				if metadata {
+					opts = append(opts, spec.OnlyMetadata())
+				}
+				dag, err := spec.Load(t.Context(), path, opts...)
+				require.NoError(t, err)
+				assert.Equal(t, tc.disabled, dag.Disabled, "metadata=%t", metadata)
+				require.Contains(t, dag.LocalDAGs, "child")
+				assert.False(t, dag.LocalDAGs["child"].Disabled, "local DAG, metadata=%t", metadata)
+			}
+		})
+	}
+}
+
+// A run's DAG reads from the file the run came from, with the base configs,
+// whatever name the file gives it. A run of a local DAG reads its own
+// document, and a run that records no file reads none.
+func TestLoadRunMetadata(t *testing.T) {
+	t.Parallel()
+
+	basePath := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(basePath, []byte("disabled: true\n"), 0600))
+	path := createTempYAMLFile(t, "name: release\nsteps:\n  - run: echo tick\n---\nname: cleanup\nsteps:\n  - run: echo local\n")
+	load := func(snapshot *ir.DAG) (*ir.DAG, error) {
+		return spec.LoadRunMetadata(t.Context(), snapshot, spec.WithBaseConfig(basePath))
+	}
+
+	main, err := load(&ir.DAG{Name: "release", SourceFile: path})
+	require.NoError(t, err)
+	assert.Equal(t, "release", main.Name)
+	assert.True(t, main.Disabled, "the base config applies")
+
+	local, err := load(&ir.DAG{Name: "cleanup", SourceFile: path})
+	require.NoError(t, err)
+	assert.Equal(t, "cleanup", local.Name)
+	assert.False(t, local.Disabled)
+
+	_, err = load(&ir.DAG{Name: "inline"})
+	require.ErrorIs(t, err, spec.ErrNameOrPathRequired)
+}
+
 func TestSchedulingDefaults(t *testing.T) {
 	t.Parallel()
 	path := createTempYAMLFile(t, "steps:\n  - run: echo tick\n")
@@ -1304,6 +1388,46 @@ steps:
 		assert.Nil(t, dag.SMTP.OAuth)
 		assert.Equal(t, "smtp.example.com", dag.SMTP.Host)
 		assert.Equal(t, "workspace", dag.SMTP.Username)
+	})
+
+	// A workspace base's smtp replaces a global smtp that names a
+	// connection whole, so its password never sits beside the connection.
+	t.Run("WithWorkspaceBaseConfigDir_ReplacesConnectionSMTPAtomically", func(t *testing.T) {
+		t.Parallel()
+
+		root := t.TempDir()
+		globalBase := filepath.Join(root, "base.yaml")
+		require.NoError(t, os.WriteFile(globalBase, []byte(`
+smtp:
+  host: smtp.global.example.com
+  username: base@example.com
+  connection: ops-mail
+`), 0600))
+
+		workspaceConfigDir := filepath.Join(root, "workspaces")
+		require.NoError(t, os.MkdirAll(filepath.Join(workspaceConfigDir, "ops"), 0750))
+		require.NoError(t, os.WriteFile(filepath.Join(workspaceConfigDir, "ops", "base.yaml"), []byte(`
+smtp:
+  host: smtp.example.com
+  port: 587
+  username: workspace
+  password: password
+`), 0600))
+
+		childDAG := createTempYAMLFile(t, `
+labels:
+  - workspace=ops
+steps:
+  - name: step1
+    run: "true"
+`)
+		dag, err := spec.Load(context.Background(), childDAG,
+			spec.WithBaseConfig(globalBase),
+			spec.WithWorkspaceBaseConfigDir(workspaceConfigDir),
+		)
+		require.NoError(t, err)
+		assert.Equal(t, &ir.SMTPConfig{Host: "smtp.example.com", Port: "587", Username: "workspace", Password: "password"}, dag.SMTP)
+		assert.Empty(t, dag.Connections)
 	})
 
 	t.Run("WithWorkspaceBaseConfigDir_IgnoresDefaultWorkspace", func(t *testing.T) {
@@ -3654,7 +3778,7 @@ steps:
   - run: echo ok
 `), spec.SkipSchemaValidation())
 		require.Error(t, err)
-		require.Equal(t, 1, strings.Count(err.Error(), "invalid keys: unknown_field"), err.Error())
+		require.Equal(t, 1, strings.Count(err.Error(), `defaults: unknown field "unknown_field".`), err.Error())
 		require.NotContains(t, err.Error(), "field 'handlers'")
 	})
 

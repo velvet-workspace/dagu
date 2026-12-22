@@ -1,10 +1,9 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Shared by the data tests. Each test file mocks '@/hooks/api' with the real
 // swr-openapi query hook over a fake client, so SWR keys and dedupe are real.
 
-import { renderHook } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import {
   MemoryRouter,
@@ -15,6 +14,7 @@ import {
 } from 'react-router-dom';
 import { SWRConfig, type KeyedMutator } from 'swr';
 import { useQuery } from '@/hooks/api';
+import { renderHook } from '@/test/renderHook';
 import { WorkspaceDataProvider } from '../WorkspaceDataProvider';
 import type { ApiDAGRunDetails, DAGPageData } from '../types';
 import { FILE_NAME } from './fixtures';

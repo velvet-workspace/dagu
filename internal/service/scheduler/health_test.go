@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package scheduler
@@ -14,6 +14,8 @@ import (
 )
 
 func TestHealthServer(t *testing.T) {
+	t.Parallel()
+
 	t.Run("StartStop", func(t *testing.T) {
 		hs := newHealthServerWithAddr("127.0.0.1:0")
 		ctx := context.Background()

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package test
@@ -9,11 +9,14 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"flag"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -108,7 +111,11 @@ type Options struct {
 	WithArtifactPersistence bool          // Enable artifact persistence to filesystem
 	StaleHeartbeatThreshold time.Duration // Override for handler's stale heartbeat threshold
 	StaleLeaseThreshold     time.Duration // Override for handler's stale lease threshold
+	dispatchReservationTTL  time.Duration
 	WorkerWaitTimeout       time.Duration // How long the coordinator holds a dispatch for a matching worker; 0 refuses at once
+
+	// BeforeServe runs in SetupServer before it starts the server.
+	BeforeServe []func(Helper)
 }
 
 // WithCaptureLoggingOutput creates a logging capture option
@@ -169,6 +176,14 @@ func WithArtifactPersistence() HelperOption {
 	}
 }
 
+// WithBeforeServe runs setup once the test home exists and before
+// SetupServer starts the server, for state the server reads as it starts.
+func WithBeforeServe(setup func(Helper)) HelperOption {
+	return func(opts *Options) {
+		opts.BeforeServe = append(opts.BeforeServe, setup)
+	}
+}
+
 // WithServerOptions appends frontend.ServerOption values to be passed when creating the test server.
 func WithServerOptions(serverOpts ...frontend.ServerOption) HelperOption {
 	return func(opts *Options) {
@@ -178,11 +193,20 @@ func WithServerOptions(serverOpts ...frontend.ServerOption) HelperOption {
 
 // WithStaleThresholds overrides the shared heartbeat and lease staleness
 // thresholds used by distributed test helpers. Useful for tests that need
-// faster zombie detection or dispatch reservation expiry.
+// faster zombie detection.
 func WithStaleThresholds(heartbeat, lease time.Duration) HelperOption {
 	return func(opts *Options) {
 		opts.StaleHeartbeatThreshold = heartbeat
 		opts.StaleLeaseThreshold = lease
+	}
+}
+
+// WithDispatchReservationTTL overrides how long a task claim or queue
+// admission may go without its worker's acceptance before the shared
+// dispatch store releases it. Without it, the store's default applies.
+func WithDispatchReservationTTL(ttl time.Duration) HelperOption {
+	return func(opts *Options) {
+		opts.dispatchReservationTTL = ttl
 	}
 }
 
@@ -205,24 +229,71 @@ func WithBuiltExecutable() HelperOption {
 	}
 }
 
+// MainOption configures Main.
+type MainOption func(*mainOptions)
+
+type mainOptions struct {
+	parallelPerCPU int
+}
+
+// WithParallelPerCPU runs n parallel tests at once for each CPU, unless the
+// command line sets -parallel, in a package whose tests mostly wait on
+// processes, servers, and timers rather than compute. Windows, where
+// processes start slowly, keeps the default of one per CPU.
+func WithParallelPerCPU(n int) MainOption {
+	return func(opts *mainOptions) {
+		opts.parallelPerCPU = n
+	}
+}
+
 // Main runs the tests of a package and then removes the executable that
 // WithBuiltExecutable built for them.
-func Main(m *testing.M) {
+func Main(m *testing.M, opts ...MainOption) {
+	var options mainOptions
+	for _, opt := range opts {
+		opt(&options)
+	}
+	if options.parallelPerCPU > 1 && runtime.GOOS != "windows" {
+		flag.Parse()
+		if !flagSet("test.parallel") {
+			_ = flag.Set("test.parallel", strconv.Itoa(options.parallelPerCPU*runtime.GOMAXPROCS(0)))
+		}
+	}
 	mainRunning = true
 	code := m.Run()
 	removeBuiltExecutable()
 	os.Exit(code)
 }
 
+// flagSet reports whether the command line sets the flag name.
+func flagSet(name string) bool {
+	set := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			set = true
+		}
+	})
+	return set
+}
+
 // noLiveRuns stops no run: a test's data directory has no v2 run.
-func noLiveRuns(context.Context) ([]string, error) { return nil, nil }
+var noLiveRuns = migration.StopRuns(func(context.Context) ([]string, []string, error) { return nil, nil, nil })
 
 // Setup creates and returns a Helper preconfigured for tests.
 //
 // Setup prepares an isolated test environment: it creates a temporary DAGU_HOME, writes a minimal config file, initializes stores and a runtime manager, sets key environment variables (e.g. DEBUG, CI, TZ, DAGU_EXECUTABLE, DAGU_CONFIG, SHELL), installs a cancellable context, and registers cleanup to restore the working directory and remove the temp directory. Use the returned Helper to interact with the test runtime and stores.
 func Setup(t *testing.T, opts ...HelperOption) Helper {
+	// The lock covers loading the configuration, which reads and sets
+	// process environment variables.
 	setupLock.Lock()
-	defer setupLock.Unlock()
+	locked := true
+	unlock := func() {
+		if locked {
+			locked = false
+			setupLock.Unlock()
+		}
+	}
+	defer unlock()
 	removeStaleDirsOnce.Do(removeStaleDirs)
 
 	// Save the original working directory and restore it after the test.
@@ -262,7 +333,8 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 		executablePath = buildCurrentExecutable(t, root)
 	}
 
-	ctx := signalctx.WithOSSignalsDisabled(createDefaultContext())
+	logOutput := newTestLogWriter(t)
+	ctx := signalctx.WithOSSignalsDisabled(createDefaultContext(logOutput))
 	// Use a fresh viper instance to avoid any global state issues between tests.
 	v := viper.New()
 	loader := config.NewConfigLoader(v, config.WithAppHomeDir(tmpDir))
@@ -316,8 +388,24 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 
 	configFile := filepath.Join(tmpDir, "config.yaml")
 	cfg.Paths.ConfigFileUsed = configFile
-	cfg.Core.BaseEnv = config.NewBaseEnv(buildHelperChildEnv(cfg.Core.BaseEnv.AsSlice(), tmpDir, configFile, executablePath, cfg.Core.DefaultShell))
+	childEnv := buildHelperChildEnv(cfg.Core.BaseEnv.AsSlice(), tmpDir, configFile, executablePath, cfg.Core.DefaultShell)
+	// The environment outranks the config file, so an inherited value must
+	// not turn connections on in a subprocess while they are off here.
+	childEnv = withEnvOverrides(childEnv, fmt.Sprintf("DAGU_EXPERIMENTAL_CONNECTIONS=%t", cfg.ConnectionsEnabled))
+	cfg.Core.BaseEnv = config.NewBaseEnv(childEnv)
 	writeHelperConfigFile(t, cfg, configFile)
+	// A child loads each path the file writes as set, which places the
+	// state of a project other than the default one; see
+	// config.Config.ProjectPaths.
+	cfg.Paths.Explicit = config.ExplicitPaths{
+		LogDir:          cfg.Paths.LogDir != "",
+		ArtifactDir:     cfg.Paths.ArtifactDir != "",
+		DAGRunsDir:      cfg.Paths.DAGRunsDir != "",
+		DAGRunWorkDir:   cfg.Paths.DAGRunWorkDir != "",
+		QueueDir:        cfg.Paths.QueueDir != "",
+		SuspendFlagsDir: cfg.Paths.SuspendFlagsDir != "",
+		ProcDir:         cfg.Paths.ProcDir != "",
+	}
 	if cfg.ProjectsEnabled {
 		// The config file that subprocesses read sets each of these paths,
 		// which places the default project's state under them.
@@ -332,6 +420,8 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 	}
 
 	ctx = config.WithConfig(ctx, cfg)
+	// The rest writes only under this test's home.
+	unlock()
 
 	if cfg.Paths.BaseConfig != "" {
 		baseConfigStore, err := filebaseconfig.New(
@@ -370,8 +460,8 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 	dispatchStoreOpts := []store.DispatchTaskStoreOption{
 		store.WithDispatchAdmissionLiveness(dagRunLeaseStore, activeDistributedRunStore),
 	}
-	if options.StaleLeaseThreshold > 0 {
-		dispatchStoreOpts = append(dispatchStoreOpts, store.WithDispatchReservationTTL(options.StaleLeaseThreshold))
+	if options.dispatchReservationTTL > 0 {
+		dispatchStoreOpts = append(dispatchStoreOpts, store.WithDispatchReservationTTL(options.dispatchReservationTTL))
 	}
 	dispatchTaskStore := store.NewDispatchTaskStore(
 		backend.Collection(persis.CollectionDispatchTasks),
@@ -399,6 +489,7 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 		ActiveDistributedRunStore: activeDistributedRunStore,
 		SubCmdBuilder:             launcher.NewSubCmdBuilder(cfg),
 		ServerOptions:             options.ServerOptions,
+		beforeServe:               options.BeforeServe,
 		StaleHeartbeatThreshold:   options.StaleHeartbeatThreshold,
 		StaleLeaseThreshold:       options.StaleLeaseThreshold,
 		WorkerWaitTimeout:         options.WorkerWaitTimeout,
@@ -411,7 +502,8 @@ func Setup(t *testing.T, opts ...HelperOption) Helper {
 		loggerInstance := logger.NewLogger(
 			logger.WithDebug(),
 			logger.WithFormat("text"),
-			logger.WithWriter(helper.LoggingOutput),
+			logger.WithQuiet(),
+			logger.WithWriter(io.MultiWriter(helper.LoggingOutput, logOutput)),
 		)
 		helper.Context = logger.WithFixedLogger(helper.Context, loggerInstance)
 	}
@@ -435,6 +527,12 @@ func writeHelperConfigFile(t *testing.T, cfg *config.Config, configPath string) 
 		"debug":         cfg.Core.Debug,
 		"log_format":    cfg.Core.LogFormat,
 		"default_shell": cfg.Core.DefaultShell,
+		// A run process adds no example DAGs to the test's DAG directory, as
+		// the test's own stores do not; on Windows one written as the test
+		// ends would keep its directory from being removed.
+		"skip_examples": true,
+		// A subprocess must serve connections as its parent does.
+		"experimental_connections": cfg.ConnectionsEnabled,
 	}
 	if cfg.Core.TZ != "" {
 		configData["tz"] = cfg.Core.TZ
@@ -466,9 +564,15 @@ func writeHelperConfigFile(t *testing.T, cfg *config.Config, configPath string) 
 		configData["experimental_projects"] = true
 		paths["projects_dir"] = cfg.Paths.ProjectsDir
 	}
-	configData["dag_discovery"] = map[string]any{
-		"recursive": cfg.DAGDiscovery.Recursive,
+	if cfg.Paths.AltDAGsDir != "" {
+		// A subprocess finds the library DAGs its parent finds.
+		paths["alt_dags_dir"] = cfg.Paths.AltDAGsDir
 	}
+	discovery := map[string]any{"recursive": cfg.DAGDiscovery.Recursive}
+	if len(cfg.DAGDiscovery.SkipDirs) > 0 {
+		discovery["skip_directories"] = cfg.DAGDiscovery.SkipDirs
+	}
+	configData["dag_discovery"] = discovery
 
 	if cfg.Queues.Enabled || len(cfg.Queues.Config) > 0 {
 		qcfg := map[string]any{
@@ -625,7 +729,8 @@ type Helper struct {
 	StaleLeaseThreshold       time.Duration
 	WorkerWaitTimeout         time.Duration
 
-	tmpDir string
+	beforeServe []func(Helper)
+	tmpDir      string
 }
 
 // Cleanup removes temporary test directories
@@ -1027,13 +1132,48 @@ func (b *SyncBuffer) Reset() {
 	b.buf.Reset()
 }
 
-// createDefaultContext creates a context with default logger settings
-func createDefaultContext() context.Context {
-	ctx := context.Background()
+// createDefaultContext creates a context whose logger writes to out. The
+// loggers that code under test builds for a run, such as a sub-DAG's, write
+// their console output to out too.
+func createDefaultContext(out io.Writer) context.Context {
+	ctx := logger.WithTestConsole(context.Background(), out)
 	return logger.WithLogger(ctx, logger.NewLogger(
 		logger.WithDebug(),
 		logger.WithFormat("text"),
+		logger.WithQuiet(),
+		logger.WithWriter(out),
 	))
+}
+
+// testLogWriter writes a test's log lines to the test's own output, which
+// go test frames per test. Raw lines on the test binary's stdout or stderr
+// can split the framing lines of tests running in parallel, such as a long
+// log line written while another test ends, and go test -json then loses
+// that test's result. Writes after the test's cleanup are dropped, since a
+// background goroutine may still log once the test has ended.
+type testLogWriter struct {
+	mu     sync.Mutex
+	out    io.Writer
+	closed bool
+}
+
+func newTestLogWriter(t *testing.T) *testLogWriter {
+	w := &testLogWriter{out: t.Output()}
+	t.Cleanup(func() {
+		w.mu.Lock()
+		defer w.mu.Unlock()
+		w.closed = true
+	})
+	return w
+}
+
+func (w *testLogWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.closed {
+		return len(p), nil
+	}
+	return w.out.Write(p)
 }
 
 func testShellPath(t *testing.T) string {

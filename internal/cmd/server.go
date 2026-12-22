@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -29,6 +29,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/license"
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
+	persisfile "github.com/dagucloud/dagu/v2/internal/persis/file"
 	fileaudit "github.com/dagucloud/dagu/v2/internal/persis/file/audit"
 	filemonitor "github.com/dagucloud/dagu/v2/internal/persis/file/monitor"
 	"github.com/dagucloud/dagu/v2/internal/persis/file/projectregistry"
@@ -37,7 +38,9 @@ import (
 	apiv1 "github.com/dagucloud/dagu/v2/internal/service/frontend/api/v1"
 	frontendfile "github.com/dagucloud/dagu/v2/internal/service/frontend/file"
 	"github.com/dagucloud/dagu/v2/internal/service/resource"
+	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
 	"github.com/dagucloud/dagu/v2/internal/tunnel"
+	"github.com/google/uuid"
 	"github.com/spf13/cobra"
 )
 
@@ -76,7 +79,13 @@ const localAgentSessionShutdownTimeout = 10 * time.Second
 // webPortInUseHint explains a web UI listen failure caused by a taken port.
 const webPortInUseHint = "another Dagu may be running; stop it, or choose a free port with --port or DAGU_PORT"
 
-func newServer(ctx *Context, rs *resource.Service, stores frontend.Stores, opts ...frontend.ServerOption) (*frontend.Server, error) {
+func newServer(
+	ctx *Context,
+	rs *resource.Service,
+	stores frontend.Stores,
+	projects *persisfile.ProjectStoreCache,
+	opts ...frontend.ServerOption,
+) (*frontend.Server, error) {
 	coordinatorClient, err := ctx.NewCoordinatorClient()
 	if err != nil {
 		return nil, err
@@ -103,19 +112,57 @@ func newServer(ctx *Context, rs *resource.Service, stores frontend.Stores, opts 
 		LicenseManager:       ctx.LicenseManager,
 		ResourceService:      rs,
 		Stores:               stores,
+		ProjectStores:        projects,
 	}, opts...)
 }
 
-// followServedProjects follows the registered projects, as followProjects
-// does, and returns the server options that let webhook requests reach
-// them. It returns none while projects are off.
-func (c *Context) followServedProjects(ctx context.Context) []frontend.ServerOption {
-	cache := c.followProjects(ctx)
+// servedProjects returns the server options that let webhook requests
+// reach the projects whose stores cache holds, and the queue paths read the
+// queues every project shares. It returns none on a nil cache.
+func (c *Context) servedProjects(cache *persisfile.ProjectStoreCache) []frontend.ServerOption {
 	if cache == nil {
 		return nil
 	}
 	projects := frontendfile.NewWebhookProjects(c.Config, c.serverStores, projectregistry.New(c.Config.Paths.DataDir), cache)
-	return []frontend.ServerOption{frontend.WithAPIOption(apiv1.WithWebhookProjects(projects))}
+	opts := []frontend.ServerOption{frontend.WithAPIOption(apiv1.WithWebhookProjects(projects))}
+	if c.serverStores.QueueStore != nil {
+		opts = append(opts, frontend.WithAPIOption(apiv1.WithSharedQueues(c.serverStores.QueueStore)))
+	}
+	return opts
+}
+
+// registerServer lists the server in the service registry, where the
+// projects that cache releases are recorded, so a project delete waits for
+// it. The returned func removes the entry once the server stops. A server
+// that is not registered would not hold off a project delete, so a failed
+// registration is an error. It does nothing on a nil cache.
+func (c *Context) registerServer(ctx context.Context, cache *persisfile.ProjectStoreCache) (unregister func(), err error) {
+	if cache == nil {
+		return func() {}, nil
+	}
+	registry := c.serverStores.ServiceRegistry
+	hostname, _ := os.Hostname()
+	host := serviceregistry.HostInfo{
+		ID:        serverInstanceID(hostname),
+		Host:      hostname,
+		Port:      c.Config.Server.Port,
+		Status:    serviceregistry.ServiceStatusActive,
+		StartedAt: time.Now(),
+	}
+	// The entry is renewed until unregister, not only until ctx ends, so it
+	// stays live while shutdown waits for the projects' pulls.
+	if err := registry.Register(context.WithoutCancel(ctx), serviceregistry.ServiceNameServer, host); err != nil {
+		return nil, fmt.Errorf("failed to register with service registry: %w", err)
+	}
+	return func() { registry.Unregister(context.WithoutCancel(ctx)) }, nil
+}
+
+// serverInstanceID returns the service registry ID of a server on the host
+// called hostname. A random part keeps apart servers that share a host name
+// and process ID, as containers can, so one never overwrites another's
+// entry.
+func serverInstanceID(hostname string) string {
+	return fmt.Sprintf("%s-%d-%s", hostname, os.Getpid(), uuid.NewString())
 }
 
 // runServer initializes and runs the web UI server and its resource monitoring service.
@@ -123,16 +170,23 @@ func (c *Context) followServedProjects(ctx context.Context) []frontend.ServerOpt
 // constructs the server with that resource service, and then begins serving.
 // It returns an error if the resource service fails to start, the server fails to initialize, or serving fails.
 func runServer(ctx *Context, _ []string, serverOpts ...frontend.ServerOption) error {
+	if _, err := launchRunsInDesktopMode(ctx); err != nil {
+		return err
+	}
 	// Create a context that will be cancelled on interrupt signal.
 	// This must be created BEFORE server initialization so auth provider init can be cancelled.
 	signalCtx, stop := notifyShutdownContext(ctx.Context, syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// NewContext took the start lock, when the runtime folder exists, and
+	// the profile lock of a socket server.
+	profile, records := ctx.profile, ctx.records
+	defer profile.release()
+
 	// Create a signal-aware context for services
 	serviceCtx := ctx.WithContext(ctx.withRunRegistry(signalCtx))
 	openCodeHost := opencodehost.New(signalCtx, ctx.Config.OpenCode)
 	cleanupCancel, cleanupDone := startLocalAgentSessionCleanup(signalCtx, ctx.Persistence, openCodeHost)
-	startBrowserReaper(signalCtx, ctx.Config.Paths.DataDir, ctx.Persistence.DAGRunRepository)
 	var tunnelService *tunnel.Service
 	var resourceService *resource.Service
 	var cloudReporter *cloudreport.Reporter
@@ -201,14 +255,45 @@ func runServer(ctx *Context, _ []string, serverOpts ...frontend.ServerOption) er
 	if cloudAccess != nil {
 		serverOpts = append(serverOpts, frontend.WithAPIOption(apiv1.WithCloudAccess(cloudAccess)))
 	}
-	serverOpts = append(serverOpts, frontend.WithOnReady(printStartupBanner(serviceCtx, stores.AuthSetupRequired)))
+	serverOpts = append(serverOpts, ctx.instance.apiOption())
+	printBanner := printStartupBanner(serviceCtx, stores.AuthSetupRequired)
+	var server *frontend.Server
+	serverOpts = append(serverOpts, frontend.WithOnReady(func(url string) {
+		records.publish(serviceCtx, url, server.ServesLocalSocket(), "")
+		profile.started()
+		// Quiet and headless servers print no banner.
+		if printBanner != nil {
+			printBanner(url)
+		}
+	}))
+	serverOpts = append(serverOpts, profile.serverOptions()...)
 	webStopped, onWebStopped := closedOnce()
-	serverOpts = append(serverOpts, frontend.WithOnStopped(onWebStopped))
-	serverOpts = append(serverOpts, serviceCtx.followServedProjects(serviceCtx)...)
+	serverOpts = append(serverOpts, frontend.WithOnStopped(func() {
+		onWebStopped()
+		// The listeners are closed; runs may drain long after. A stop on a
+		// signal took the start lock before they closed; any other stop
+		// takes it here, for the records.
+		lockCtx, cancelLock := context.WithTimeout(context.WithoutCancel(serviceCtx), serviceStopTimeout)
+		profile.stop(lockCtx)
+		cancelLock()
+		records.withdraw(ctx)
+		profile.closed(webStopped, nil, serviceStopTimeout)
+	}))
+	// The server is listed before its cache opens any store, so a delete
+	// never misses it.
+	projects := serviceCtx.newProjectStoreCache()
+	startBrowserReaper(signalCtx, ctx.Config.Paths.DataDir, runRepositoryOf(ctx.Persistence.DAGRunRepository, projects))
+	serverOpts = append(serverOpts, serviceCtx.servedProjects(projects)...)
+	unregister, err := serviceCtx.registerServer(serviceCtx, projects)
+	if err != nil {
+		return err
+	}
+	defer unregister()
+	runProjectStores(serviceCtx, projects)
 
 	// Initialize server (includes auth setup). Use serviceCtx so auth providers can
 	// respond to termination signals during potentially slow network operations.
-	server, err := newServer(serviceCtx, resourceService, stores, serverOpts...)
+	server, err = newServer(serviceCtx, resourceService, stores, projects, serverOpts...)
 	if err != nil {
 		return fmt.Errorf("failed to initialize server: %w", err)
 	}
@@ -234,11 +319,12 @@ func runServer(ctx *Context, _ []string, serverOpts ...frontend.ServerOption) er
 
 	auditShipper := startCloudAudit(serviceCtx, stores.Secret)
 	cloudReporter = startCloudReport(serviceCtx, cloudMonitoring, cloudAccess, resourceService,
-		cloudreport.Audit{Level: ctx.Config.Cloud.Audit, Backlog: auditShipper})
+		cloudreport.Audit{Level: ctx.Config.Cloud.Audit, Backlog: auditShipper}, projects)
 	waitCloudAudit = watchCloudAudit(signalCtx, webStopped, auditShipper, ctx.Config.Cloud.AuditDrainTimeout)
 	stopCloudAccess = startCloudAccess(serviceCtx, cloudAccess, server)
 
-	err = restartExit(server.Serve(serviceCtx))
+	// The listeners close under the start lock.
+	err = restartExit(server.Serve(profile.webContext(serviceCtx, serviceStopTimeout)))
 	stop() // Let a second SIGINT end deferred cleanup; SIGTERM stays absorbed.
 	if err != nil {
 		return fmt.Errorf("failed to start server: %w", withPortInUseHint(err, webPortInUseHint))
@@ -347,10 +433,11 @@ func cloudReportSettingsFile(cfg *config.Config) string {
 // Dagu Cloud go and how busy the machine is, as resources samples it. When
 // cloud.report is off, it only tells Dagu Console that the server no longer
 // reports, if it reported before. Reports carry the audit level, and what
-// waits to be sent while an audit shipper runs. It returns nil when
-// monitoring is nil.
+// waits to be sent while an audit shipper runs. While projects are on, the
+// reports cover every project in projects. It returns nil when monitoring
+// is nil.
 func startCloudReport(ctx *Context, monitoring *cloudreport.Monitoring, access *cloudaccess.Service, resources *resource.Service,
-	audit cloudreport.Audit) *cloudreport.Reporter {
+	audit cloudreport.Audit, projects *persisfile.ProjectStoreCache) *cloudreport.Reporter {
 	if monitoring == nil {
 		return nil
 	}
@@ -363,8 +450,9 @@ func startCloudReport(ctx *Context, monitoring *cloudreport.Monitoring, access *
 		sampled = resources
 	}
 	scheduler := cloudreport.Scheduler{State: ctx.Persistence.SchedulerStateStore, Pause: ctx.Persistence.SchedulerPauseStore}
-	return cloudreport.Start(ctx, ctx.LicenseManager.CloudCredentials, ctx.Persistence.ServiceRegistry, cloudReportEvents(ctx), scheduler,
-		cloudReportQueues(ctx), cloudReportWorkers(ctx), monitoring, remote, sampled, audit, ctx.LicenseManager.Refresh)
+	return cloudreport.Start(ctx, ctx.LicenseManager.CloudCredentials, ctx.Persistence.ServiceRegistry, cloudReportEvents(ctx),
+		cloudReportProjects(ctx, projects), scheduler,
+		cloudReportQueues(ctx, projects), cloudReportWorkers(ctx), monitoring, remote, sampled, audit, ctx.LicenseManager.Refresh)
 }
 
 // cloudAuditLeaseStaleThreshold outlasts the longest pause between the audit
@@ -450,25 +538,52 @@ func closedOnce() (<-chan struct{}, func()) {
 // cloudReportQueues reads the server's queues for reports: what waits and
 // runs in each, on the server and on distributed workers, and how many may
 // run at once. A queue store that cannot sum up its queues leaves them out.
-func cloudReportQueues(ctx *Context) cloudreport.Queues {
+// While projects are on, the store holds the queues config.yaml defines,
+// and each project's own queues come with the project.
+func cloudReportQueues(ctx *Context, projects *persisfile.ProjectStoreCache) cloudreport.Queues {
+	capacity := func(name string) int {
+		// A DAG's own queue runs one at a time; a global queue as
+		// configured.
+		if q := ctx.Config.FindQueueConfig(name); q != nil {
+			return q.MaxActiveRuns
+		}
+		return 1
+	}
+	if projects != nil {
+		if ctx.serverStores == nil || ctx.serverStores.QueueStore == nil {
+			return cloudreport.Queues{}
+		}
+		return cloudreport.Queues{
+			Store:    ctx.serverStores.QueueStore,
+			Leases:   ctx.Persistence.DAGRunLeaseStore,
+			Capacity: capacity,
+			Shared:   sharedQueueNames(ctx.Config),
+		}
+	}
 	store, ok := ctx.Persistence.QueueStore.(cloudreport.QueueStore)
 	if !ok {
 		return cloudreport.Queues{}
 	}
 	return cloudreport.Queues{
-		Store:  store,
-		Procs:  ctx.Persistence.ProcRepository,
-		Leases: ctx.Persistence.DAGRunLeaseStore,
-		Runs:   ctx.Persistence.DAGRunRepository,
-		Capacity: func(name string) int {
-			// A DAG's own queue runs one at a time; a global queue as
-			// configured.
-			if q := ctx.Config.FindQueueConfig(name); q != nil {
-				return q.MaxActiveRuns
-			}
-			return 1
-		},
+		Store:    store,
+		Procs:    ctx.Persistence.ProcRepository,
+		Leases:   ctx.Persistence.DAGRunLeaseStore,
+		Runs:     ctx.Persistence.DAGRunRepository,
+		Capacity: capacity,
 	}
+}
+
+// sharedQueueNames names the queues config.yaml defines, which every
+// project shares while projects are on.
+func sharedQueueNames(cfg *config.Config) []string {
+	if !cfg.Queues.Enabled {
+		return nil
+	}
+	names := make([]string, 0, len(cfg.Queues.Config))
+	for _, q := range cfg.Queues.Config {
+		names = append(names, q.Name)
+	}
+	return names
 }
 
 // cloudReportWorkers lists the distributed workers for reports from the
@@ -582,7 +697,7 @@ func cloudReportEvents(ctx *Context) cloudreport.Events {
 		Lease:         cloudReportLease(ctx.Config),
 		Statuses:      ctx.Persistence.DAGRunRepository,
 		Runs:          ctx.Persistence.DAGRunRepository,
-		Services: cloudReportServices{
+		Services: &cloudReportServices{
 			dags: ctx.Persistence.DAGRepository, runs: ctx.Persistence.DAGRunRepository, history: ctx.DAGRunMgr,
 			backoff: ctx.Persistence.RestartBackoffStore, pause: ctx.Persistence.SchedulerPauseStore,
 		},

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
@@ -17,6 +17,8 @@ import (
 )
 
 func TestXlsxCacheClear(t *testing.T) {
+	t.Parallel()
+
 	t.Run("ClearsEveryStep", func(t *testing.T) {
 		t.Parallel()
 

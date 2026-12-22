@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package license
@@ -13,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,6 +21,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/dagucloud/dagu/v2/internal/test/nettest"
 )
 
 // ---------------------------------------------------------------------------
@@ -104,7 +107,9 @@ func stopWithTimeout(t *testing.T, m *Manager, timeout time.Duration) {
 	case <-done:
 		// OK
 	case <-time.After(timeout):
-		t.Fatal("Stop() did not return within timeout — possible goroutine leak")
+		// The stacks show what Stop is still waiting for.
+		buf := make([]byte, 1<<20)
+		t.Fatalf("Stop() did not return within timeout — possible goroutine leak\n%s", buf[:runtime.Stack(buf, true)])
 	}
 }
 
@@ -519,7 +524,7 @@ func TestManager_Start_ActivationFile(t *testing.T) {
 		// Cloud URL is unreachable; the immediate heartbeat fails gracefully and state stays cached.
 		m := NewManager(ManagerConfig{
 			LicenseDir: t.TempDir(),
-			CloudURL:   "http://127.0.0.1:0",
+			CloudURL:   "http://" + nettest.RefusedAddr,
 		}, pub, store, slog.Default())
 
 		err := m.Start(context.Background())
@@ -1200,13 +1205,9 @@ func TestManager_doHeartbeat(t *testing.T) {
 		claims := validClaims()
 		token := signToken(t, priv, claims)
 
-		// Start and immediately close the server to produce connection-refused errors.
-		deadSrv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
-		deadSrv.Close()
-
 		m := NewManager(ManagerConfig{
 			LicenseDir: t.TempDir(),
-			CloudURL:   deadSrv.URL,
+			CloudURL:   "http://" + nettest.RefusedAddr,
 		}, pub, nil, slog.Default())
 		m.state.Update(claims, token)
 
@@ -1513,7 +1514,7 @@ func TestManager_Source(t *testing.T) {
 
 		m := NewManager(ManagerConfig{
 			LicenseDir: t.TempDir(),
-			CloudURL:   "http://127.0.0.1:0",
+			CloudURL:   "http://" + nettest.RefusedAddr,
 		}, pub, store, slog.Default())
 		require.NoError(t, m.Start(context.Background()))
 
@@ -1579,7 +1580,7 @@ func TestManager_Deactivate(t *testing.T) {
 
 		m := NewManager(ManagerConfig{
 			LicenseDir: t.TempDir(),
-			CloudURL:   "http://127.0.0.1:0",
+			CloudURL:   "http://" + nettest.RefusedAddr,
 		}, pub, store, slog.Default())
 		require.NoError(t, m.Start(context.Background()))
 
@@ -1644,7 +1645,7 @@ func TestManager_Deactivate(t *testing.T) {
 
 		m := NewManager(ManagerConfig{
 			LicenseDir: t.TempDir(),
-			CloudURL:   "http://127.0.0.1:0",
+			CloudURL:   "http://" + nettest.RefusedAddr,
 		}, pub, store, slog.Default())
 		require.NoError(t, m.Start(context.Background()))
 
@@ -1773,6 +1774,7 @@ func TestStoredCloudCredentials(t *testing.T) {
 	pub, priv := testKeyPair(t)
 	claims := validClaims()
 	claims.ID = "lic-1"
+	claims.Subject = "ws-1"
 	store := &mockActivationStore{}
 	creds := StoredCloudCredentials(store, pub, "https://console.example/")
 
@@ -1787,6 +1789,7 @@ func TestStoredCloudCredentials(t *testing.T) {
 		LicenseID:       "lic-1",
 		ServerID:        "srv-1",
 		HeartbeatSecret: "hb-secret",
+		WorkspaceID:     "ws-1",
 		Plan:            "pro",
 	}, got)
 

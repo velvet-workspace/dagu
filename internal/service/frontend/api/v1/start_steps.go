@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -27,6 +27,7 @@ type selectedStepsStart struct {
 	labels      string
 	profileName string
 	noReuse     bool
+	singleton   bool
 	// inline marks a DAG loaded from a submitted spec rather than a DAG file.
 	inline bool
 	// workerSelector is the request's per-run selector; the seeded run is
@@ -171,6 +172,12 @@ func (a *API) startSelectedSteps(ctx context.Context, dag *ir.DAG, req selectedS
 	if err != nil {
 		return nil, badSelectedStepsRequest(err.Error())
 	}
+	// The check reads the queue resolved from the run's params.
+	if req.singleton {
+		if err := a.checkSingletonRunning(ctx, planned.dag); err != nil {
+			return nil, err
+		}
+	}
 
 	_, err = a.launchSeededDAGRun(ctx, seededRun{
 		dag:          planned.dag,
@@ -275,6 +282,7 @@ type selectedStepsPlan struct {
 func (a *API) planSelectedSteps(ctx context.Context, dag *ir.DAG, req selectedStepsStart) (*selectedStepsPlan, error) {
 	dag, err := spec.ResolveRuntimeParams(ctx, dag, req.params, spec.ResolveRuntimeParamsOptions{
 		BaseConfig: a.config.Paths.BaseConfig,
+		DAGsDir:    a.config.Paths.DAGsDir,
 	})
 	if err != nil {
 		return nil, badSelectedStepsRequest(err.Error())

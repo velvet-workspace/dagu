@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package a2a
@@ -115,7 +115,7 @@ func TestLostResponseRetry(t *testing.T) {
 		return obj{"task": taskJSON("task-"+id, "WORKING", nil)}
 	}
 	dropped := false
-	f.rpc = func(w http.ResponseWriter, _ *http.Request, method string, params obj) bool {
+	f.rpc = func(_ http.ResponseWriter, _ *http.Request, method string, params obj) bool {
 		if method != "SendMessage" || dropped {
 			return false
 		}

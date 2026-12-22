@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package store_test
@@ -786,4 +786,80 @@ func TestUserTrustedProxyIndexChangesOnlyAfterPersistence(t *testing.T) {
 	got, err := userStore.GetByTrustedProxyIdentity(ctx, user.TrustedProxySource, user.TrustedProxyUser)
 	require.NoError(t, err)
 	assert.Equal(t, user.ID, got.ID)
+}
+
+// writeAfterReadCollection runs onRead once, right after a Get, so a write
+// from another server lands between a store's read and its write.
+type writeAfterReadCollection struct {
+	persis.Collection
+	onRead func()
+}
+
+func (c *writeAfterReadCollection) Get(ctx context.Context, id string) (*persis.Record, error) {
+	rec, err := c.Collection.Get(ctx, id)
+	if hook := c.onRead; hook != nil {
+		c.onRead = nil
+		hook()
+	}
+	return rec, err
+}
+
+// newUserStoresSharingCollection returns two stores over one collection, as
+// two servers sharing a data directory see it, and the first store's
+// collection for injecting a write after its read.
+func newUserStoresSharingCollection(t *testing.T, user *auth.User) (*store.UserStore, *store.UserStore, *writeAfterReadCollection) {
+	t.Helper()
+	backend := testutil.NewMemoryBackend()
+	col := &writeAfterReadCollection{Collection: backend.Collection("users")}
+	first, err := store.NewUserStore(col)
+	require.NoError(t, err)
+	require.NoError(t, first.Create(context.Background(), user))
+	second, err := store.NewUserStore(backend.Collection("users"))
+	require.NoError(t, err)
+	return first, second, col
+}
+
+// A password change keeps a role change that another server writes between
+// the change's read and its write.
+func TestUserPatchKeepsConcurrentChange(t *testing.T) {
+	ctx := context.Background()
+	user := newUser("bob")
+	user.Role = auth.RoleViewer
+	first, second, col := newUserStoresSharingCollection(t, user)
+
+	admin := auth.RoleAdmin
+	col.onRead = func() {
+		_, err := second.Patch(ctx, user.ID, auth.UserPatch{Role: &admin})
+		require.NoError(t, err)
+	}
+	hash := "new-hash"
+	_, err := first.Patch(ctx, user.ID, auth.UserPatch{PasswordHash: &hash})
+	require.NoError(t, err)
+
+	got, err := second.GetByID(ctx, user.ID)
+	require.NoError(t, err)
+	assert.Equal(t, auth.RoleAdmin, got.Role)
+	assert.Equal(t, hash, got.PasswordHash)
+}
+
+// An authorization sync keeps a change that another server writes between
+// the sync's read and its write.
+func TestUserSyncAuthorizationKeepsConcurrentChange(t *testing.T) {
+	ctx := context.Background()
+	user := newUser("bob")
+	first, second, col := newUserStoresSharingCollection(t, user)
+
+	hash := "new-hash"
+	col.onRead = func() {
+		_, err := second.Patch(ctx, user.ID, auth.UserPatch{PasswordHash: &hash})
+		require.NoError(t, err)
+	}
+	result, err := first.SyncAuthorization(ctx, user.ID, auth.RoleViewer, nil, nil)
+	require.NoError(t, err)
+	assert.Equal(t, auth.RoleAdmin, result.PreviousRole)
+
+	got, err := second.GetByID(ctx, user.ID)
+	require.NoError(t, err)
+	assert.Equal(t, auth.RoleViewer, got.Role)
+	assert.Equal(t, hash, got.PasswordHash)
 }

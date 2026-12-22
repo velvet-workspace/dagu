@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -19,6 +19,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/crypto"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/license"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend"
@@ -27,14 +28,6 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func webhookParallel(t *testing.T) {
-	t.Helper()
-
-	if runtime.GOOS != "windows" {
-		t.Parallel()
-	}
-}
 
 func TestExtractWebhookToken(t *testing.T) {
 	t.Parallel()
@@ -222,7 +215,7 @@ func TestWebhooks_RequiresAuth(t *testing.T) {
 
 // TestWebhooks_RequiresDeveloperOrAbove tests that webhook management requires developer or above.
 func TestWebhooks_RequiresDeveloperOrAbove(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	adminToken := getWebhookAdminToken(t, server)
 
@@ -399,7 +392,7 @@ func TestWebhooks_CRUD(t *testing.T) {
 }
 
 func TestWebhooks_CreateDefaultsToTokenOnlyAuthShape(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -677,7 +670,7 @@ steps:
 }
 
 func TestWebhooks_ProfileSelectionRequiresAllowedProfiles(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -720,7 +713,7 @@ func TestWebhooks_ProfileSelectionRequiresAllowedProfiles(t *testing.T) {
 }
 
 func TestWebhooks_TriggerSelectsAllowedProfile(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -769,7 +762,7 @@ func TestWebhooks_TriggerSelectsAllowedProfile(t *testing.T) {
 // A profile token always runs its own profile, even when the webhook allowlist
 // lets the default token select other profiles.
 func TestWebhooks_TriggerUsesProfileToken(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -835,7 +828,7 @@ func TestWebhooks_TriggerUsesProfileToken(t *testing.T) {
 
 // TestWebhooks_TriggerInvalidToken tests webhook trigger with invalid tokens
 func TestWebhooks_TriggerInvalidToken(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -862,7 +855,7 @@ func TestWebhooks_TriggerInvalidToken(t *testing.T) {
 }
 
 func TestWebhooks_EnableHMAC_StrictRequiresSignature(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -920,14 +913,17 @@ func TestWebhooks_EnableHMAC_StrictRequiresSignature(t *testing.T) {
 }
 
 func TestWebhooks_EnableHMAC_NotSupportedReturnsNotImplemented(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 
 	tmpDir := t.TempDir()
-	brokenDataDir := filepath.Join(tmpDir, "broken-data-dir")
-	require.NoError(t, os.WriteFile(brokenDataDir, []byte("not-a-directory"), 0600))
+	// A file where the encryption key's directory goes leaves the server
+	// no key to read or make.
+	dataDir := filepath.Join(tmpDir, "data")
+	require.NoError(t, os.MkdirAll(dataDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Dir(crypto.KeyFile(dataDir)), []byte("not-a-directory"), 0600))
 
 	server := setupWebhookTestServer(t, func(cfg *config.Config) {
-		cfg.Paths.DataDir = brokenDataDir
+		cfg.Paths.DataDir = dataDir
 		cfg.Paths.WebhooksDir = filepath.Join(tmpDir, "webhooks")
 	})
 	token := getWebhookAdminToken(t, server)
@@ -949,7 +945,7 @@ func TestWebhooks_EnableHMAC_NotSupportedReturnsNotImplemented(t *testing.T) {
 }
 
 func TestWebhooks_EnableHMAC_ObserveAllowsTokenOnly(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -974,7 +970,7 @@ func TestWebhooks_EnableHMAC_ObserveAllowsTokenOnly(t *testing.T) {
 }
 
 func TestWebhooks_EnableHMAC_HMACOnlyAllowsSignedRequestWithoutToken(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -1009,7 +1005,7 @@ func TestWebhooks_EnableHMAC_HMACOnlyAllowsSignedRequestWithoutToken(t *testing.
 }
 
 func TestWebhooks_TriggerOversizedBodyRejectedBeforeAuth(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 
@@ -1029,11 +1025,13 @@ func TestWebhooks_TriggerOversizedBodyRejectedBeforeAuth(t *testing.T) {
 		ExpectStatus(http.StatusRequestEntityTooLarge).Send(t)
 }
 
-// TestWebhooks_TriggerUsesConfiguredMaxPayloadSize covers payloads above the
-// default, exactly at the configured limit, and above the configured limit.
+// A configured limit above the default lets a payload over the default
+// through every layer, up to the limit and not one byte more.
 func TestWebhooks_TriggerUsesConfiguredMaxPayloadSize(t *testing.T) {
-	webhookParallel(t)
-	maxPayloadSize := 2 * config.DefaultWebhookMaxPayloadSize
+	t.Parallel()
+	// Just over the default: building the run params of a payload costs time
+	// in proportion to its size.
+	maxPayloadSize := config.DefaultWebhookMaxPayloadSize + 1024
 	server := setupWebhookTestServer(t, func(cfg *config.Config) {
 		cfg.Webhooks.MaxPayloadSize = maxPayloadSize
 	})
@@ -1050,27 +1048,12 @@ func TestWebhooks_TriggerUsesConfiguredMaxPayloadSize(t *testing.T) {
 	webhookToken := createResult.Token
 	require.NotEmpty(t, webhookToken)
 
-	bodyAboveDefault := api.WebhookRequest{
-		Payload: &map[string]any{
-			"blob": strings.Repeat("x", config.DefaultWebhookMaxPayloadSize+1024),
-		},
-	}
-
-	server.Client().Post("/api/v1/webhooks/"+dagName, bodyAboveDefault).
-		WithBearerToken(webhookToken).
-		ExpectStatus(http.StatusOK).Send(t)
-
 	bodyAtConfiguredLimit := webhookRequestWithMarshaledSize(t, maxPayloadSize)
 	server.Client().Post("/api/v1/webhooks/"+dagName, bodyAtConfiguredLimit).
 		WithBearerToken(webhookToken).
 		ExpectStatus(http.StatusOK).Send(t)
 
-	bodyAboveConfiguredLimit := api.WebhookRequest{
-		Payload: &map[string]any{
-			"blob": strings.Repeat("x", 3*config.DefaultWebhookMaxPayloadSize),
-		},
-	}
-
+	bodyAboveConfiguredLimit := webhookRequestWithMarshaledSize(t, maxPayloadSize+1)
 	server.Client().Post("/api/v1/webhooks/"+dagName, bodyAboveConfiguredLimit).
 		WithBearerToken(webhookToken).
 		ExpectStatus(http.StatusRequestEntityTooLarge).Send(t)
@@ -1158,7 +1141,7 @@ func TestWebhooks_TriggerWithArbitraryPayload(t *testing.T) {
 }
 
 func TestWebhooks_TriggerForwardsConfiguredHeaders(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
@@ -1242,9 +1225,28 @@ func mapsKeys[M ~map[string]V, V any](m M) []string {
 	return keys
 }
 
+// A webhook starts no run of a DAG that sets disabled: true.
+func TestWebhooks_DisabledDAG(t *testing.T) {
+	t.Parallel()
+	server := setupWebhookTestServer(t)
+	token := getWebhookAdminToken(t, server)
+
+	const dagName = "webhook-disabled"
+	createTestDAGWithSpec(t, server, token, dagName, `disabled: true
+steps:
+  - run: echo ok
+`)
+	var created api.WebhookCreateResponse
+	server.Client().Post("/api/v1/dags/"+dagName+"/webhook", nil).
+		WithBearerToken(token).ExpectStatus(http.StatusCreated).Send(t).Unmarshal(t, &created)
+
+	server.Client().Post("/api/v1/webhooks/"+dagName, api.WebhookRequest{}).
+		WithBearerToken(created.Token).ExpectStatus(http.StatusConflict).Send(t)
+}
+
 // A webhook starts no run next to the active run of a DAG with a restart_policy.
 func TestWebhooks_ServiceDAGRunsOneAtATime(t *testing.T) {
-	webhookParallel(t)
+	t.Parallel()
 	server := setupWebhookTestServer(t)
 	token := getWebhookAdminToken(t, server)
 

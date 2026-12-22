@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package monitor
@@ -61,7 +61,7 @@ func writeStateFile(path string, data []byte) error {
 	}
 
 	_, writeErr := file.Write(data)
-	syncErr := file.Sync()
+	syncErr := fileutil.Sync(file)
 	closeErr := file.Close()
 	if writeErr != nil {
 		return fmt.Errorf("write notification state file: %w", writeErr)

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/dagucloud/dagu/v2/api/v1"
@@ -36,17 +37,21 @@ func (a *API) SubmitBackfill(ctx context.Context, request api.SubmitBackfillRequ
 	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
 		return nil, err
 	}
+	// A dry run admits nothing.
+	if !valueOf(request.Body.DryRun) {
+		if err := a.requireAdmission(); err != nil {
+			return nil, err
+		}
+	}
 	store, err := a.requireBackfillStore()
 	if err != nil {
 		return nil, err
 	}
-	dag, sched, err := a.backfillDAG(ctx, request.FileName, valueOf(request.Body.Profile))
+	dag, sched, err := a.backfillDAG(ctx, request.FileName)
 	if err != nil {
 		return nil, err
 	}
-	// Every slot runs with the backfill's profile, so the profile is checked
-	// as for a single run: a protected profile needs an administrator.
-	profile, err := a.ensureRunnableRuntimeProfile(ctx, valueOf(request.Body.Profile))
+	profile, err := a.backfillProfile(ctx, request.FileName, dag, valueOf(request.Body.Profile))
 	if err != nil {
 		return nil, err
 	}
@@ -102,7 +107,13 @@ func (a *API) SubmitBackfill(ctx context.Context, request api.SubmitBackfillRequ
 }
 
 func (a *API) ListDAGSlots(ctx context.Context, request api.ListDAGSlotsRequestObject) (api.ListDAGSlotsResponseObject, error) {
-	dag, sched, err := a.backfillDAG(ctx, request.FileName, "")
+	dag, sched, err := a.backfillDAG(ctx, request.FileName)
+	if err != nil {
+		return nil, err
+	}
+	// The slot list names no profile. It shows the slots the scheduler
+	// would run, under the DAG's default profile.
+	sched.Profile, err = a.defaultRunProfileName(ctx, request.FileName, dagWorkspaceName(dag))
 	if err != nil {
 		return nil, err
 	}
@@ -358,6 +369,37 @@ func (a *API) ListBackfillSlots(ctx context.Context, request api.ListBackfillSlo
 	return api.ListBackfillSlots200JSONResponse{Slots: slots, Total: len(matching)}, nil
 }
 
+func (a *API) DismissBackfill(ctx context.Context, request api.DismissBackfillRequestObject) (api.DismissBackfillResponseObject, error) {
+	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
+		return nil, err
+	}
+	store, err := a.requireBackfillStore()
+	if err != nil {
+		return nil, err
+	}
+	if err := a.requireBackfillExecute(ctx, store, request.BackfillId); err != nil {
+		return nil, err
+	}
+	record, changed, err := a.backfillService(store).Dismiss(ctx, request.BackfillId, triggerActorFromContext(ctx))
+	// A dismissal stays recorded when a later step fails, so it is audited
+	// before the error is answered.
+	if changed {
+		a.logAudit(ctx, audit.CategoryDAG, "backfill_dismiss", map[string]any{
+			"dag_name":    record.DAGName,
+			"backfill_id": record.ID,
+		})
+	}
+	switch {
+	case errors.Is(err, backfill.ErrNotFound):
+		return nil, backfillNotFound(request.BackfillId)
+	case errors.Is(err, backfill.ErrOpen):
+		return api.DismissBackfill409JSONResponse{Code: api.ErrorCodeConflict, Message: err.Error()}, nil
+	case err != nil:
+		return nil, err
+	}
+	return api.DismissBackfill204Response{}, nil
+}
+
 func (a *API) CancelBackfill(ctx context.Context, request api.CancelBackfillRequestObject) (api.CancelBackfillResponseObject, error) {
 	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
 		return nil, err
@@ -395,6 +437,12 @@ func (a *API) ResumeBackfill(ctx context.Context, request api.ResumeBackfillRequ
 	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
 		return nil, err
 	}
+	// A dry run admits nothing.
+	if request.Body == nil || !valueOf(request.Body.DryRun) {
+		if err := a.requireAdmission(); err != nil {
+			return nil, err
+		}
+	}
 	store, err := a.requireBackfillStore()
 	if err != nil {
 		return nil, err
@@ -406,10 +454,11 @@ func (a *API) ResumeBackfill(ctx context.Context, request api.ResumeBackfillRequ
 	if err != nil {
 		return nil, err
 	}
-	dag, sched, err := a.backfillDAG(ctx, backfillFileName(record), record.Options.Profile)
+	dag, sched, err := a.backfillDAG(ctx, backfillFileName(record))
 	if err != nil {
 		return nil, err
 	}
+	sched.Profile = record.Options.Profile
 	req := backfill.ResumeRequest{ID: record.ID, DAG: dag, Schedule: sched, MaxSlots: a.config.Scheduler.BackfillMaxSlots}
 	if body := request.Body; body != nil {
 		req.MaxConcurrency = valueOf(body.MaxConcurrency)
@@ -445,9 +494,20 @@ func (a *API) ResumeBackfill(ctx context.Context, request api.ResumeBackfillRequ
 	return api.ResumeBackfill200JSONResponse(response), nil
 }
 
+// backfillProfile is the profile a backfill runs under, chosen as for a
+// single run. A requested profile needs an administrator when it is
+// protected. An empty request is the DAG's saved default, the profile the
+// scheduler uses, which needs none.
+func (a *API) backfillProfile(ctx context.Context, fileName string, dag *ir.DAG, requested string) (string, error) {
+	if strings.TrimSpace(requested) == "" {
+		return a.defaultRunProfileName(ctx, fileName, dagWorkspaceName(dag))
+	}
+	return a.ensureRunnableRuntimeProfile(ctx, requested)
+}
+
 // backfillDAG loads the DAG of a backfill, checks the caller may run it, and
-// returns how its slots fire.
-func (a *API) backfillDAG(ctx context.Context, fileName, profile string) (*ir.DAG, backfill.SlotSchedule, error) {
+// returns how its slots fire. The caller sets the profile of the schedule.
+func (a *API) backfillDAG(ctx context.Context, fileName string) (*ir.DAG, backfill.SlotSchedule, error) {
 	dag, err := a.dagRepository.GetDetails(ctx, fileName, persis.DAGLoadOptions{AllowBuildErrors: true})
 	if err != nil {
 		return nil, backfill.SlotSchedule{}, &Error{
@@ -459,12 +519,22 @@ func (a *API) backfillDAG(ctx context.Context, fileName, profile string) (*ir.DA
 	if err := a.requireExecuteForWorkspace(ctx, dagWorkspaceName(dag)); err != nil {
 		return nil, backfill.SlotSchedule{}, err
 	}
+	// A backfill queues its runs in the project, and library runs are never
+	// queued.
+	if err := a.checkProjectDAGRun(ctx, fileName, dag); err != nil {
+		return nil, backfill.SlotSchedule{}, &Error{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       api.ErrorCodeBadRequest,
+			Message: fmt.Sprintf("%s is a library DAG, and a backfill queues its runs, which library runs never are: "+
+				"start one slot of it with library=true and scheduleTime, or move it into the project to backfill it", fileName),
+		}
+	}
 	if err := buildErrorsToAPIError(dag.BuildErrors); err != nil {
 		return nil, backfill.SlotSchedule{}, err
 	}
 	schedules := slices.Clone(dag.Schedule)
 	spec.BindScheduleCalendars(schedules, a.calendarSource())
-	return dag, backfill.SlotSchedule{Schedules: schedules, Profile: profile, Location: a.serverLocation()}, nil
+	return dag, backfill.SlotSchedule{Schedules: schedules, Location: a.serverLocation()}, nil
 }
 
 // requireBackfillExecute allows changes to a backfill to a user who may run

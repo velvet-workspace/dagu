@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -338,6 +338,17 @@ describe('locateIssue: fieldPath', () => {
       noNames
     );
     expect(r).toEqual(httpJqModel.steps[1]?.range);
+  });
+
+  it('finds a field under a quoted key that holds dots', () => {
+    const text =
+      'mail_accounts:\n  ops@example.com:\n    connection: work\nsteps:\n  - run: echo ok\n';
+    const r = locateIssue(
+      modelOf(text, []),
+      issue({ fieldPath: 'mail_accounts["ops@example.com"].connection' }),
+      noNames
+    );
+    expect(slice(text, r)).toBe('work');
   });
 
   it('returns the deepest node of a partial path', () => {

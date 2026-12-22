@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec017_built_in_run_context_test
@@ -27,14 +27,14 @@ func TestValidateBuiltInRunContextNotices(t *testing.T) {
 		"${context.trigger.payload}",
 		"${context.run.foo}",
 		"${context.run.id.extra}",
-		"reason=unknown_context_field",
+		"(reason: unknown_context_field)",
 		"was left unchanged",
 	)
 	// Supported fields carry a value only during a run, so validation stays
 	// quiet about them unless the operator asks.
 	result.ExpectStderrNotContains(
 		"${unrelated.context}",
-		"reason=namespace_unavailable",
+		"(reason: namespace_unavailable)",
 	)
 
 	verbose := dagu.Run("validate", "--show-unresolved", "validation_notices.yaml")
@@ -46,7 +46,7 @@ func TestValidateBuiltInRunContextNotices(t *testing.T) {
 		"${context.trigger.actor}",
 		"${context.profile.name}",
 		"${context.pushback.iteration}",
-		"reason=namespace_unavailable",
+		"(reason: namespace_unavailable)",
 	)
 	dagu.ExpectNoFile("validation-notices.txt")
 }

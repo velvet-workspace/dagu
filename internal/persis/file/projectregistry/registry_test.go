@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package projectregistry_test
@@ -50,6 +50,13 @@ func TestCreate(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, "Power Grid", named.DisplayName)
 	require.NotEqual(t, created.ID, named.ID)
+
+	// A restore registers a project under the ID that its state records.
+	restored, err := reg.Create(ctx, project.CreateInput{ID: "a-recorded-id", Name: "intraday"})
+	require.NoError(t, err)
+	require.Equal(t, "a-recorded-id", restored.ID)
+	_, err = reg.Create(ctx, project.CreateInput{ID: "a-recorded-id", Name: "billing"})
+	require.ErrorIs(t, err, project.ErrNameTaken)
 }
 
 func TestCreateRefusesBrokenRules(t *testing.T) {
@@ -159,13 +166,21 @@ func TestSetDeleting(t *testing.T) {
 	marked, err := reg.SetDeleting(ctx, created.ID, true)
 	require.NoError(t, err)
 	require.True(t, marked.Deleting)
+	require.NotEmpty(t, marked.DeleteMark)
 	got, err := other.Get(ctx, "weather")
 	require.NoError(t, err)
 	require.True(t, got.Deleting)
+	require.Equal(t, marked.DeleteMark, got.DeleteMark)
+
+	// A release recorded for one mark must not count for the next.
+	again, err := other.SetDeleting(ctx, created.ID, true)
+	require.NoError(t, err)
+	require.NotEqual(t, marked.DeleteMark, again.DeleteMark)
 
 	unmarked, err := other.SetDeleting(ctx, created.ID, false)
 	require.NoError(t, err)
 	require.False(t, unmarked.Deleting)
+	require.Empty(t, unmarked.DeleteMark)
 	got, err = reg.Get(ctx, "weather")
 	require.NoError(t, err)
 	require.False(t, got.Deleting)
@@ -332,7 +347,7 @@ func TestUnreadableFileIsKept(t *testing.T) {
 	t.Parallel()
 
 	for name, content := range map[string]string{
-		"NewerSchema": `{"schema_version": 2, "projects": []}`,
+		"NewerSchema": `{"schema_version": 3, "projects": []}`,
 		"Corrupt":     `{"schema_version": 1, "projects": [`,
 	} {
 		t.Run(name, func(t *testing.T) {

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
@@ -12,6 +12,8 @@ import (
 )
 
 func TestDryCommand(t *testing.T) {
+	t.Parallel()
+
 	th := test.SetupCommand(t)
 
 	dagBasic := th.DAG(t, `steps:
@@ -76,6 +78,8 @@ steps:
 }
 
 func TestDryCommand_InvalidDependency(t *testing.T) {
+	t.Parallel()
+
 	th := test.SetupCommand(t)
 
 	dagFile := th.CreateDAGFile(t, "invalid.yaml", `
@@ -95,6 +99,8 @@ steps:
 }
 
 func TestDryCommand_RejectsFormat(t *testing.T) {
+	t.Parallel()
+
 	th := test.SetupCommand(t)
 	dag := th.DAG(t, `steps:
   - run: "true"

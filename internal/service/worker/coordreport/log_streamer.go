@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package coordreport
@@ -60,9 +60,16 @@ type LogStreamer struct {
 	rootRef   ir.DAGRunRef
 	owner     serviceregistry.HostInfo
 	mu        sync.RWMutex
+	// flushInterval is how long buffered output may wait before it is sent.
+	flushInterval time.Duration
 
 	schedulerMu     sync.RWMutex
 	schedulerWriter *schedulerLogWriter
+
+	// agentStreams holds the writer of the stream file of each agent.run
+	// step, and agentStreamMu guards the map.
+	agentStreamMu sync.Mutex
+	agentStreams  map[string]*stepLogWriter
 }
 
 // NewLogStreamer creates a new LogStreamer
@@ -87,6 +94,8 @@ func NewLogStreamer(
 		attemptID: attemptID,
 		rootRef:   rootRef,
 		owner:     target,
+
+		flushInterval: logFlushInterval,
 	}
 }
 
@@ -183,7 +192,7 @@ func (s *LogStreamer) NewStepWriter(ctx context.Context, stepName string, stream
 		ctx = context.Background()
 	}
 	streamCtx, cancel := context.WithCancel(ctx)
-	return &stepLogWriter{
+	w := &stepLogWriter{
 		parentCtx:  ctx,
 		ctx:        streamCtx,
 		cancel:     cancel,
@@ -192,6 +201,10 @@ func (s *LogStreamer) NewStepWriter(ctx context.Context, stepName string, stream
 		streamType: streamType,
 		buffer:     make([]byte, 0, logBufferSize),
 	}
+	if streamType == runctx.StreamTypeAgentStream {
+		s.setAgentStreamWriter(stepName, w)
+	}
+	return w
 }
 
 // NewSchedulerLogWriter creates a writer that writes to both a local file
@@ -349,7 +362,7 @@ func (w *stepLogWriter) FlushIfDue() error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if w.closed || (len(w.buffer) == 0 && len(w.remoteBuffer) == 0) || time.Since(w.pendingSince) < logFlushInterval {
+	if w.closed || (len(w.buffer) == 0 && len(w.remoteBuffer) == 0) || time.Since(w.pendingSince) < w.streamer.flushInterval {
 		return nil
 	}
 	if err := w.flushLocked(); err != nil {
@@ -365,7 +378,10 @@ func (w *stepLogWriter) FlushIfDue() error {
 // Sent data remains buffered until the coordinator acknowledges the stream.
 func (w *stepLogWriter) flushLocked() error {
 	if len(w.buffer) > 0 {
-		w.streamer.mirrorToSchedulerLog(w.buffer)
+		// The scheduler log shows the output of a step, not its agent stream.
+		if w.streamType != runctx.StreamTypeAgentStream {
+			w.streamer.mirrorToSchedulerLog(w.buffer)
+		}
 		w.remoteBuffer = append(w.remoteBuffer, w.buffer...)
 		w.buffer = w.buffer[:0]
 	}
@@ -600,6 +616,8 @@ func toProtoStreamType(streamType int) coordinatorv1.LogStreamType {
 		return coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDOUT
 	case runctx.StreamTypeStderr:
 		return coordinatorv1.LogStreamType_LOG_STREAM_TYPE_STDERR
+	case runctx.StreamTypeAgentStream:
+		return coordinatorv1.LogStreamType_LOG_STREAM_TYPE_AGENT_STREAM
 	default:
 		return coordinatorv1.LogStreamType_LOG_STREAM_TYPE_UNSPECIFIED
 	}
@@ -643,7 +661,7 @@ func (w *schedulerLogWriter) cancelStream() {
 func (w *schedulerLogWriter) runFlushLoop() {
 	defer close(w.flushFinished)
 
-	ticker := time.NewTicker(logFlushInterval)
+	ticker := time.NewTicker(w.streamer.flushInterval)
 	defer ticker.Stop()
 
 	for {

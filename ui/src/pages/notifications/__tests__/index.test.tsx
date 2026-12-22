@@ -1,14 +1,27 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { act, render, screen, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import {
+  act,
+  cleanup,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react';
+import userEvent from '@/test/userEvent';
 import { MemoryRouter } from 'react-router-dom';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 
 import { AppBarContext } from '@/contexts/AppBarContext';
 import { ConfigContext, type Config } from '@/contexts/ConfigContext';
+import {
+  ProjectContext,
+  type ProjectContextValue,
+} from '@/contexts/ProjectContext';
+import type { Project } from '@/lib/project';
 import { NotificationEventType } from '@/api/v1/schema';
+import { hasUnsavedEdits } from '@/lib/unsavedEdits';
 
 vi.hoisted(() => {
   vi.stubGlobal('getConfig', () => ({
@@ -21,6 +34,8 @@ const mocks = vi.hoisted(() => ({
   canManageCommandChannels: true,
   commandChannelsEnabled: true,
   connectionsEnabled: false,
+  isAdmin: false,
+  projectsEnabled: false,
   useQuery: vi.fn(),
   client: {
     PUT: vi.fn(),
@@ -37,11 +52,22 @@ vi.mock('@/hooks/api', () => ({
 vi.mock('@/contexts/AuthContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/contexts/AuthContext')>()),
   useCanManageCommandChannels: () => mocks.canManageCommandChannels,
+  useCanChangeNotificationChannels: () =>
+    !mocks.projectsEnabled || mocks.isAdmin,
   useCommandChannelsEnabled: () => mocks.commandChannelsEnabled,
+  useIsAdmin: () => mocks.isAdmin,
 }));
 
-vi.mock('@/components/MonitoringOffer', () => ({
-  MonitoringOffer: () => <p>Monitoring offer</p>,
+vi.mock('@/hooks/useConnectionAttention', () => ({
+  useConnectionAttention: () => ({
+    needsReconnect: 0,
+    refreshTokenExpiring: 0,
+    workspaces: [],
+  }),
+}));
+
+vi.mock('@/components/CloudAlerts', () => ({
+  CloudAlerts: () => <p>Dagu Cloud alerts</p>,
 }));
 
 import NotificationsPage, {
@@ -53,6 +79,17 @@ Object.defineProperty(HTMLElement.prototype, 'hasPointerCapture', {
   configurable: true,
   value: () => false,
 });
+
+// Wraps node in the config that the pages read.
+function withConfig(node: React.ReactNode) {
+  return (
+    <ConfigContext.Provider
+      value={{ connectionsEnabled: mocks.connectionsEnabled } as Config}
+    >
+      {node}
+    </ConfigContext.Provider>
+  );
+}
 
 function renderPage() {
   const setTitle = vi.fn();
@@ -71,7 +108,9 @@ function renderPage() {
 function renderChannelsPage(
   settings: object,
   channels: object[] = [],
-  remoteNode = 'local'
+  remoteNode = 'local',
+  // Answers the other paths, such as the notification connection's.
+  extra: Record<string, object> = {}
 ) {
   const settingsQuery = {
     data: settings,
@@ -86,7 +125,9 @@ function renderChannelsPage(
     mutate: vi.fn(),
   };
   mocks.useQuery.mockImplementation((path: string) =>
-    path === '/notification-settings' ? settingsQuery : channelsQuery
+    path === '/notification-settings'
+      ? settingsQuery
+      : (extra[path] ?? channelsQuery)
   );
 
   render(
@@ -99,7 +140,7 @@ function renderChannelsPage(
           } as never
         }
       >
-        <NotificationChannelsPage />
+        {withConfig(<NotificationChannelsPage />)}
       </AppBarContext.Provider>
     </MemoryRouter>
   );
@@ -164,7 +205,9 @@ function renderRulesPage(
             } as never
           }
         >
-          <NotificationRulesPage />
+          <ProjectContext.Provider value={projectContext()}>
+            <NotificationRulesPage />
+          </ProjectContext.Provider>
         </AppBarContext.Provider>
       </ConfigContext.Provider>
     </MemoryRouter>
@@ -176,11 +219,26 @@ function renderRulesPage(
   };
 }
 
+// The project state of the selected node: projects on, with payments
+// selected, when mocks.projectsEnabled is set.
+function projectContext(): ProjectContextValue {
+  return {
+    enabled: mocks.projectsEnabled,
+    projects: [{ name: 'payments', displayName: 'Payments' } as Project],
+    loaded: true,
+    error: null,
+    project: mocks.projectsEnabled ? 'payments' : '',
+    selectProject: () => undefined,
+    refresh: () => undefined,
+  };
+}
+
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.canManageCommandChannels = true;
   mocks.commandChannelsEnabled = true;
   mocks.connectionsEnabled = false;
+  mocks.projectsEnabled = false;
   mocks.client.PUT.mockImplementation(
     async (_path: string, { body }: { body: object }) => ({ data: body })
   );
@@ -248,7 +306,7 @@ describe('NotificationChannelsPage', () => {
         <AppBarContext.Provider
           value={{ setTitle: vi.fn(), selectedRemoteNode: remoteNode } as never}
         >
-          <NotificationChannelsPage />
+          {withConfig(<NotificationChannelsPage />)}
         </AppBarContext.Provider>
       </MemoryRouter>
     );
@@ -330,7 +388,7 @@ describe('NotificationChannelsPage', () => {
       })
     );
     expect(
-      screen.getByRole('listitem', { name: 'Production alerts' })
+      await screen.findByRole('listitem', { name: 'Production alerts' })
     ).toBeVisible();
   });
 
@@ -528,7 +586,7 @@ describe('NotificationChannelsPage', () => {
     await user.type(screen.getByLabelText('Channel name'), '-new');
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
     expect(
-      within(screen.getByRole('dialog')).getByRole('alert')
+      await within(screen.getByRole('dialog')).findByRole('alert')
     ).toHaveTextContent('Save failed');
     expect(screen.getByLabelText('Channel name')).toHaveValue('slack-test-new');
   });
@@ -541,10 +599,10 @@ describe('NotificationChannelsPage', () => {
     renderChannelsPage({}, [slackChannel]);
     const toggle = screen.getByRole('switch', { name: 'Toggle slack-test' });
     await user.click(toggle);
-    expect(toggle).not.toBeChecked();
+    await waitFor(() => expect(toggle).not.toBeChecked());
     await user.click(toggle);
+    expect(await screen.findByRole('alert')).toHaveTextContent('Toggle failed');
     expect(toggle).not.toBeChecked();
-    expect(screen.getByRole('alert')).toHaveTextContent('Toggle failed');
   });
 
   it('tests a disabled channel and shows delivery feedback', async () => {
@@ -558,7 +616,7 @@ describe('NotificationChannelsPage', () => {
     });
     renderChannelsPage({}, [{ ...slackChannel, enabled: false }]);
     await user.click(screen.getByRole('button', { name: 'Test' }));
-    expect(screen.getByText('Test delivered')).toBeVisible();
+    expect(await screen.findByText('Test delivered')).toBeVisible();
     expect(mocks.client.POST).toHaveBeenCalledWith(
       '/notification-channels/{channelId}/test',
       {
@@ -569,7 +627,7 @@ describe('NotificationChannelsPage', () => {
       }
     );
     await user.click(screen.getByRole('button', { name: 'Test' }));
-    expect(screen.getByRole('alert')).toHaveTextContent(
+    expect(await screen.findByRole('alert')).toHaveTextContent(
       'Destination unavailable'
     );
   });
@@ -596,7 +654,7 @@ describe('NotificationChannelsPage', () => {
         },
       }
     );
-    expect(screen.getByText('No channels configured.')).toBeVisible();
+    expect(await screen.findByText('No channels configured.')).toBeVisible();
   });
 
   it('cancels email delivery edits and saves only the configured sender', async () => {
@@ -629,7 +687,7 @@ describe('NotificationChannelsPage', () => {
         },
       })
     );
-    expect(screen.getByText('Email delivery saved')).toBeVisible();
+    expect(await screen.findByText('Email delivery saved')).toBeVisible();
   });
 
   it('blocks channel controls when delivery is unavailable', () => {
@@ -643,7 +701,7 @@ describe('NotificationChannelsPage', () => {
     render(
       <MemoryRouter>
         <AppBarContext.Provider value={{ setTitle: vi.fn() } as never}>
-          <NotificationChannelsPage />
+          {withConfig(<NotificationChannelsPage />)}
         </AppBarContext.Provider>
       </MemoryRouter>
     );
@@ -738,6 +796,296 @@ describe('NotificationChannelsPage', () => {
   });
 });
 
+describe('Notification connection', () => {
+  const connectionSMTP = {
+    smtp: {
+      host: 'smtp.example.com',
+      port: '587',
+      username: 'ops@example.com',
+      from: 'ops@example.com',
+      connection: true,
+      passwordConfigured: false,
+    },
+  };
+  const connection = {
+    name: 'notifications',
+    workspace: '',
+    provider: 'oauth2',
+    app: 'app-1',
+    grant: 'authorization_code',
+    services: [],
+    scopes: ['mail'],
+    boundHosts: ['smtp.example.com'],
+    allowTokenExport: false,
+    status: 'needs_reconnect',
+    grantedScopes: [],
+    createdAt: '2026-12-01T00:00:00Z',
+    updatedAt: '2026-12-01T00:00:00Z',
+  };
+  const query = (data: object | undefined, error?: object) => ({
+    data,
+    error,
+    isLoading: false,
+    mutate: vi.fn(),
+  });
+  const mailApp = {
+    id: 'app-1',
+    name: 'mail',
+    provider: 'oauth2',
+    kind: 'byo',
+    status: 'ok',
+    clientType: 'desktop',
+    clientId: 'client',
+    endpoints: { authorizeUrl: 'https://auth.example.com/authorize' },
+  };
+  const providers = query({
+    providers: [],
+    redirects: [
+      {
+        mode: 'paste',
+        clientType: 'desktop',
+        redirectUri: 'http://127.0.0.1:1/oauth/callback',
+      },
+    ],
+  });
+
+  beforeEach(() => {
+    mocks.connectionsEnabled = true;
+    mocks.isAdmin = false;
+  });
+
+  it('keeps the connection when it saves email delivery', async () => {
+    const user = userEvent.setup();
+    mocks.client.PUT.mockResolvedValue({ data: connectionSMTP });
+    renderChannelsPage(connectionSMTP, [], 'local', {
+      '/notification-settings/connection': query(connection),
+    });
+    await user.click(screen.getByRole('button', { name: 'Configure' }));
+    expect(screen.queryByPlaceholderText('Password')).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(mocks.client.PUT).toHaveBeenCalledWith(
+      '/notification-settings',
+      expect.objectContaining({
+        body: {
+          smtp: {
+            host: 'smtp.example.com',
+            port: '587',
+            username: 'ops@example.com',
+            from: 'ops@example.com',
+            connection: true,
+          },
+        },
+      })
+    );
+  });
+
+  it('shows its status and removes it after confirmation', async () => {
+    const user = userEvent.setup();
+    mocks.client.DELETE.mockResolvedValue({});
+    const connectionQuery = query(connection);
+    connectionQuery.mutate.mockImplementation(async () => {
+      Object.assign(connectionQuery, { error: { status: 404 } });
+    });
+    renderChannelsPage(connectionSMTP, [], 'local', {
+      '/notification-settings/connection': connectionQuery,
+      '/oauth-apps': query({ apps: [mailApp] }),
+      '/connection-providers': providers,
+    });
+    const panel = screen.getByRole('region', {
+      name: 'Notification connection',
+    });
+    expect(within(panel).getByText('Needs reconnect')).toBeVisible();
+    await user.click(within(panel).getByRole('button', { name: 'Remove' }));
+    const dialog = await screen.findByRole('dialog');
+    expect(
+      within(dialog).getByText(/Remove the notification connection\?/)
+    ).toBeVisible();
+    await user.click(within(dialog).getByRole('button', { name: 'Remove' }));
+    await waitFor(() =>
+      expect(mocks.client.DELETE).toHaveBeenCalledWith(
+        '/notification-settings/connection',
+        { params: { query: { remoteNode: 'local' } } }
+      )
+    );
+    expect(
+      await within(panel).findByText(/No notification connection yet/)
+    ).toBeVisible();
+    expect(within(panel).queryByText('Needs reconnect')).toBeNull();
+  });
+
+  // Only an admin may fetch a client credentials token.
+  it('offers the token fetch of a client credentials connection to admins', async () => {
+    const user = userEvent.setup();
+    mocks.client.POST.mockResolvedValue({ data: connection });
+    const clientCredentials = {
+      '/notification-settings/connection': query({
+        ...connection,
+        grant: 'client_credentials',
+      }),
+    };
+    renderChannelsPage(connectionSMTP, [], 'local', clientCredentials);
+    expect(
+      screen.queryByRole('button', { name: 'Reconnect' })
+    ).not.toBeInTheDocument();
+    cleanup();
+
+    mocks.isAdmin = true;
+    renderChannelsPage(connectionSMTP, [], 'local', clientCredentials);
+    await user.click(screen.getByRole('button', { name: 'Reconnect' }));
+    expect(mocks.client.POST).toHaveBeenCalledWith(
+      '/notification-settings/connection/token',
+      { params: { query: { remoteNode: 'local' } } }
+    );
+  });
+
+  it('starts a connect on the notification connection’s own path', async () => {
+    const user = userEvent.setup();
+    const open = vi.spyOn(window, 'open').mockReturnValue(null);
+    onTestFinished(() => open.mockRestore());
+    mocks.client.POST.mockResolvedValue({
+      data: {
+        session: 'session-1',
+        authorizationUrl: 'https://auth.example.com/authorize?state=x',
+        mode: 'paste',
+        redirectUri: 'http://127.0.0.1:1/oauth/callback',
+        clientId: 'client',
+        expiresAt: '2026-12-01T00:10:00Z',
+      },
+    });
+    renderChannelsPage(connectionSMTP, [], 'local', {
+      '/notification-settings/connection': query({
+        ...connection,
+        status: 'pending',
+      }),
+      '/connection-providers': providers,
+      '/oauth-apps/{appId}': query(mailApp),
+    });
+    await user.click(screen.getByRole('button', { name: 'Connect' }));
+    await user.click(
+      within(await screen.findByRole('dialog')).getByRole('button', {
+        name: 'Open sign-in',
+      })
+    );
+    expect(mocks.client.POST).toHaveBeenCalledWith(
+      '/notification-settings/connection/authorization',
+      { params: { query: { remoteNode: 'local' } }, body: {} }
+    );
+  });
+
+  // A connection that the settings no longer use still shows, so it can be
+  // fixed or removed without switching modes.
+  it('shows a connection that the settings do not use', () => {
+    renderChannelsPage(
+      {
+        smtp: {
+          host: 'smtp.example.com',
+          port: '587',
+          passwordConfigured: true,
+        },
+      },
+      [],
+      'local',
+      { '/notification-settings/connection': query(connection) }
+    );
+    expect(
+      screen.getByRole('region', { name: 'Notification connection' })
+    ).toBeVisible();
+  });
+
+  // The read may fail on a connection that password settings no longer
+  // use, so its failure shows there too.
+  it('shows a failed read with a retry', async () => {
+    const user = userEvent.setup();
+    const failed = query(undefined, { status: 500, message: 'boom' });
+    renderChannelsPage(
+      {
+        smtp: {
+          host: 'smtp.example.com',
+          port: '587',
+          passwordConfigured: true,
+        },
+      },
+      [],
+      'local',
+      { '/notification-settings/connection': failed }
+    );
+    const alert = screen.getByRole('alert');
+    expect(alert).toHaveTextContent("Couldn't load the connection.");
+    await user.click(within(alert).getByRole('button', { name: 'Retry' }));
+    expect(failed.mutate).toHaveBeenCalled();
+  });
+
+  it('creates it on an oauth2 app bound to the SMTP host', async () => {
+    const user = userEvent.setup();
+    mocks.client.POST.mockResolvedValue({ data: connection });
+    renderChannelsPage(connectionSMTP, [], 'local', {
+      '/notification-settings/connection': query(undefined, { status: 404 }),
+      '/oauth-apps': query({
+        apps: [
+          mailApp,
+          { ...mailApp, id: 'app-2', name: 'google', provider: 'google' },
+          { ...mailApp, id: 'app-3', name: 'invalid', status: 'invalid' },
+        ],
+      }),
+      '/connection-providers': providers,
+    });
+    await user.click(screen.getByRole('combobox', { name: 'OAuth app' }));
+    expect(screen.queryByRole('option', { name: 'google' })).toBeNull();
+    expect(screen.queryByRole('option', { name: 'invalid' })).toBeNull();
+    await user.click(screen.getByRole('option', { name: 'mail' }));
+    await user.type(screen.getByRole('textbox', { name: 'Scopes' }), 'mail');
+    await user.click(screen.getByRole('button', { name: 'Create' }));
+    expect(mocks.client.POST).toHaveBeenCalledWith(
+      '/notification-settings/connection',
+      {
+        params: { query: { remoteNode: 'local' } },
+        body: {
+          app: 'app-1',
+          grant: 'authorization_code',
+          scopes: ['mail'],
+          boundHosts: ['smtp.example.com'],
+        },
+      }
+    );
+  });
+
+  // An app that cannot sign in an account takes the client credentials
+  // grant, which only an admin may choose.
+  it('picks client credentials for an app that cannot sign in', async () => {
+    const user = userEvent.setup();
+    mocks.isAdmin = true;
+    mocks.client.POST.mockResolvedValue({ data: connection });
+    renderChannelsPage(connectionSMTP, [], 'local', {
+      '/notification-settings/connection': query(undefined, { status: 404 }),
+      '/oauth-apps': query({
+        apps: [
+          {
+            ...mailApp,
+            id: 'app-4',
+            name: 'service',
+            endpoints: { tokenUrl: 'https://auth.example.com/token' },
+            clientSecretConfigured: true,
+          },
+        ],
+      }),
+      '/connection-providers': providers,
+    });
+    await user.click(screen.getByRole('combobox', { name: 'OAuth app' }));
+    await user.click(screen.getByRole('option', { name: 'service' }));
+    await user.type(screen.getByRole('textbox', { name: 'Scopes' }), 'mail');
+    await user.click(screen.getByRole('button', { name: 'Create' }));
+    expect(mocks.client.POST).toHaveBeenCalledWith(
+      '/notification-settings/connection',
+      expect.objectContaining({
+        body: expect.objectContaining({
+          app: 'app-4',
+          grant: 'client_credentials',
+        }),
+      })
+    );
+  });
+});
+
 describe('NotificationRulesPage', () => {
   it.each(['remote node', 'workspace'])(
     'keeps pending rule saves on their original %s',
@@ -784,6 +1132,24 @@ describe('NotificationRulesPage', () => {
     }
   );
 
+  // A refetch that fails replaces the rules with its error, and one that
+  // succeeds brings them back.
+  it('shows a load error after the rules loaded and recovers', () => {
+    const { changeScope } = renderRulesPage();
+    const loaded = mocks.useQuery.getMockImplementation()!;
+    mocks.useQuery.mockImplementation((path: string, init: object) =>
+      path === '/notification-routes/global'
+        ? { error: { message: 'Rules are unavailable' }, isLoading: false }
+        : loaded(path, init)
+    );
+    changeScope();
+    expect(screen.getByText('Rules are unavailable')).toBeInTheDocument();
+
+    mocks.useQuery.mockImplementation(loaded);
+    changeScope();
+    expect(screen.getByRole('checkbox', { name: 'Aborted' })).toBeChecked();
+  });
+
   it('loads operational defaults for saved routes without events', () => {
     renderRulesPage([], []);
 
@@ -829,6 +1195,55 @@ describe('NotificationRulesPage', () => {
       'href',
       '/notification-channels'
     );
+  });
+
+  // While projects are on, only admins change channels, which serve every
+  // project, so a project developer edits rules without channel controls.
+  it('leaves channel controls to admins while projects are on', async () => {
+    mocks.projectsEnabled = true;
+    mocks.isAdmin = false;
+    const user = userEvent.setup();
+    renderRulesPage();
+
+    expect(screen.getByRole('checkbox', { name: 'Aborted' })).toBeChecked();
+    expect(
+      screen.queryByRole('link', { name: 'Manage channels' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: 'Channels' })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Test channel' })
+    ).not.toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: 'Add rule' }));
+    expect(
+      within(screen.getByRole('dialog')).queryByRole('link', {
+        name: 'Add channel',
+      })
+    ).not.toBeInTheDocument();
+  });
+
+  // While projects are on, the selected project's rules stand in for Global
+  // ones, and no workspace layer exists.
+  it('names the selected project while projects are on', async () => {
+    mocks.projectsEnabled = true;
+    const user = userEvent.setup();
+    renderRulesPage();
+
+    expect(
+      screen.getByText(
+        'Choose where the Payments project sends workflow updates, and when.'
+      )
+    ).toBeVisible();
+    expect(screen.getByLabelText('Applies to')).toHaveTextContent(
+      'Payments project'
+    );
+    expect(
+      screen.getByText('Used unless a workflow has its own rules.')
+    ).toBeVisible();
+    await user.click(screen.getByRole('checkbox', { name: 'Failed' }));
+    await user.click(screen.getByRole('button', { name: 'Save changes' }));
+    expect(await screen.findByText('Project rules saved')).toBeVisible();
   });
 
   it('adds a route for an unused channel', async () => {
@@ -961,6 +1376,19 @@ describe('NotificationRulesPage', () => {
     expect(mocks.client.PUT).not.toHaveBeenCalled();
   });
 
+  // A desktop session does not reload by itself while a rule edit is unsaved.
+  it('holds an unsaved rule edit until it is cancelled', async () => {
+    const user = userEvent.setup();
+    renderRulesPage();
+    expect(hasUnsavedEdits()).toBe(false);
+
+    await user.click(screen.getByRole('checkbox', { name: 'Failed' }));
+    expect(hasUnsavedEdits()).toBe(true);
+
+    await user.click(screen.getByRole('button', { name: 'Cancel' }));
+    expect(hasUnsavedEdits()).toBe(false);
+  });
+
   it('deletes a rule through its menu and can undo the deletion', async () => {
     const user = userEvent.setup();
     renderRulesPage();
@@ -975,18 +1403,19 @@ describe('NotificationRulesPage', () => {
     ).toBeChecked();
   });
 
-  // Rules deliver nothing once the server itself is down.
-  it('offers external monitoring while no rule exists', async () => {
-    const user = userEvent.setup();
+  // Rules deliver nothing once the server itself is down, so both tabs show
+  // what Dagu Cloud emails about, with or without rules.
+  it('shows Dagu Cloud alerts beside the rules and channels', () => {
+    renderPage();
+    expect(screen.getByText('Dagu Cloud alerts')).toBeVisible();
+    cleanup();
+
     renderRulesPage();
-    expect(screen.queryByText('Monitoring offer')).not.toBeInTheDocument();
+    expect(screen.getByText('Dagu Cloud alerts')).toBeVisible();
+    cleanup();
 
-    await user.click(
-      screen.getByRole('button', { name: 'Rule actions for slack-test' })
-    );
-    await user.click(screen.getByRole('menuitem', { name: 'Delete rule' }));
-
-    expect(screen.getByText('Monitoring offer')).toBeVisible();
+    renderChannelsPage({});
+    expect(screen.getByText('Dagu Cloud alerts')).toBeVisible();
   });
 
   it('retains edits when saving fails', async () => {
@@ -995,7 +1424,7 @@ describe('NotificationRulesPage', () => {
     renderRulesPage();
     await user.click(screen.getByRole('checkbox', { name: 'Failed' }));
     await user.click(screen.getByRole('button', { name: 'Save changes' }));
-    expect(screen.getByText('Save failed')).toBeVisible();
+    expect(await screen.findByText('Save failed')).toBeVisible();
     expect(screen.getByText('Unsaved changes')).toBeVisible();
     expect(screen.getByRole('checkbox', { name: 'Failed' })).toBeChecked();
     expect(screen.getByRole('button', { name: 'Save changes' })).toBeEnabled();
@@ -1009,7 +1438,7 @@ describe('NotificationRulesPage', () => {
     renderRulesPage();
     await user.click(screen.getByRole('checkbox', { name: 'Failed' }));
     await user.click(screen.getByRole('button', { name: 'Test channel' }));
-    expect(screen.getByText('Test delivered')).toBeVisible();
+    expect(await screen.findByText('Test delivered')).toBeVisible();
     expect(mocks.client.POST).toHaveBeenCalledWith(
       '/notification-channels/{channelId}/test',
       {
@@ -1032,7 +1461,7 @@ describe('NotificationRulesPage', () => {
     });
     renderRulesPage();
     await user.click(screen.getByRole('button', { name: 'Test channel' }));
-    expect(screen.getByRole('alert')).toHaveTextContent(
+    expect(await screen.findByRole('alert')).toHaveTextContent(
       'Destination unavailable'
     );
   });
@@ -1066,7 +1495,7 @@ describe('NotificationRulesPage', () => {
         }),
       })
     );
-    expect(screen.getByText('All changes saved')).toBeVisible();
+    expect(await screen.findByText('All changes saved')).toBeVisible();
     await user.click(screen.getByRole('button', { name: 'Use Global rules' }));
     expect(
       screen.getByRole('checkbox', { name: 'Succeeded' })

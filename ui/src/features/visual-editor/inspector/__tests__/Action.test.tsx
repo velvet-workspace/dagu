@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { fireEvent, render, screen } from '@testing-library/react';
@@ -7,6 +7,7 @@ import type { StepView } from '../../contracts';
 import { catalogSample } from '../../testing/fixtures';
 import { ActionSection, planActionChange } from '../sections/Action';
 import { httpStep, runStep } from './fixtures';
+import { findFieldEditor } from './monacoMock';
 
 vi.mock(
   '@monaco-editor/react',
@@ -174,7 +175,7 @@ describe('ActionSection', () => {
     expect(
       screen.getByRole('button', { name: 'Change the action' })
     ).toHaveTextContent('Run command');
-    expect(await screen.findByTestId('monaco')).toBeInTheDocument();
+    expect(await findFieldEditor()).toBeInTheDocument();
   });
 
   it('emits nothing for the current entry', () => {

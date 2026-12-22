@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -14,6 +14,7 @@ import (
 )
 
 func TestHealthCheck(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t)
 	resp := server.Client().Get("/api/v1/health").ExpectStatus(http.StatusOK).Send(t)
 
@@ -24,6 +25,7 @@ func TestHealthCheck(t *testing.T) {
 }
 
 func TestHealthCheck_BypassesAuth(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t, test.WithConfigMutator(func(cfg *config.Config) {
 		cfg.Server.Auth.Mode = config.AuthModeBasic
 		cfg.Server.Auth.Basic.Username = "admin"

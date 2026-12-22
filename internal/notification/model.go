@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package notification
@@ -126,6 +126,9 @@ type SMTPConfig struct {
 	OAuth         *oauthconfig.Config `json:"oauth,omitempty"`
 	From          string              `json:"from,omitempty"`
 	ClearPassword bool                `json:"-"`
+	// Connection signs in with the notification connection's token in
+	// place of Password or OAuth.
+	Connection bool `json:"connection,omitempty"`
 }
 
 type RouteSet struct {
@@ -258,6 +261,7 @@ type PublicSMTPConfig struct {
 	Port               string                 `json:"port,omitempty"`
 	Username           string                 `json:"username,omitempty"`
 	OAuth              *PublicSMTPOAuthConfig `json:"oauth,omitempty"`
+	Connection         bool                   `json:"connection,omitempty"`
 	From               string                 `json:"from,omitempty"`
 	PasswordConfigured bool                   `json:"passwordConfigured"`
 }
@@ -554,8 +558,18 @@ func normalizeSMTPConfig(cfg *SMTPConfig) (*SMTPConfig, error) {
 	cfg.Port = strings.TrimSpace(cfg.Port)
 	cfg.Username = strings.TrimSpace(cfg.Username)
 	cfg.From = strings.TrimSpace(cfg.From)
-	if cfg.Host == "" && cfg.Port == "" && cfg.Username == "" && cfg.Password == "" && cfg.OAuth == nil && cfg.From == "" {
+	if cfg.Host == "" && cfg.Port == "" && cfg.Username == "" && cfg.Password == "" && cfg.OAuth == nil && !cfg.Connection && cfg.From == "" {
 		return nil, nil
+	}
+	if cfg.Connection {
+		// The connection's bound hosts decide where its token may go, so
+		// the host stays, and XOAUTH2 names the user.
+		switch {
+		case cfg.Password != "" || cfg.OAuth != nil:
+			return nil, fmt.Errorf("%w: smtp connection cannot be combined with password or oauth", ErrInvalidSettings)
+		case cfg.Username == "":
+			return nil, fmt.Errorf("%w: smtp username is required with connection", ErrInvalidSettings)
+		}
 	}
 	if cfg.OAuth != nil {
 		cfg.OAuth.Provider = strings.TrimSpace(cfg.OAuth.Provider)
@@ -935,6 +949,7 @@ func (s WorkspaceSettings) ToPublic() PublicWorkspaceSettings {
 			Host:               s.SMTP.Host,
 			Port:               s.SMTP.Port,
 			Username:           s.SMTP.Username,
+			Connection:         s.SMTP.Connection,
 			From:               s.SMTP.From,
 			PasswordConfigured: s.SMTP.Password != "",
 		}
@@ -1164,7 +1179,12 @@ func PreserveWorkspaceSecrets(next, existing *WorkspaceSettings) {
 	if next == nil || existing == nil || next.SMTP == nil || existing.SMTP == nil {
 		return
 	}
-	if next.SMTP.OAuth == nil && existing.SMTP.OAuth == nil && next.SMTP.Password == "" && !next.SMTP.ClearPassword {
+	// The stored password goes only to the host and port it was entered for.
+	// An OAuth provider fixes its own host and port, so its secrets follow the
+	// OAuth identity.
+	sameServer := strings.EqualFold(strings.TrimSpace(next.SMTP.Host), strings.TrimSpace(existing.SMTP.Host)) &&
+		strings.TrimSpace(next.SMTP.Port) == strings.TrimSpace(existing.SMTP.Port)
+	if sameServer && next.SMTP.OAuth == nil && existing.SMTP.OAuth == nil && !next.SMTP.Connection && next.SMTP.Password == "" && !next.SMTP.ClearPassword {
 		next.SMTP.Password = existing.SMTP.Password
 	}
 	if !sameSMTPOAuthIdentity(next.SMTP, existing.SMTP) {
@@ -1196,10 +1216,13 @@ func preserveTargetSecrets(next *Target, prev Target) {
 		if next.Webhook.URL == "" {
 			next.Webhook.URL = prev.Webhook.URL
 		}
-		if next.Webhook.HMACSecret == "" && !next.Webhook.ClearHMACSecret {
+		// Stored headers and the HMAC secret go only to the URL they were
+		// entered for; a new URL needs them entered again.
+		sameURL := strings.TrimSpace(next.Webhook.URL) == strings.TrimSpace(prev.Webhook.URL)
+		if sameURL && next.Webhook.HMACSecret == "" && !next.Webhook.ClearHMACSecret {
 			next.Webhook.HMACSecret = prev.Webhook.HMACSecret
 		}
-		if next.Webhook.Headers == nil && !next.Webhook.ClearHeaders {
+		if sameURL && next.Webhook.Headers == nil && !next.Webhook.ClearHeaders {
 			next.Webhook.Headers = prev.Webhook.Headers
 		}
 	}

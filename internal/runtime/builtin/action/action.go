@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package action
@@ -144,6 +144,9 @@ func (e *Executor) Run(ctx context.Context) error {
 	})
 	if err != nil {
 		return err
+	}
+	if bundle.Offline && e.stderr != nil {
+		_, _ = fmt.Fprintf(e.stderr, "action: cannot read the version from the repository of the action; running commit %s, which it resolved to last time\n", bundle.ResolvedRef)
 	}
 	m, err := loadManifest(bundle.RootDir)
 	if err != nil {

@@ -1,8 +1,8 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import userEvent from '@/test/userEvent';
 import React from 'react';
 import { createPortal } from 'react-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -54,6 +54,11 @@ vi.mock('@/hooks/api', () => ({
   useQuery: mocks.useQuery,
 }));
 const auth = vi.hoisted(() => ({ canWrite: true }));
+// These tests read no connections; useEditorConnections has its own suite.
+vi.mock('../useEditorConnections', async () => {
+  const { NO_CONNECTIONS } = await import('../connectionSchema');
+  return { useEditorConnections: () => NO_CONNECTIONS };
+});
 vi.mock('@/contexts/AuthContext', () => ({
   useCanWriteForWorkspace: () => auth.canWrite,
 }));

@@ -1,8 +1,8 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { act, render, screen, waitFor, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import userEvent from '@/test/userEvent';
 import { MemoryRouter } from 'react-router-dom';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -10,6 +10,7 @@ import { ConfigContext, type Config } from '@/contexts/ConfigContext';
 import { AppBarContext } from '@/contexts/AppBarContext';
 import { RemoteNodeProvider } from '@/contexts/RemoteNodeContext';
 import { defaultWorkspaceSelection } from '@/lib/workspace';
+import { projectsOn, WithProjectsOn } from '@/test/projects';
 import NotificationsTab from '../NotificationsTab';
 
 const commandAccess = vi.hoisted(() => ({ canManage: true }));
@@ -18,6 +19,7 @@ vi.mock('@/contexts/AuthContext', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/contexts/AuthContext')>()),
   useCanManageCommandChannels: () => commandAccess.canManage,
   useCommandChannelsEnabled: () => true,
+  useCanChangeNotificationChannels: () => true,
 }));
 
 const fetchMock = vi.fn();
@@ -98,7 +100,8 @@ function emptyResponse(status: number): Promise<Response> {
 // node selected in the toolbar.
 function renderTab(
   toolbarRemoteNode = 'local',
-  onDirtyChange?: (dirty: boolean) => void
+  onDirtyChange?: (dirty: boolean) => void,
+  wrapper?: React.JSXElementConstructor<{ children: React.ReactNode }>
 ) {
   return render(
     <MemoryRouter>
@@ -119,7 +122,8 @@ function renderTab(
           </RemoteNodeProvider>
         </AppBarContext.Provider>
       </ConfigContext.Provider>
-    </MemoryRouter>
+    </MemoryRouter>,
+    { wrapper }
   );
 }
 
@@ -219,7 +223,9 @@ describe('NotificationsTab', () => {
           String(input) === settingsURL && init?.method === method
       );
 
-    await screen.findByText('Effective Inherited Routes');
+    // The inherited routes card renders before the load ends; its route
+    // shows once the load has ended, so a click after it is not overwritten.
+    await screen.findByText('Slack Ops');
     expect(onDirtyChange).toHaveBeenLastCalledWith(false);
     // parity:notif-subnav
     expect(screen.getByRole('link', { name: /^rules$/i })).toHaveAttribute(
@@ -363,12 +369,32 @@ describe('NotificationsTab', () => {
     expect(screen.queryByText('Send to')).not.toBeInTheDocument();
   });
 
+  // While projects are on, the project's rules stand in for workspace and
+  // Global ones.
+  it('names the project whose rules it inherits while projects are on', async () => {
+    const answer = fetchMock.getMockImplementation()!;
+    fetchMock.mockImplementation((input: RequestInfo | URL) =>
+      answer(String(input).replace(`&project=${projectsOn.project}`, ''))
+    );
+    renderTab('local', undefined, WithProjectsOn);
+
+    expect(
+      await screen.findByText('This workflow inherits Payments project rules.')
+    ).toBeVisible();
+    expect(
+      screen.getByText(
+        'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then project.'
+      )
+    ).toBeVisible();
+  });
+
   // parity:notif-test-results
   it('tests the effective inherited route from the DAG page', async () => {
     const user = userEvent.setup();
     renderTab();
 
-    await screen.findByText('Effective Inherited Routes');
+    // Send test stays disabled until the inherited routes load.
+    await screen.findByText('Slack Ops');
     await user.click(screen.getByRole('button', { name: /send test/i }));
 
     await waitFor(() =>

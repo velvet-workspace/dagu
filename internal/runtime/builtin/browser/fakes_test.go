@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package browser
@@ -98,6 +98,8 @@ type fakeEngine struct {
 	pageLoss error
 	// onAct runs while an act asks the model, for what happens meanwhile.
 	onAct func()
+	// onGoto runs while a goto loads its page, for the time it takes.
+	onGoto func()
 	// actDialogs are the dialogs the next act opens and the browser answers.
 	actDialogs []dialog
 	// lateDialogs are the dialogs the page opens, and the browser answers,
@@ -315,6 +317,9 @@ func (e *fakeEngine) Goto(_ context.Context, url string, _ time.Duration) error 
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.load(url)
+	if e.onGoto != nil {
+		e.onGoto()
+	}
 	return nil
 }
 
@@ -326,7 +331,7 @@ func (e *fakeEngine) load(url string) {
 
 // errFakeSessionLost is how the browser runtime reports an operation whose
 // page session was detached.
-var errFakeSessionLost = fmt.Errorf("%w: Failed to perform act: -32001 Session with given id not found.", errPageSessionLost)
+var errFakeSessionLost = fmt.Errorf("%w: Failed to perform act: -32001 Session with given id not found", errPageSessionLost)
 
 // errFakeContextLost is how the browser runtime reports an operation whose
 // script context a new document replaced.

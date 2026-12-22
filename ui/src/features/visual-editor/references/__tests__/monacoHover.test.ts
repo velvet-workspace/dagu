@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it, vi } from 'vitest';
@@ -12,6 +12,9 @@ import {
 } from '../../testing/fixtures';
 import { registerReferenceCompletion } from '../monacoCompletion';
 import { computeReferenceHover, registerReferenceHover } from '../monacoHover';
+import { preloadStaticCatalogs } from '@/test/catalogs';
+
+preloadStaticCatalogs();
 
 const state = { scope: scopeHttpJq };
 const at = (text: string, marker: string, shift = 0) =>

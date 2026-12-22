@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec100_service_run_history_test
@@ -92,6 +92,13 @@ func (p *project) settle() {
 			last, quiet = now, 0
 		}
 	}
+}
+
+// on returns the project with the test t, for a subtest.
+func (p *project) on(t *testing.T) *project {
+	q := *p
+	q.t = t
+	return &q
 }
 
 func (p *project) env() []string {
@@ -189,9 +196,20 @@ func (p *project) availability(dag string) api.SampleAvailability {
 	return getJSON[api.SampleAvailability](p, http.StatusOK, "/dags/"+dag+"/run-history/availability", nil)
 }
 
-// logState logs the output of the server and of the schedulers, then the runs
-// and the samples of a DAG, so that a poll that times out shows why. The
-// output comes first: the reads fail the test when the server is gone.
+// uptimeOf returns the uptime of the 24 hours window, when the API gives it.
+func (p *project) uptimeOf(dag string) (float64, bool) {
+	p.t.Helper()
+	for _, w := range p.availability(dag).Windows {
+		if w.Window == api.AvailabilityWindowWindowN24h && w.Uptime != nil {
+			return *w.Uptime, true
+		}
+	}
+	return 0, false
+}
+
+// logState logs the output of the server and of the schedulers, then the runs,
+// the samples, and the activity of a DAG, so that a poll that times out shows
+// why. The output comes first: the reads fail the test when the server is gone.
 func (p *project) logState(dag string) {
 	p.t.Helper()
 	if p.server != nil {
@@ -204,6 +222,8 @@ func (p *project) logState(dag string) {
 	p.t.Logf("runs of %s: %s", dag, body)
 	_, body = p.get("/dags/"+dag+"/run-history/samples", url.Values{"points": {"2000"}})
 	p.t.Logf("samples of %s: %s", dag, body)
+	_, body = p.get("/dag-list-activity", url.Values{"window": {"86400"}, "fileName": {dag}})
+	p.t.Logf("activity of %s: %s", dag, body)
 }
 
 // processState tells whether a process exited, and gives its output.
@@ -229,15 +249,6 @@ func (p *project) ended(dag string) []api.DAGRunSummary {
 	return endedOf(p.runs(dag))
 }
 
-// betweenRuns reports whether every retained run of a DAG has ended and the
-// newest one succeeded. It reads the runs once, so a run that starts during the
-// check is not missed.
-func (p *project) betweenRuns(dag string) bool {
-	p.t.Helper()
-	runs := p.runs(dag)
-	return len(runs) > 0 && len(endedOf(runs)) == len(runs) && runs[0].Status == api.StatusSuccess
-}
-
 // endedOf returns the runs that have ended.
 func endedOf(runs []api.DAGRunSummary) []api.DAGRunSummary {
 	var ended []api.DAGRunSummary
@@ -248,15 +259,6 @@ func endedOf(runs []api.DAGRunSummary) []api.DAGRunSummary {
 		}
 	}
 	return ended
-}
-
-// runIDs returns the IDs of the runs.
-func runIDs(runs []api.DAGRunSummary) []string {
-	ids := make([]string, 0, len(runs))
-	for _, r := range runs {
-		ids = append(ids, r.DagRunId)
-	}
-	return ids
 }
 
 // countOf returns the sum of the counts of the buckets of the last 24 hours.

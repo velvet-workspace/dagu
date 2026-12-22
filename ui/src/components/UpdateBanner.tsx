@@ -3,7 +3,7 @@ import ConfirmModal from '@/components/ui/confirm-dialog';
 import { CopyButton } from '@/components/ui/copy-button';
 import { useIsAdmin } from '@/contexts/AuthContext';
 import { SelfUpgradeState } from '@/api/v1/schema';
-import { useConfig } from '@/contexts/ConfigContext';
+import { useConfig, type Config } from '@/contexts/ConfigContext';
 import { X } from 'lucide-react';
 import * as React from 'react';
 import { I18nProps } from '@/i18n/I18nProps';
@@ -12,6 +12,7 @@ import { I18nTemplate } from '@/i18n/I18nTemplate';
 import { I18nText } from '@/i18n/I18nText';
 import { useIsMobile } from '@/hooks/useIsMobile';
 import { useSelfUpgrade, type SelfUpgradeStatus } from '@/hooks/useSelfUpgrade';
+import { desktopBridge } from '@/lib/desktopSession';
 import { cn } from '@/lib/utils';
 
 const UPDATE_DISMISSED_KEY = 'update-banner-dismissed';
@@ -20,6 +21,17 @@ const UPGRADE_GUIDE_URL = 'https://docs.dagu.sh/server-admin/upgrades';
 const BANNER_CLASS =
   'bg-violet-50 dark:bg-[#1c1840] border-b border-violet-200 dark:border-[#3a3170] px-4 py-1.5 flex items-center justify-between gap-2 text-sm';
 const KEEP_RUNS_DOCS_URL = `${UPGRADE_GUIDE_URL}#keep-runs-across-restarts`;
+
+// Update notices for installs whose install-owner marker leaves updates to
+// the owner. Each names the owner's instruction in place of a command.
+const OWNER_UPDATE_NOTICES: Partial<Record<Config['installMethod'], string>> = {
+  desktop:
+    'Update available: v{current} → {latest} {guideLink} · Update from Dagu Desktop',
+  'managed-copy':
+    'Update available: v{current} → {latest} {guideLink} · Update from Dagu Desktop',
+  apt: 'Update available: v{current} → {latest} {guideLink} · Update with apt',
+  dnf: 'Update available: v{current} → {latest} {guideLink} · Update with dnf',
+};
 
 export function UpdateBanner() {
   const config = useConfig();
@@ -87,6 +99,10 @@ export function UpdateBanner() {
     );
   }
 
+  // The Dagu Desktop window updates the app as its menu does.
+  const updateApp =
+    config.installMethod === 'desktop' ? desktopBridge()?.updateApp : undefined;
+  const ownerNotice = OWNER_UPDATE_NOTICES[config.installMethod];
   const values = {
     current: config.version,
     latest: config.latestVersion,
@@ -103,8 +119,20 @@ export function UpdateBanner() {
       storageKey={UPDATE_DISMISSED_KEY}
       dismissedValue={minorSeries(config.latestVersion)}
     >
-      {/* A phone has one line for it: the instruction is for a terminal. */}
-      {phone ? (
+      {/* The owner's instruction needs no terminal, so it shows on a phone
+          too. Other instructions are for a terminal, and a phone has one
+          line for the notice. */}
+      {updateApp ? (
+        <I18nTemplate
+          text="Update available: v{current} → {latest} {guideLink} · {updateNow}"
+          values={{
+            ...values,
+            updateNow: <UpdateAppButton update={updateApp} />,
+          }}
+        />
+      ) : ownerNotice ? (
+        <I18nTemplate text={ownerNotice} values={values} />
+      ) : phone ? (
         <I18nTemplate
           text="Update available: v{current} → {latest} {guideLink}"
           values={values}
@@ -153,6 +181,21 @@ export function UpdateBanner() {
 function minorSeries(version: string): string {
   const match = /^v?(\d+)\.(\d+)\./.exec(version);
   return match ? `v${match[1]}.${match[2]}` : version;
+}
+
+// UpdateAppButton has Dagu Desktop update itself, which restarts the app
+// with the update or tells the user in a dialog what it found.
+function UpdateAppButton({ update }: { update: () => Promise<void> }) {
+  return (
+    <Button
+      size="xs"
+      variant="primary"
+      className="-my-1"
+      onClick={() => void update().catch(() => {})}
+    >
+      <I18nText text="Update now" />
+    </Button>
+  );
 }
 
 // UpdateNowButton asks before it starts the update from the web UI.

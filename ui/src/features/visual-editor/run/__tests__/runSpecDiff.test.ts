@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -208,6 +208,46 @@ hist_retention_days: 3
         graph('{name: b, run: echo b}', '{name: a, run: echo a}')
       );
       expect([...diff.changed]).toEqual([]);
+    });
+
+    // A text without a `type` key has the type of the base config.
+    it('counts the order of a text that inherits chain', () => {
+      const steps = (first: string, second: string) =>
+        `steps:\n  - ${first}\n  - ${second}\n`;
+      const diff = diffRunSpec(
+        steps('{name: a, run: echo a}', '{name: b, run: echo b}'),
+        steps('{name: b, run: echo b}', '{name: a, run: echo a}'),
+        {},
+        { snapshot: 'chain', live: 'chain' }
+      );
+      expect([...diff.changed].sort()).toEqual(['a', 'b']);
+    });
+  });
+
+  // The server compares the base config too: a type that it gives a text
+  // without a `type` key is part of the head.
+  describe('an inherited type', () => {
+    const text = 'steps:\n  - {name: a, run: echo a}\n';
+
+    it('changes the head when it changes', () => {
+      const diff = diffRunSpec(text, text, {}, { live: 'build' });
+      expect(diff.headChanged).toBe(true);
+    });
+
+    it('leaves the head of equal types as it is', () => {
+      const diff = diffRunSpec(
+        text,
+        text,
+        {},
+        { snapshot: 'build', live: 'build' }
+      );
+      expect(diff.headChanged).toBe(false);
+    });
+
+    it('keeps the head of a text that sets the type', () => {
+      const typed = `type: graph\n${text}`;
+      const diff = diffRunSpec(typed, typed, {}, { live: 'build' });
+      expect(diff.headChanged).toBe(false);
     });
   });
 

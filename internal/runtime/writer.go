@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime
@@ -7,8 +7,10 @@ import (
 	"bufio"
 	"errors"
 	"io"
+	"os"
 	"sync"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/masking"
 )
 
@@ -49,6 +51,10 @@ func (fw *flushableMultiWriter) Flush() error {
 			}
 		case interface{ Flush() error }:
 			if err := v.Flush(); err != nil {
+				lastErr = err
+			}
+		case *os.File:
+			if err := fileutil.Sync(v); err != nil {
 				lastErr = err
 			}
 		case interface{ Sync() error }:

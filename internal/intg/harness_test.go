@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package intg_test
@@ -68,6 +68,8 @@ steps:
 }
 
 func TestHarnessMultilineCommandPrompt(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	if runtime.GOOS == "windows" {
 		t.Skip("uses cat as a fake harness provider")
 	}
@@ -111,6 +113,8 @@ steps:
 }
 
 func TestRetryRestoresHarnessConfigFromBaseConfig(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	if runtime.GOOS == "windows" {
 		t.Skip("uses cat as a fake harness provider")
 	}

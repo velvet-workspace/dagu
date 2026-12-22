@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package intg_test
@@ -171,6 +171,8 @@ steps:
 }
 
 func TestWebhookHMACOnlyTriggerExecutesSignedRequest(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	server := setupWebhookBuiltinAuthServer(t)
 	adminToken := getWebhookBuiltinAdminToken(t, server)
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -24,6 +24,7 @@ import (
 )
 
 func TestAuthorizeHumanTaskMutationClassifiesLookupErrors(t *testing.T) {
+	t.Parallel()
 	tests := []struct {
 		name       string
 		err        error
@@ -50,6 +51,7 @@ func TestAuthorizeHumanTaskMutationClassifiesLookupErrors(t *testing.T) {
 }
 
 func TestCompleteHumanTaskResumeFailureResponseIsStable(t *testing.T) {
+	t.Parallel()
 	response, err := completeHumanTaskErrorResponse(t.Context(), &humantask.ResumeError{
 		Result: humantask.Result{DAGName: "deploy", DAGRunID: "run-1", StepID: "review"},
 		Err:    errors.New("storage endpoint included sensitive diagnostics"),
@@ -70,6 +72,7 @@ func TestCompleteHumanTaskResumeFailureResponseIsStable(t *testing.T) {
 }
 
 func TestResumeHumanTaskFailureResponseIsStable(t *testing.T) {
+	t.Parallel()
 	response, err := resumeHumanTaskErrorResponse(t.Context(), &humantask.ResumeError{
 		Result: humantask.Result{DAGName: "deploy", DAGRunID: "run-1"},
 		Err:    errors.New("storage endpoint included sensitive diagnostics"),
@@ -88,6 +91,7 @@ func TestResumeHumanTaskFailureResponseIsStable(t *testing.T) {
 // The push-back error must not leak the queue failure and must tell clients
 // that the push-back is stored and only the resume is pending.
 func TestPushBackHumanTaskQueueFailureResponseIsStable(t *testing.T) {
+	t.Parallel()
 	response, err := pushBackHumanTaskErrorResponse(t.Context(), &humantask.PushBackQueueError{
 		Result: humantask.PushBackResult{DAGName: "deploy", DAGRunID: "run-1", StepID: "review"},
 		Err:    errors.New("storage endpoint included sensitive diagnostics"),
@@ -109,6 +113,7 @@ func TestPushBackHumanTaskQueueFailureResponseIsStable(t *testing.T) {
 }
 
 func TestHumanTaskInputMiddlewareParsesPushBackInput(t *testing.T) {
+	t.Parallel()
 	called := false
 	handler := humanTaskInputMiddleware("/api/v1")(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		called = true
@@ -130,7 +135,7 @@ func TestHumanTaskInputMiddlewareParsesPushBackInput(t *testing.T) {
 	assert.Equal(t, http.StatusNoContent, response.Code)
 
 	rejected := humanTaskInputMiddleware("/api/v1")(
-		WithRemoteNode(nil, "/api/v1")(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
+		withRemoteNode(nil, "/api/v1", nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
 	)
 	request = httptest.NewRequest(
 		http.MethodPost,
@@ -145,6 +150,7 @@ func TestHumanTaskInputMiddlewareParsesPushBackInput(t *testing.T) {
 }
 
 func TestHumanTaskInputMiddlewarePreservesValidatedBody(t *testing.T) {
+	t.Parallel()
 	const raw = `{"count":9007199254740993}`
 	originalBody := &trackingReadCloser{Reader: strings.NewReader(raw)}
 	called := false
@@ -174,6 +180,7 @@ func TestHumanTaskInputMiddlewarePreservesValidatedBody(t *testing.T) {
 }
 
 func TestHumanTaskInputMiddlewareRejectsAmbiguousJSON(t *testing.T) {
+	t.Parallel()
 	for _, raw := range []string{
 		`{} {}`,
 		`{"nested":{"confirmed":true,"confirmed":false}}`,
@@ -199,6 +206,7 @@ func TestHumanTaskInputMiddlewareRejectsAmbiguousJSON(t *testing.T) {
 }
 
 func TestHumanTaskInputMiddlewareRejectsOversizedBody(t *testing.T) {
+	t.Parallel()
 	called := false
 	handler := humanTaskInputMiddlewareWithLimit("/api/v1", 4)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		called = true
@@ -222,8 +230,9 @@ func TestHumanTaskInputMiddlewareRejectsOversizedBody(t *testing.T) {
 }
 
 func TestHumanTaskInputMiddlewareValidatesBeforeRemoteProxy(t *testing.T) {
+	t.Parallel()
 	handler := humanTaskInputMiddleware("/api/v1")(
-		WithRemoteNode(nil, "/api/v1")(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
+		withRemoteNode(nil, "/api/v1", nil)(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})),
 	)
 	request := httptest.NewRequest(
 		http.MethodPost,
@@ -238,6 +247,7 @@ func TestHumanTaskInputMiddlewareValidatesBeforeRemoteProxy(t *testing.T) {
 }
 
 func TestHumanTaskInputMiddlewareIgnoresOtherRoutes(t *testing.T) {
+	t.Parallel()
 	called := false
 	handler := humanTaskInputMiddleware("/api/v1")(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		called = true

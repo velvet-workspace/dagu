@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -40,9 +40,9 @@ type caseUpdate struct {
 // line writes the outcome as the last line of a case in the text report.
 func (u *caseUpdate) line() string {
 	if u.outcome == updateKept {
-		return "expect kept: " + u.reason
+		return "Expect kept because " + u.reason + "."
 	}
-	return "expect " + u.outcome
+	return "Expect " + u.outcome + "."
 }
 
 // updateExpect returns the expect hook of --update for the named case of

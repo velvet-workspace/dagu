@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package harness
@@ -361,13 +361,16 @@ func (s *acpHTTPStream) openSSE(session string) error {
 	}
 	s.wg.Add(1)
 	s.mu.Unlock()
-	go func() {
-		defer s.wg.Done()
-		defer cancel()
-		defer func() { _ = response.Body.Close() }()
-		s.fail(s.readSSE(response.Body, session))
-	}()
+	go s.consumeSSE(response, session, cancel)
 	return nil
+}
+
+// consumeSSE reads an opened SSE stream until it ends, then releases it.
+func (s *acpHTTPStream) consumeSSE(response *http.Response, session string, cancel context.CancelFunc) {
+	defer s.wg.Done()
+	defer cancel()
+	defer func() { _ = response.Body.Close() }()
+	s.fail(s.readSSE(response.Body, session))
 }
 
 // readSSE supports comments and multiline data, with bounded event sizes.

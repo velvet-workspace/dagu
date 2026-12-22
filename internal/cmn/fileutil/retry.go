@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package fileutil
@@ -46,6 +46,18 @@ func Open(path string) (*os.File, error) {
 	return file, err
 }
 
+// OpenInRoot opens a confined file for reading, retrying transient Windows
+// sharing violations without giving up the root's path confinement.
+func OpenInRoot(root *os.Root, name string) (*os.File, error) {
+	var file *os.File
+	err := retryWindowsFileOp(func() error {
+		opened, err := root.Open(name)
+		file = opened
+		return err
+	})
+	return file, err
+}
+
 // ReadFileWithRetry retries transient Windows sharing violations while reading
 // files that may be momentarily held by another process.
 //
@@ -84,10 +96,21 @@ func Stat(path string) (os.FileInfo, error) {
 	return info, err
 }
 
+// RemoveInRoot removes name inside root. It refuses a name that leaves
+// root, also through a symbolic link, and retries transient Windows sharing
+// violations.
+func RemoveInRoot(root *os.Root, name string) error {
+	return retryWindowsFileOp(func() error { return root.Remove(name) })
+}
+
 // Remove retries transient Windows sharing violations while deleting a file.
 func Remove(path string) error {
 	return retryWindowsFileOp(func() error {
-		return os.Remove(path)
+		err := os.Remove(path)
+		if err != nil && clearReadOnlyDir(path) {
+			return os.Remove(path)
+		}
+		return err
 	})
 }
 
@@ -168,6 +191,17 @@ func removeAllWithRetry(path string, info os.FileInfo) error {
 func Rename(oldPath, newPath string) error {
 	return retryWindowsFileOp(func() error {
 		return os.Rename(oldPath, newPath)
+	})
+}
+
+// RenameDirNoReplace atomically moves a completed directory without replacing
+// an existing destination. Unsupported filesystems fail closed.
+func RenameDirNoReplace(ctx context.Context, source, target string) error {
+	return retryWindowsFileOpContext(ctx, func() error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return renameDirNoReplace(source, target)
 	})
 }
 

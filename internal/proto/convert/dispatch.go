@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package convert
@@ -42,6 +42,7 @@ func DispatchTaskToProto(task *dispatch.DispatchTask) (*coordinatorv1.Task, erro
 		Params:                     task.Params,
 		ParallelItem:               task.ParallelItem,
 		PassedEnvs:                 append([]string(nil), task.PassedEnv...),
+		ParentSecrets:              append([]string(nil), task.ParentSecrets...),
 		TargetNodes:                append([]string(nil), task.TargetNodes...),
 		QueueName:                  task.QueueName,
 		ProfileName:                task.ProfileName,
@@ -56,12 +57,14 @@ func DispatchTaskToProto(task *dispatch.DispatchTask) (*coordinatorv1.Task, erro
 		NextScheduledAt:            formatWindowInstant(task.ScheduleWindow.Next),
 		ScheduleTimezone:           task.ScheduleWindow.Timezone,
 		DatesJson:                  datesJSON(task.Dates),
+		SkillsJson:                 skillsJSON(task.Skills),
 		SourceFile:                 task.SourceFile,
 		WorkerSelector:             maps.Clone(task.WorkerSelector),
 		TargetWorkerId:             task.TargetWorkerID,
 		BoundNode:                  task.BoundNode,
 		NodeStep:                   task.NodeStep,
 		NeedsConnectionTokens:      task.NeedsConnectionTokens,
+		ConnectionConsumers:        append([]string(nil), task.ConnectionConsumers...),
 		ExternalStepRetry:          task.ExternalStepRetry,
 		IncludeDownstream:          task.IncludeDownstream,
 		BypassPreconditions:        task.BypassPreconditions,
@@ -75,6 +78,7 @@ func DispatchTaskToProto(task *dispatch.DispatchTask) (*coordinatorv1.Task, erro
 		OwnerCoordinatorHost:       task.Owner.Host,
 		OwnerCoordinatorPort:       int32(task.Owner.Port), //nolint:gosec // Port is range-checked above before narrowing to proto int32.
 		ClaimToken:                 task.ClaimToken,
+		Project:                    ProjectScopeToProto(task.Project),
 	}
 	if task.PreviousStatus != nil {
 		protoStatus, err := DAGRunStatusToProto(task.PreviousStatus)
@@ -111,6 +115,7 @@ func ProtoToDispatchTask(task *coordinatorv1.Task) (*dispatch.DispatchTask, erro
 		Params:                     task.Params,
 		ParallelItem:               task.ParallelItem,
 		PassedEnv:                  append([]string(nil), task.PassedEnvs...),
+		ParentSecrets:              append([]string(nil), task.ParentSecrets...),
 		TargetNodes:                append([]string(nil), task.TargetNodes...),
 		QueueName:                  task.QueueName,
 		ProfileName:                task.ProfileName,
@@ -123,12 +128,14 @@ func ProtoToDispatchTask(task *coordinatorv1.Task) (*dispatch.DispatchTask, erro
 		ScheduleTime:               task.ScheduleTime,
 		ScheduleWindow:             ScheduleWindowFromTask(task),
 		Dates:                      DatesFromTask(task),
+		Skills:                     SkillsFromTask(task),
 		SourceFile:                 task.SourceFile,
 		WorkerSelector:             maps.Clone(task.WorkerSelector),
 		TargetWorkerID:             task.TargetWorkerId,
 		BoundNode:                  task.BoundNode,
 		NodeStep:                   task.NodeStep,
 		NeedsConnectionTokens:      task.NeedsConnectionTokens,
+		ConnectionConsumers:        append([]string(nil), task.ConnectionConsumers...),
 		ExternalStepRetry:          task.ExternalStepRetry,
 		IncludeDownstream:          task.IncludeDownstream,
 		BypassPreconditions:        task.BypassPreconditions,
@@ -144,6 +151,7 @@ func ProtoToDispatchTask(task *coordinatorv1.Task) (*dispatch.DispatchTask, erro
 			Port: int(task.OwnerCoordinatorPort),
 		},
 		ClaimToken: task.ClaimToken,
+		Project:    ProtoToProjectScope(task.GetProject()),
 	}
 	if task.PreviousStatus != nil {
 		status, err := ProtoToDAGRunStatus(task.PreviousStatus)
@@ -153,6 +161,21 @@ func ProtoToDispatchTask(task *coordinatorv1.Task) (*dispatch.DispatchTask, erro
 		dispatchTask.PreviousStatus = status
 	}
 	return dispatchTask, nil
+}
+
+// ProjectScopeToProto converts a project scope to the coordinator wire
+// shape, which leaves the default project's own DAGs unset.
+func ProjectScopeToProto(scope dispatch.ProjectScope) *coordinatorv1.ProjectScope {
+	if scope == (dispatch.ProjectScope{}) {
+		return nil
+	}
+	return &coordinatorv1.ProjectScope{ProjectId: scope.ID, Library: scope.Library}
+}
+
+// ProtoToProjectScope converts a coordinator wire project scope, unset for
+// the default project's own DAGs, to the domain shape.
+func ProtoToProjectScope(scope *coordinatorv1.ProjectScope) dispatch.ProjectScope {
+	return dispatch.ProjectScope{ID: scope.GetProjectId(), Library: scope.GetLibrary()}
 }
 
 // WorkerStatsToProto converts worker stats to the coordinator wire shape.
@@ -299,6 +322,7 @@ func RunningTaskToProto(task *dispatch.RunningTask) *coordinatorv1.RunningTask {
 		ParentDagRunName: task.ParentDAGRunName,
 		ParentDagRunId:   task.ParentDAGRunID,
 		AttemptKey:       task.AttemptKey,
+		Project:          ProjectScopeToProto(task.Project),
 	}
 }
 
@@ -316,6 +340,7 @@ func ProtoToRunningTask(task *coordinatorv1.RunningTask) *dispatch.RunningTask {
 		ParentDAGRunName: task.ParentDagRunName,
 		ParentDAGRunID:   task.ParentDagRunId,
 		AttemptKey:       task.AttemptKey,
+		Project:          ProtoToProjectScope(task.GetProject()),
 	}
 }
 
@@ -349,6 +374,31 @@ func datesJSON(dates []ir.DateValue) string {
 		return ""
 	}
 	data, err := json.Marshal(dates)
+	if err != nil {
+		return ""
+	}
+	return string(data)
+}
+
+// SkillsFromTask returns the skills a task carries, or nil when it carries
+// none or they do not decode. A load with nil skills refuses each skill that
+// the definition lists.
+func SkillsFromTask(task *coordinatorv1.Task) []ir.SkillEntry {
+	if task == nil || task.SkillsJson == "" {
+		return nil
+	}
+	var skills []ir.SkillEntry
+	if err := json.Unmarshal([]byte(task.SkillsJson), &skills); err != nil {
+		return nil
+	}
+	return skills
+}
+
+func skillsJSON(skills []ir.SkillEntry) string {
+	if len(skills) == 0 {
+		return ""
+	}
+	data, err := json.Marshal(skills)
 	if err != nil {
 		return ""
 	}

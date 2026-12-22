@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package mailer
@@ -221,13 +221,17 @@ func (m *Client) send(ctx context.Context, msg Message, useAuth bool) error {
 		if err := m.prepareSession(ctx, c); err != nil {
 			return err
 		}
+	} else if m.security == SecurityStartTLS {
+		if err := m.negotiateStartTLS(c); err != nil {
+			return err
+		}
 	}
 
-	if err := c.Mail(safeFrom); err != nil {
+	if err := c.Mail(envelopeAddress(safeFrom)); err != nil {
 		return fmt.Errorf("MAIL FROM failed: %w", err)
 	}
 	for _, recipient := range recipients {
-		if err := c.Rcpt(recipient); err != nil {
+		if err := c.Rcpt(envelopeAddress(recipient)); err != nil {
 			return fmt.Errorf("RCPT TO failed: %w", err)
 		}
 	}
@@ -280,6 +284,18 @@ func sanitizeHeaderField(value string) string {
 
 // prepareSession negotiates STARTTLS and authenticates authenticated sessions.
 func (m *Client) prepareSession(ctx context.Context, c *smtp.Client) error {
+	if err := m.negotiateStartTLS(c); err != nil {
+		return err
+	}
+	if err := m.authenticate(ctx, c); err != nil {
+		return fmt.Errorf("authentication failed: %w", err)
+	}
+	return nil
+}
+
+// negotiateStartTLS greets the server and upgrades the connection with
+// STARTTLS as the security mode requires.
+func (m *Client) negotiateStartTLS(c *smtp.Client) error {
 	if err := c.Hello("localhost"); err != nil {
 		return fmt.Errorf("HELO failed: %w", err)
 	}
@@ -298,10 +314,6 @@ func (m *Client) prepareSession(ctx context.Context, c *smtp.Client) error {
 		} else if m.token != nil {
 			return errors.New("SMTP OAuth requires STARTTLS")
 		}
-	}
-
-	if err := m.authenticate(ctx, c); err != nil {
-		return fmt.Errorf("authentication failed: %w", err)
 	}
 	return nil
 }
@@ -372,6 +384,7 @@ func (m *Client) authenticateOAuth(ctx context.Context, c *smtp.Client) error {
 	}
 	auth := &xoauth2Auth{username: m.username, token: token.AccessToken}
 	if err := c.Auth(auth); err != nil {
+		err = markRejected(err)
 		if auth.challenge != "" {
 			return fmt.Errorf("XOAUTH2 auth failed: %w (server: %s)", err, auth.challenge)
 		}
@@ -422,18 +435,60 @@ func (*Client) composeHeader(
 	cc = sanitizeAddresses(cc)
 	from = sanitizeHeaderField(from)
 	subject = sanitizeHeaderField(subject)
-	header := "To: " + strings.Join(to, ",") + "\r\n"
+	header := "To: " + addressListHeader(to) + "\r\n"
 	if len(cc) > 0 {
-		header += "Cc: " + strings.Join(cc, ",") + "\r\n"
+		header += "Cc: " + addressListHeader(cc) + "\r\n"
 	}
 	return header +
-		"From: " + from + "\r\n" +
-		"Subject: " + subject + "\r\n" +
+		"From: " + encodeAddressHeader(from) + "\r\n" +
+		"Subject: " + mime.QEncoding.Encode("utf-8", subject) + "\r\n" +
 		"Date: " + time.Now().Format(time.RFC1123Z) + "\r\n" +
 		"Message-ID: " + newMessageID(from) + "\r\n" +
 		thread +
 		"MIME-Version: 1.0\r\n" +
 		"Content-Type: " + contentType + "\r\n"
+}
+
+// envelopeAddress returns the mailbox of addr for SMTP MAIL FROM and RCPT TO,
+// without the display name and angle brackets. A local part that needs quotes
+// keeps them.
+func envelopeAddress(addr string) string {
+	parsed, err := mail.ParseAddress(addr)
+	if err != nil {
+		return addr
+	}
+	mailbox := (&mail.Address{Address: parsed.Address}).String()
+	return strings.TrimSuffix(strings.TrimPrefix(mailbox, "<"), ">")
+}
+
+// addressListHeader returns addresses as a To or Cc field body. Each address
+// is on its own folded line, so encoded display names keep every line within
+// the RFC 5322 length limit.
+func addressListHeader(addresses []string) string {
+	encoded := make([]string, len(addresses))
+	for i, addr := range addresses {
+		encoded[i] = encodeAddressHeader(addr)
+	}
+	return strings.Join(encoded, ",\r\n ")
+}
+
+func encodeAddressHeader(value string) string {
+	if !hasNonASCII(value) {
+		return value
+	}
+	if parsed, err := mail.ParseAddress(value); err == nil {
+		return parsed.String()
+	}
+	return mime.QEncoding.Encode("utf-8", value)
+}
+
+func hasNonASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= utf8.RuneSelf {
+			return true
+		}
+	}
+	return false
 }
 
 func (m *Client) composeMail(

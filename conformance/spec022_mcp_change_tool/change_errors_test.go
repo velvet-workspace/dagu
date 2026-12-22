@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec022_mcp_change_tool_test
@@ -12,6 +12,7 @@ import (
 )
 
 func TestChangeInputValidationErrors(t *testing.T) {
+	t.Parallel()
 	fixture := newChangeFixture(t)
 	validSpec := fixtureSpec(t, "valid_initial.yaml")
 
@@ -216,6 +217,7 @@ func TestChangeInputValidationErrors(t *testing.T) {
 }
 
 func TestChangeAuthenticationErrors(t *testing.T) {
+	t.Parallel()
 	server := mcptest.NewAuthServer(t)
 	rejected, err := server.TryConnect(t, "")
 	if rejected != nil {

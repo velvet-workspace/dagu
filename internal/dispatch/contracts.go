@@ -1,10 +1,11 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package dispatch
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -52,7 +53,11 @@ type DispatchTask struct {
 	ParallelItem string
 	// PassedEnv carries resolved "KEY=value" pairs the parent opted to share
 	// with the child run via the step's pass_env field.
-	PassedEnv      []string
+	PassedEnv []string
+	// ParentSecrets holds the values of the secrets of the parent run that
+	// Params, PassedEnv or PreviousStatus carry. The child masks each, and
+	// its agent.run steps never get one.
+	ParentSecrets  []string
 	QueueName      string
 	WorkerID       string
 	TargetWorkerID string
@@ -74,6 +79,10 @@ type DispatchTask struct {
 	Dates         []ir.DateValue
 	SourceFile    string
 	SourceWorkDir string
+	// Skills are the skills that the steps of Definition list, as the run
+	// received them when it was admitted. The worker and the coordinator
+	// take them instead of reading a skills directory.
+	Skills []ir.SkillEntry `json:",omitempty"`
 
 	WorkerSelector map[string]string
 	// TargetNodes are the node names the run is narrowed to (RFC 013).
@@ -89,9 +98,16 @@ type DispatchTask struct {
 	// matching it. Until then the task waits for one to register; after it
 	// the coordinator fails the run instead.
 	HoldUntil time.Time
+	// ExpiredReason is the run error the coordinator records when it ends
+	// the wait of a pending task before a worker took it, as when the worker
+	// the run is bound to is gone. Empty for a task that waits for HoldUntil.
+	ExpiredReason string `json:",omitempty"`
 	// NeedsConnectionTokens is set when the run's DAG declares connections,
 	// so only a worker that asks for connection tokens may claim the task.
 	NeedsConnectionTokens bool `json:",omitempty"`
+	// ConnectionConsumers are the connection consumers the run's DAG uses,
+	// so only a worker that runs each of them may claim the task.
+	ConnectionConsumers []string `json:",omitempty"`
 
 	ExternalStepRetry   bool
 	IncludeDownstream   bool
@@ -106,6 +122,20 @@ type DispatchTask struct {
 
 	Owner      CoordinatorEndpoint
 	ClaimToken string
+
+	// Project is the project whose run the task starts or retries.
+	Project ProjectScope `json:",omitzero"`
+}
+
+// ProjectScope addresses the runs of one project: those of its own DAGs, or
+// those of the library DAGs that run in it. The zero value addresses the
+// runs of the default project's own DAGs.
+type ProjectScope struct {
+	// ID is the project's ID. It is empty for the default project.
+	ID string `json:"id,omitempty"`
+	// Library addresses the runs of the library DAGs that run in the
+	// project.
+	Library bool `json:"library,omitempty"`
 }
 
 // DAGRunStatusResult is a distributed status lookup result.
@@ -120,10 +150,17 @@ type DispatchRequest struct {
 	AdmissionReservationToken string
 }
 
+// ErrCoordinatorUnavailable reports a call that no coordinator can serve now:
+// none answered, or the one that answered asked for a retry. The state the
+// call asked about is unknown, not absent.
+var ErrCoordinatorUnavailable = errors.New("coordinator unavailable")
+
 // Dispatcher defines distributed DAG run operations.
 type Dispatcher interface {
 	Dispatch(ctx context.Context, req DispatchRequest) error
 	Cleanup(ctx context.Context) error
+	// GetDAGRunStatus returns an error wrapping ErrCoordinatorUnavailable
+	// when no coordinator can serve the lookup now.
 	GetDAGRunStatus(ctx context.Context, dagName, dagRunID string, rootRef *ir.DAGRunRef) (*DAGRunStatusResult, error)
 	RequestCancel(ctx context.Context, dagName, dagRunID string, rootRef *ir.DAGRunRef) error
 }

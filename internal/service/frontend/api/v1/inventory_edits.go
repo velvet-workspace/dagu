@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -314,7 +314,7 @@ func (a *API) requireInventoryWrite(ctx context.Context) error {
 	if a.inventoryStore == nil {
 		return inventoryStoreUnavailable()
 	}
-	return a.requireDeveloperOrAbove(ctx)
+	return a.requireDeveloperInScope(ctx)
 }
 
 // decodeInventoryChange reads the inventory record of a create or replace.

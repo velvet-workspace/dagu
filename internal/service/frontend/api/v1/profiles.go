@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -65,14 +65,14 @@ func (a *API) requireRuntimeProfileManage(ctx context.Context, item *profilepkg.
 	if item.Protected {
 		return a.requireAdmin(ctx)
 	}
-	return a.requireManagerOrAbove(ctx)
+	return a.requireManagerInScope(ctx)
 }
 
 func (a *API) requireRuntimeProfileUpdate(ctx context.Context, item *profilepkg.Profile, protectedRequested bool) error {
 	if item.Protected || protectedRequested {
 		return a.requireAdmin(ctx)
 	}
-	return a.requireManagerOrAbove(ctx)
+	return a.requireManagerInScope(ctx)
 }
 
 func (a *API) requireRuntimeProfileView(ctx context.Context, item *profilepkg.Profile) error {
@@ -86,7 +86,7 @@ func (a *API) ListRuntimeProfiles(ctx context.Context, _ api.ListRuntimeProfiles
 	if a.profileStore == nil {
 		return nil, profileStoreUnavailable()
 	}
-	if err := a.requireManagerOrAbove(ctx); err != nil {
+	if err := a.requireManagerInScope(ctx); err != nil {
 		return nil, err
 	}
 
@@ -112,7 +112,7 @@ func (a *API) CreateRuntimeProfile(ctx context.Context, request api.CreateRuntim
 	if a.profileStore == nil {
 		return nil, profileStoreUnavailable()
 	}
-	if err := a.requireManagerOrAbove(ctx); err != nil {
+	if err := a.requireManagerInScope(ctx); err != nil {
 		return nil, err
 	}
 	if request.Body == nil {
@@ -152,11 +152,68 @@ func (a *API) CreateRuntimeProfile(ctx context.Context, request api.CreateRuntim
 	return api.CreateRuntimeProfile201JSONResponse(toRuntimeProfileResponse(item)), nil
 }
 
+func (a *API) CopyRuntimeProfile(ctx context.Context, request api.CopyRuntimeProfileRequestObject) (api.CopyRuntimeProfileResponseObject, error) {
+	source, err := a.getRuntimeProfileForManage(ctx, request.ProfileName)
+	if errors.Is(err, profilepkg.ErrNotFound) {
+		return api.CopyRuntimeProfile404JSONResponse(runtimeProfileNotFound()), nil
+	}
+	if errors.Is(err, profilepkg.ErrInvalidName) {
+		return api.CopyRuntimeProfile400JSONResponse(runtimeProfileBadRequest(err.Error())), nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if request.Body == nil {
+		return api.CopyRuntimeProfile400JSONResponse(runtimeProfileBadRequest("Request body is required")), nil
+	}
+	if valueOf(request.Body.Protected) {
+		if err := a.requireAdmin(ctx); err != nil {
+			return nil, err
+		}
+	}
+	description := source.Description
+	if request.Body.Description != nil {
+		description = *request.Body.Description
+	}
+	now := time.Now().UTC()
+	actor := currentActorID(ctx)
+	item, err := profilepkg.New(profilepkg.CreateInput{
+		Name:        strings.TrimSpace(request.Body.Name),
+		Description: description,
+		Protected:   source.Protected || valueOf(request.Body.Protected),
+		CreatedBy:   actor,
+	}, now)
+	if err != nil {
+		return api.CopyRuntimeProfile400JSONResponse(runtimeProfileBadRequest(err.Error())), nil
+	}
+	item.Status = source.Status
+	for _, entry := range source.Entries {
+		if entry.Kind == profilepkg.EntryKindVariable {
+			if err := item.SetVariable(entry.Key, entry.Value, actor, now); err != nil {
+				return api.CopyRuntimeProfile400JSONResponse(runtimeProfileBadRequest(err.Error())), nil
+			}
+		}
+	}
+
+	if err := a.profileStore.Create(ctx, item); err != nil {
+		if errors.Is(err, profilepkg.ErrAlreadyExists) {
+			return api.CopyRuntimeProfile409JSONResponse(runtimeProfileConflict("Runtime profile already exists")), nil
+		}
+		if isRuntimeProfileValidationError(err) {
+			return api.CopyRuntimeProfile400JSONResponse(runtimeProfileBadRequest(err.Error())), nil
+		}
+		return nil, fmt.Errorf("failed to copy runtime profile: %w", err)
+	}
+
+	a.logAudit(ctx, audit.CategorySecret, "runtime_profile_create", runtimeProfileAuditDetails(item))
+	return api.CopyRuntimeProfile201JSONResponse(toRuntimeProfileResponse(item)), nil
+}
+
 func (a *API) GetGlobalRuntimeProfileDefaults(
 	ctx context.Context,
 	_ api.GetGlobalRuntimeProfileDefaultsRequestObject,
 ) (api.GetGlobalRuntimeProfileDefaultsResponseObject, error) {
-	if err := a.requireAdmin(ctx); err != nil {
+	if err := a.requireProfileDefaultsRole(ctx); err != nil {
 		return nil, err
 	}
 	ref := profilepkg.GlobalInheritedRef()
@@ -173,7 +230,7 @@ func (a *API) UpdateGlobalRuntimeProfileDefaults(
 	ctx context.Context,
 	request api.UpdateGlobalRuntimeProfileDefaultsRequestObject,
 ) (api.UpdateGlobalRuntimeProfileDefaultsResponseObject, error) {
-	if err := a.requireAdmin(ctx); err != nil {
+	if err := a.requireProfileDefaultsRole(ctx); err != nil {
 		return nil, err
 	}
 	ref := profilepkg.GlobalInheritedRef()
@@ -191,7 +248,7 @@ func (a *API) SetGlobalRuntimeProfileDefaultVariable(
 	ctx context.Context,
 	request api.SetGlobalRuntimeProfileDefaultVariableRequestObject,
 ) (api.SetGlobalRuntimeProfileDefaultVariableResponseObject, error) {
-	if err := a.requireAdmin(ctx); err != nil {
+	if err := a.requireProfileDefaultsRole(ctx); err != nil {
 		return nil, err
 	}
 	ref := profilepkg.GlobalInheritedRef()
@@ -209,7 +266,7 @@ func (a *API) SetGlobalRuntimeProfileDefaultSecret(
 	ctx context.Context,
 	request api.SetGlobalRuntimeProfileDefaultSecretRequestObject,
 ) (api.SetGlobalRuntimeProfileDefaultSecretResponseObject, error) {
-	if err := a.requireAdmin(ctx); err != nil {
+	if err := a.requireProfileDefaultsRole(ctx); err != nil {
 		return nil, err
 	}
 	ref := profilepkg.GlobalInheritedRef()
@@ -227,7 +284,7 @@ func (a *API) DeleteGlobalRuntimeProfileDefaultEntry(
 	ctx context.Context,
 	request api.DeleteGlobalRuntimeProfileDefaultEntryRequestObject,
 ) (api.DeleteGlobalRuntimeProfileDefaultEntryResponseObject, error) {
-	if err := a.requireAdmin(ctx); err != nil {
+	if err := a.requireProfileDefaultsRole(ctx); err != nil {
 		return nil, err
 	}
 	ref := profilepkg.GlobalInheritedRef()
@@ -808,7 +865,7 @@ func (a *API) getRuntimeProfileForView(ctx context.Context, name string) (*profi
 	if a.profileStore == nil {
 		return nil, profileStoreUnavailable()
 	}
-	if err := a.requireManagerOrAbove(ctx); err != nil {
+	if err := a.requireManagerInScope(ctx); err != nil {
 		return nil, err
 	}
 	trimmed := strings.TrimSpace(name)

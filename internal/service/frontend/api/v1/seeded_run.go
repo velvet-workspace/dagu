@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -59,6 +59,9 @@ func (a *API) launchSeededDAGRun(ctx context.Context, run seededRun) (queued boo
 		return false, err
 	}
 	shouldDispatch := !queueConfigured && (worker != "" || dispatch.ShouldDispatchToCoordinator(run.dag, a.coordinatorCli != nil, a.defaultExecMode))
+	if err := a.checkLibraryRetry(ctx, run.dag.Name, queueConfigured, shouldDispatch); err != nil {
+		return false, err
+	}
 	if shouldDispatch && run.dag.Type == ir.TypeBuild {
 		return false, buildRequiresLocalAPIError()
 	}
@@ -123,6 +126,9 @@ func (a *API) launchSeededDAGRun(ctx context.Context, run seededRun) (queued boo
 		TriggerActor:  seedStatus.TriggerActor,
 		QueueDispatch: true,
 	})
+	if err := a.libraryRetryTarget(ctx, &retrySpec, prepared); err != nil {
+		return false, err
+	}
 	retrySpec.Env = append(retrySpec.Env, a.managedOpenCodeEnv(ctx, prepared)...)
 	if err := launcher.Start(ctx, retrySpec); err != nil {
 		return false, fmt.Errorf("error starting seeded DAG: %w", err)
@@ -142,6 +148,7 @@ func (a *API) dispatchSeededRun(ctx context.Context, dag *ir.DAG, status *ir.DAG
 		executor.WithWorkerSelector(dag.WorkerSelector),
 		executor.WithPreviousStatus(status),
 		executor.WithBaseConfig(executor.ResolveBaseConfig(dag.BaseConfigData, a.config.Paths.BaseConfig), dag.BaseConfigWorkspace),
+		executor.WithSkills(ir.SkillEntries(dag)),
 	}
 	if dag.SourceFile != "" {
 		opts = append(opts, executor.WithSourceFile(dag.SourceFile))

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -73,6 +73,21 @@ steps:
 	assert.Equal(t, before, dirSnapshot(t, home))
 }
 
+// A test case runs a DAG that sets disabled: true, and the local DAGs it
+// calls.
+func TestCaseRunsADisabledDAG(t *testing.T) {
+	t.Parallel()
+
+	ctx, _ := newCaseTestContext(t)
+	dag := writeCaseDAG(t, ctx, "off", "disabled: true\nsteps:\n  - call: child\n---\nname: child\nsteps:\n  - run: echo ok\n")
+	require.True(t, dag.Disabled)
+	tc := openTestCase(t, ctx, caseOptions{tempDir: t.TempDir()})
+
+	status, err := tc.run(dag)
+	require.NoError(t, err)
+	assert.Equal(t, ir.Succeeded, status.Status, status.Error)
+}
+
 // A run that fails while its agent is set up records no terminal status, so
 // the case reports the failure. A file in place of the case's log directory
 // makes the log file fail to open.
@@ -87,6 +102,37 @@ func TestCaseSetupFailure(t *testing.T) {
 	status, err := tc.run(dag)
 	require.ErrorContains(t, err, "failed to initialize log file")
 	assert.Nil(t, status)
+}
+
+// A mock does not run in place of an agent.run step: it would not start the
+// agent's CLI through the rules of the agent step (Spec 103). The step fails
+// as its action would, with exit code 1, which an exit-code rule of
+// continue_on matches.
+func TestCaseRefusesMockedAgentRun(t *testing.T) {
+	t.Parallel()
+
+	const step = "steps:\n  - id: review\n    action: agent.run\n    with: {provider: claude, connection: anthropic-main, model: claude-sonnet-4-6, prompt: Review.}\n"
+	run := func(t *testing.T, yaml string) *ir.DAGRunStatus {
+		t.Helper()
+		ctx, _ := newCaseTestContext(t)
+		dag := writeCaseDAG(t, ctx, "agent", yaml)
+		tc := openTestCase(t, ctx, caseOptions{
+			tempDir: t.TempDir(),
+			mocks:   map[string]stepmock.Step{"review": {Results: []stepmock.Result{{Stdout: "done\n"}}}},
+		})
+		status, err := tc.run(dag)
+		require.NoError(t, err)
+		return status
+	}
+
+	status := run(t, step)
+	assert.Equal(t, ir.Failed, status.Status)
+	assert.Contains(t, caseNode(t, status, "review").Error, `agent.run step "review": a mock cannot run in place of an agent.run step`)
+
+	status = run(t, step+"    continue_on: {exit_code: [1], mark_success: true}\n  - id: after\n    depends: [review]\n    run: echo after\n")
+	assert.Equal(t, ir.Succeeded, status.Status, status.Error)
+	assert.Equal(t, ir.NodeSucceeded, caseNode(t, status, "review").Status, "exit code 1 matches the rule")
+	assert.Equal(t, ir.NodeSucceeded, caseNode(t, status, "after").Status)
 }
 
 func TestCaseClose(t *testing.T) {
@@ -542,7 +588,7 @@ steps:
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = handle.Stop(context.Background()) })
-	require.ErrorIs(t, ctx.DAGRunMgr.CheckServiceRun(ctx, dag, "manual"), runtime.ErrServiceRunActive)
+	require.ErrorIs(t, ctx.DAGRunMgr.CheckNewRun(ctx, dag, "manual"), runtime.ErrServiceRunActive)
 
 	tc := openTestCase(t, ctx, caseOptions{tempDir: t.TempDir()})
 	status, err := tc.run(dag)
@@ -556,7 +602,7 @@ steps:
 	require.NoError(t, err)
 	require.Len(t, runs, 1)
 	assert.Equal(t, liveRunID, runs[0].DAGRunID)
-	assert.ErrorIs(t, ctx.DAGRunMgr.CheckServiceRun(ctx, dag, "manual"), runtime.ErrServiceRunActive)
+	assert.ErrorIs(t, ctx.DAGRunMgr.CheckNewRun(ctx, dag, "manual"), runtime.ErrServiceRunActive)
 }
 
 // Every field of config.PathsConfig is moved into the case directory or is
@@ -568,8 +614,8 @@ func TestCasePaths(t *testing.T) {
 	// install as in a real run. Explicit only says which paths were set; the
 	// paths it names are moved.
 	kept := []string{
-		"DAGsDir", "ProjectsDir", "AltDAGsDir", "BaseConfig", "CalendarsDir", "WikiDir", "WikiDirLegacy",
-		"Executable", "ToolsDir", "ConfigFileUsed", "ConfigFilesUsed", "DefaultConfigFile", "Explicit",
+		"DAGsDir", "ProjectsDir", "AltDAGsDir", "BaseConfig", "CalendarsDir", "A2ADir", "WikiDir", "WikiDirLegacy",
+		"Executable", "ToolsDir", "ConfigFileUsed", "ConfigFilesUsed", "DefaultConfigFile", "AdminConfigFile", "Explicit",
 	}
 
 	configured := filepath.Join(t.TempDir(), "configured")
@@ -719,7 +765,7 @@ steps:
             type: string
         required: [window]
 `,
-			want: "step pick: approving its wait with no values failed; give it a review",
+			want: `step "pick" could not be approved with no values; give it a review`,
 		},
 		{
 			name: "Approval",
@@ -775,7 +821,7 @@ steps:
 		t.Parallel()
 
 		_, _, err := runCase(t, fmt.Sprintf(yaml, "    approval:\n      prompt: Ship it?\n"), opts)
-		require.ErrorContains(t, err, "step call waits for its child run")
+		require.ErrorContains(t, err, `step "call" waits for its child run`)
 	})
 
 	t.Run("Finished", func(t *testing.T) {
@@ -873,7 +919,7 @@ steps:
 `, caseOptions{mocks: map[string]stepmock.Step{
 			"pick": {Review: &stepmock.Review{Values: map[string]any{"replicas": "3"}}},
 		}})
-		require.ErrorContains(t, err, `step pick: invalid input for human task step "pick"`)
+		require.ErrorContains(t, err, `step "pick": invalid input for human task step "pick"`)
 	})
 }
 
@@ -912,7 +958,7 @@ steps:
     with:
       prompt: Acknowledge
 `, caseOptions{mocks: map[string]stepmock.Step{"ack": {Review: reject}}})
-		require.ErrorContains(t, err, "step ack: a human task cannot be rejected")
+		require.ErrorContains(t, err, `step "ack": a human task cannot be rejected`)
 	})
 }
 
@@ -1073,9 +1119,9 @@ steps:
 		}},
 	}}, status)
 	assert.Equal(t, []string{
-		`step flaky stdout: does not contain "first"`,
-		`step flaky stderr: does not contain "boom"`,
-		`step tick stdout: does not contain "tick 1"`,
+		`Step "flaky": stdout does not contain "first".`,
+		`Step "flaky": stderr does not contain "boom".`,
+		`Step "tick": stdout does not contain "tick 1".`,
 	}, failureLines(failures))
 }
 

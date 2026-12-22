@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package executor
@@ -170,6 +170,14 @@ func WithScheduleWindow(window ir.ScheduleWindow) TaskOption {
 func WithDates(dates []ir.DateValue) TaskOption {
 	return func(task *dispatch.DispatchTask) {
 		task.Dates = dates
+	}
+}
+
+// WithSkills sets the skills of the run, as the DAG that the run received
+// holds them, so the worker runs each step with those skills.
+func WithSkills(skills []ir.SkillEntry) TaskOption {
+	return func(task *dispatch.DispatchTask) {
+		task.Skills = skills
 	}
 }
 

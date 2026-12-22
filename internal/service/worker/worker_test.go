@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package worker_test
@@ -461,6 +461,38 @@ func TestWorkerRejectsInvalidLabels(t *testing.T) {
 	}
 }
 
+// A worker runs each task with its configuration, also when the context of
+// its caller carries none, as an embedded worker's does.
+func TestWorkerRunsTasksWithItsConfig(t *testing.T) {
+	t.Parallel()
+
+	cli := newMockCoordinatorCli()
+	var polls atomic.Int32
+	cli.SetPollFunc(func(ctx context.Context, _ backoff.RetryPolicy, _ *coordinatorv1.PollRequest) (*coordinatorv1.Task, error) {
+		if polls.Add(1) == 1 {
+			return &coordinatorv1.Task{DagRunId: "run-1", Target: "test.yaml"}, nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	})
+	cfg := &config.Config{}
+	w := worker.NewWorker("own-config", 1, cli, nil, cfg, nil)
+	got := make(chan *config.Config, 1)
+	w.SetHandler(&mockHandler{ExecuteFunc: func(ctx context.Context, _ *coordinatorv1.Task) error {
+		got <- config.GetConfig(ctx)
+		return nil
+	}})
+	go func() { _ = w.Start(context.Background()) }()
+
+	select {
+	case seen := <-got:
+		assert.Same(t, cfg, seen)
+	case <-time.After(5 * time.Second):
+		t.Fatal("worker did not run the task")
+	}
+	require.NoError(t, w.Stop(context.Background()))
+}
+
 func TestWorkerHeartbeat(t *testing.T) {
 	t.Run("SendsHeartbeats", func(t *testing.T) {
 		// Setup test environment
@@ -706,6 +738,8 @@ func (m stubMachine) Since(time.Time) (resource.Sample, bool) {
 }
 
 func TestWorkerStopWithoutStart(t *testing.T) {
+	t.Parallel()
+
 	t.Run("StopUnstartedWorker", func(t *testing.T) {
 		labels := make(map[string]string)
 
@@ -721,6 +755,8 @@ func TestWorkerStopWithoutStart(t *testing.T) {
 }
 
 func TestWorkerStopDeadline(t *testing.T) {
+	t.Parallel()
+
 	// startWorkerWithRun starts a worker whose only task runs handle and
 	// returns once that task has started.
 	startWorkerWithRun := func(t *testing.T, cfg *config.Config, handle func(context.Context) error) *worker.Worker {
@@ -835,6 +871,8 @@ func TestWorkerStopDeadline(t *testing.T) {
 }
 
 func TestWorkerDefaultID(t *testing.T) {
+	t.Parallel()
+
 	t.Run("GeneratesDefaultIDWhenEmpty", func(t *testing.T) {
 		labels := make(map[string]string)
 
@@ -960,6 +998,8 @@ func TestRunningTaskTracking(t *testing.T) {
 }
 
 func TestWorkerConnectionFailure(t *testing.T) {
+	t.Parallel()
+
 	t.Run("HandleConnectionFailure", func(t *testing.T) {
 		// Create worker with a mock coordinator client that always fails
 		var pollCount atomic.Int32
@@ -1066,6 +1106,8 @@ func requireWorkerRegistered(t *testing.T, coord *test.Coordinator, workerID str
 }
 
 func TestWorkerCancellation(t *testing.T) {
+	t.Parallel()
+
 	t.Run("CancelClaimedTaskBeforeExecutionWhenOwnerRejectsAttempt", func(t *testing.T) {
 		mockCoordinatorCli := newMockCoordinatorCli()
 		var validationCalls atomic.Int32

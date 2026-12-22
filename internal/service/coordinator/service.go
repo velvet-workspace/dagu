@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package coordinator
@@ -81,6 +81,11 @@ func (srv *Service) DisableHealthServer() {
 	srv.disableHealthServer = true
 }
 
+// Addr returns the address the coordinator listens on.
+func (srv *Service) Addr() string {
+	return srv.hostPort
+}
+
 // ServeBuiltinTLS makes the registry entry report built-in TLS with ca.
 // Whenever the entry is refreshed, the certificate of ca is written to
 // publishedCAFile when the file is missing. After failed, a write at start
@@ -118,7 +123,7 @@ func (srv *Service) Start(ctx context.Context) (err error) {
 
 	// Create an internal context that can be cancelled by Stop()
 	internalCtx, cancel := context.WithCancel(ctx)
-	internalCtx = eventstore.WithContext(internalCtx, srv.handler.eventService, eventstore.Source{
+	internalCtx = eventstore.WithContext(internalCtx, srv.handler.defaults.EventService, eventstore.Source{
 		Service:  eventstore.SourceServiceCoordinator,
 		Instance: srv.handler.eventSourceInstance,
 	})
@@ -219,12 +224,6 @@ func (srv *Service) Stop(ctx context.Context) error {
 	srv.grpcHealthServer.SetServingStatus(coordinatorv1.CoordinatorService_ServiceDesc.ServiceName, grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 	srv.grpcHealthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_NOT_SERVING)
 
-	// Unregister from service registry if monitor is available
-	if srv.registry != nil {
-		srv.registry.Unregister(ctx)
-		logger.Info(ctx, "Unregistered from service registry", tag.ServiceID(srv.instanceID))
-	}
-
 	t := time.AfterFunc(2*time.Second, func() {
 		logger.Info(ctx, "ShutdownHandler: Drain time expired, stopping all traffic")
 		srv.server.Stop()
@@ -232,6 +231,13 @@ func (srv *Service) Stop(ctx context.Context) error {
 
 	srv.server.GracefulStop()
 	t.Stop()
+
+	// Listed until it accepts no call, so a project delete waits for a
+	// coordinator that may still take work for the project.
+	if srv.registry != nil {
+		srv.registry.Unregister(ctx)
+		logger.Info(ctx, "Unregistered from service registry", tag.ServiceID(srv.instanceID))
+	}
 
 	// Cancel the internal context to signal zombie detector to stop
 	srv.mu.Lock()

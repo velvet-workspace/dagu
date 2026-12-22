@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
@@ -46,6 +46,8 @@ func sessionErrorCode(t *testing.T, out string) string {
 }
 
 func TestBrowserSessionCommands(t *testing.T) {
+	t.Parallel()
+
 	t.Run("ListsNoSessions", func(t *testing.T) {
 		t.Parallel()
 

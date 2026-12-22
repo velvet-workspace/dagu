@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Package artifactpath builds and parses the on-disk layout of DAG-run
@@ -197,6 +197,13 @@ func runDirName(at time.Time, dagName, dagRunID string) string {
 func RunSuffix(dagRunID string) string {
 	sum := sha256.Sum256([]byte(dagRunID))
 	return hex.EncodeToString(sum[:])[:SuffixLen]
+}
+
+// DAGNameSegment returns the DAG name segment of the run directory names
+// of the DAG called name. DAGs whose names share a segment share it, so a
+// match is confirmed against the sidecar.
+func DAGNameSegment(name string) string {
+	return safeDAGName(name)
 }
 
 // safeDAGName reduces a DAG name to characters that are safe in a path segment

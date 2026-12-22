@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package computer
@@ -37,10 +37,13 @@ func (r *run) performOne(ctx context.Context, index int, action computeruse.Acti
 	if replayable {
 		// The window the model saw comes forward first, so the element read
 		// is the one the action lands on.
-		if result := r.reachAction(ctx, index, display); result.Failed() {
-			result.CallID = action.CallID
-			logAction(r.timeline, index, "  failed: "+result.Error)
-			return result, nil
+		at, _ := target(display)
+		if !r.sendsToOwn(action, &at) {
+			if result := r.reachAction(ctx, index, display); result.Failed() {
+				result.CallID = action.CallID
+				logAction(r.timeline, index, "  failed: "+result.Error)
+				return result, nil
+			}
 		}
 		element, before = r.elementOf(display)
 	}
@@ -108,14 +111,14 @@ func (r *run) elementOf(display computeruse.Action) (*recordedElement, *bool) {
 			// The application comes from the window the action lands on, so
 			// an action in a second visible window records its own window,
 			// not the one the turn started in.
-			return r.recordElement(e, &at, r.driver.WindowAt(at).App), checkedBefore(e)
+			return r.recordElement(e, &at, r.appAt(at)), checkedBefore(e)
 		}
 		return nil, nil
 	}
-	switch display.Kind {
+	switch display.Kind { //nolint:exhaustive // Only keyboard actions land on the focused element.
 	case computeruse.KindType, computeruse.KindKey, computeruse.KindHoldKey:
 		if e, err := r.focusedElement(); err == nil {
-			return r.recordElement(e, nil, r.driver.FocusedWindow().App), nil
+			return r.recordElement(e, nil, r.working().App), nil
 		}
 	}
 	return nil, nil
@@ -155,23 +158,44 @@ func (r *run) runAction(ctx context.Context, action computeruse.Action, toFull p
 		p := toFull(*action.Point)
 		at = &p
 	}
-	// The step never operates the application that runs it, where a
-	// keystroke to a window of its own a person just focused could close
-	// it, nor another application the person had open.
-	own, ok, err := r.offLimitsWindow(action, at, toFull)
-	if err != nil {
-		result.Error = err.Error()
-		return result
+	// An action for the step's own window goes there where the window is,
+	// whatever a person has in front.
+	sends := r.sendsToOwn(action, at)
+	if !sends {
+		if r.lease == nil && action.ElementID == "" && !onlyObserves(action) {
+			result.Error = errOwnInput.Error()
+			return result
+		}
+		// The step never operates the application that runs it, where a
+		// keystroke to a window of its own a person just focused could
+		// close it, nor another application the person had open.
+		own, ok, err := r.offLimitsWindow(action, at, toFull)
+		if err != nil {
+			result.Error = err.Error()
+			return result
+		}
+		if ok {
+			result.Error = r.offLimitsMessage(own)
+			return result
+		}
 	}
-	if ok {
-		result.Error = r.offLimitsMessage(own)
-		return result
-	}
+	var err error
 	if why, refused := r.refusedAction(action, at, toFull); refused {
 		result.Error = why
 		return result
 	}
-	switch action.Kind {
+	if sends {
+		err = r.sendToOwn(ctx, action, at)
+		if errors.Is(err, desktop.ErrWindowInput) {
+			// Nothing was sent, so the act sends it to the desktop.
+			r.ownInputOff, r.ownInputLost = true, true
+		}
+		if err != nil {
+			result.Error = r.masker.MaskString(err.Error())
+		}
+		return result
+	}
+	switch action.Kind { //nolint:exhaustive // A choice acts through its element, never here, so it is unsupported like an unknown kind.
 	case computeruse.KindClick:
 		err = r.click(ctx, action, at)
 	case computeruse.KindMove:
@@ -244,6 +268,27 @@ func (r *run) runAction(ctx context.Context, action computeruse.Action, toFull p
 	return result
 }
 
+// sendToOwn sends an action sendsToOwn reported to the step's own window.
+func (r *run) sendToOwn(ctx context.Context, action computeruse.Action, at *image.Point) error {
+	own, ok := r.ownInput()
+	if !ok {
+		return desktop.ErrWindowInput
+	}
+	switch action.Kind { //nolint:exhaustive // sendsToOwn reports these kinds alone.
+	case computeruse.KindClick:
+		return r.driver.ClickIn(own, *at, action.Count)
+	case computeruse.KindType:
+		return r.driver.TypeIn(ctx, own, r.substitute(action.Text))
+	case computeruse.KindKey:
+		keys, err := desktop.ParseKeys(action.Keys)
+		if err != nil {
+			return err
+		}
+		return r.driver.PressKeysIn(ctx, own, keys, action.Repeat)
+	}
+	return desktop.ErrWindowInput
+}
+
 func (r *run) click(ctx context.Context, action computeruse.Action, at *image.Point) error {
 	button, err := desktop.ParseButton(action.Button)
 	if err != nil {
@@ -301,7 +346,12 @@ func (r *run) offLimitsWindow(action computeruse.Action, at *image.Point, toFull
 		for _, p := range action.Path {
 			windows = append(windows, r.driver.WindowAt(toFull(p)))
 		}
+	case computeruse.KindWait, computeruse.KindScreenshot, computeruse.KindZoom, computeruse.KindCursorPosition, computeruse.KindChoose:
+		// None of these reaches a window through the pointer or keyboard; a
+		// choice acts through its element.
+		return desktop.WindowID{}, false, nil
 	default:
+		// An unknown kind fails as unsupported when it runs.
 		return desktop.WindowID{}, false, nil
 	}
 	// A pointer action that holds modifiers sends key-downs to the focused
@@ -348,7 +398,7 @@ func (r *run) substitute(text string) string {
 // actions that only read the screen and need no replay. Typed text equal
 // to a variable's value is kept as its placeholder.
 func (r *run) toDisplay(action computeruse.Action, seen screen) (computeruse.Action, bool) {
-	switch action.Kind {
+	switch action.Kind { //nolint:exhaustive // Every other kind acts on the screen and is replayed.
 	case computeruse.KindScreenshot, computeruse.KindZoom, computeruse.KindCursorPosition:
 		return computeruse.Action{}, false
 	}
@@ -392,7 +442,7 @@ func identity(p computeruse.Point) image.Point {
 func describeAction(action computeruse.Action) string {
 	var b strings.Builder
 	b.WriteString(string(action.Kind))
-	switch action.Kind {
+	switch action.Kind { //nolint:exhaustive // Other kinds are described by their position and modifiers alone.
 	case computeruse.KindClick:
 		if action.Button != "" && action.Button != computeruse.ButtonLeft {
 			b.WriteString(" " + action.Button)

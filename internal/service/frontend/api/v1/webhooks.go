@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -22,7 +22,6 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	profilepkg "github.com/dagucloud/dagu/v2/internal/profile"
-	"github.com/dagucloud/dagu/v2/internal/project"
 	authservice "github.com/dagucloud/dagu/v2/internal/service/auth"
 	"github.com/google/uuid"
 	openapitypes "github.com/oapi-codegen/runtime/types"
@@ -32,14 +31,21 @@ const maxWebhookAllowedProfiles = 100
 
 const maxWebhookProfileTokenNameLength = 100
 
+var errWebhookManagementDisabled = &Error{
+	Code:       api.ErrorCodeUnauthorized,
+	Message:    "Webhook management is not enabled",
+	HTTPStatus: http.StatusUnauthorized,
+}
+
 // ListWebhooks returns all webhooks across all DAGs.
 // Requires developer role or above.
 func (a *API) ListWebhooks(ctx context.Context, _ api.ListWebhooksRequestObject) (api.ListWebhooksResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	webhooks, err := a.authService.ListWebhooks(ctx)
+	webhooks, err := hooks.ListWebhooks(ctx)
 	if err != nil {
 		logger.Error(ctx, "Failed to list webhooks", tag.Error(err))
 		return nil, &Error{
@@ -60,11 +66,12 @@ func (a *API) ListWebhooks(ctx context.Context, _ api.ListWebhooksRequestObject)
 // GetDAGWebhook returns the webhook configuration for a specific DAG.
 // Requires developer role or above.
 func (a *API) GetDAGWebhook(ctx context.Context, request api.GetDAGWebhookRequestObject) (api.GetDAGWebhookResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	webhook, err := a.authService.GetWebhookByDAGName(ctx, request.FileName)
+	webhook, err := hooks.GetWebhookByDAGName(ctx, request.FileName)
 	if err != nil {
 		if errors.Is(err, auth.ErrWebhookNotFound) {
 			return nil, &Error{
@@ -87,12 +94,17 @@ func (a *API) GetDAGWebhook(ctx context.Context, request api.GetDAGWebhookReques
 // CreateDAGWebhook creates a new webhook for a DAG.
 // Requires developer role or above.
 func (a *API) CreateDAGWebhook(ctx context.Context, request api.CreateDAGWebhookRequestObject) (api.CreateDAGWebhookResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	// Check if DAG exists
-	if _, err := a.dagRepository.GetDetails(ctx, string(request.FileName), persis.DAGLoadOptions{}); err != nil {
+	// Check if DAG exists. No webhook URL reaches a library DAG.
+	dag, err := a.dagRepository.GetDetails(ctx, string(request.FileName), persis.DAGLoadOptions{})
+	if err == nil {
+		err = a.refuseLibraryDAG(ctx, dag)
+	}
+	if err != nil {
 		if errors.Is(err, persis.ErrDAGNotFound) {
 			return nil, &Error{
 				HTTPStatus: http.StatusNotFound,
@@ -106,7 +118,7 @@ func (a *API) CreateDAGWebhook(ctx context.Context, request api.CreateDAGWebhook
 	// Get creator ID from context
 	creatorID := getCreatorID(ctx)
 
-	result, err := a.authService.CreateWebhook(ctx, request.FileName, creatorID)
+	result, err := hooks.CreateWebhook(ctx, request.FileName, creatorID)
 	if err != nil {
 		if errors.Is(err, auth.ErrWebhookAlreadyExists) {
 			return nil, &Error{
@@ -138,14 +150,15 @@ func (a *API) CreateDAGWebhook(ctx context.Context, request api.CreateDAGWebhook
 // DeleteDAGWebhook removes the webhook for a DAG.
 // Requires developer role or above.
 func (a *API) DeleteDAGWebhook(ctx context.Context, request api.DeleteDAGWebhookRequestObject) (api.DeleteDAGWebhookResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
 	// Get webhook info before deletion for audit logging
-	targetWebhook, _ := a.authService.GetWebhookByDAGName(ctx, request.FileName)
+	targetWebhook, _ := hooks.GetWebhookByDAGName(ctx, request.FileName)
 
-	err := a.authService.DeleteWebhook(ctx, request.FileName)
+	err = hooks.DeleteWebhook(ctx, request.FileName)
 	if err != nil {
 		if errors.Is(err, auth.ErrWebhookNotFound) {
 			return nil, &Error{
@@ -176,11 +189,12 @@ func (a *API) DeleteDAGWebhook(ctx context.Context, request api.DeleteDAGWebhook
 // RegenerateDAGWebhookToken generates a new token for an existing webhook.
 // Requires developer role or above.
 func (a *API) RegenerateDAGWebhookToken(ctx context.Context, request api.RegenerateDAGWebhookTokenRequestObject) (api.RegenerateDAGWebhookTokenResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	result, err := a.authService.RegenerateWebhookToken(ctx, request.FileName)
+	result, err := hooks.RegenerateWebhookToken(ctx, request.FileName)
 	if err != nil {
 		if errors.Is(err, auth.ErrWebhookNotFound) {
 			return nil, &Error{
@@ -212,11 +226,12 @@ func (a *API) RegenerateDAGWebhookToken(ctx context.Context, request api.Regener
 // ToggleDAGWebhook enables or disables a webhook.
 // Requires developer role or above.
 func (a *API) ToggleDAGWebhook(ctx context.Context, request api.ToggleDAGWebhookRequestObject) (api.ToggleDAGWebhookResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	webhook, err := a.authService.ToggleWebhook(ctx, request.FileName, request.Body.Enabled)
+	webhook, err := hooks.ToggleWebhook(ctx, request.FileName, request.Body.Enabled)
 	if err != nil {
 		if errors.Is(err, auth.ErrWebhookNotFound) {
 			return nil, &Error{
@@ -251,7 +266,8 @@ func (a *API) ConfigureDAGWebhookProfileSelection(
 	ctx context.Context,
 	request api.ConfigureDAGWebhookProfileSelectionRequestObject,
 ) (api.ConfigureDAGWebhookProfileSelectionResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if err := a.requireAdmin(ctx); err != nil {
@@ -297,7 +313,7 @@ func (a *API) ConfigureDAGWebhookProfileSelection(
 	}
 	slices.Sort(allowedProfiles)
 
-	webhook, err := a.authService.ConfigureWebhookProfiles(ctx, request.FileName, allowedProfiles)
+	webhook, err := hooks.ConfigureWebhookProfiles(ctx, request.FileName, allowedProfiles)
 	if err != nil {
 		if errors.Is(err, auth.ErrWebhookNotFound) {
 			return api.ConfigureDAGWebhookProfileSelection404JSONResponse{
@@ -322,7 +338,8 @@ func (a *API) CreateDAGWebhookProfileToken(
 	ctx context.Context,
 	request api.CreateDAGWebhookProfileTokenRequestObject,
 ) (api.CreateDAGWebhookProfileTokenResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if err := a.requireAdmin(ctx); err != nil {
@@ -353,7 +370,7 @@ func (a *API) CreateDAGWebhookProfileToken(
 		return nil, err
 	}
 
-	result, err := a.authService.CreateWebhookProfileToken(ctx, request.FileName, name, profileName, getCreatorID(ctx))
+	result, err := hooks.CreateWebhookProfileToken(ctx, request.FileName, name, profileName, getCreatorID(ctx))
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrWebhookNotFound):
@@ -396,14 +413,15 @@ func (a *API) RevokeDAGWebhookProfileToken(
 	ctx context.Context,
 	request api.RevokeDAGWebhookProfileTokenRequestObject,
 ) (api.RevokeDAGWebhookProfileTokenResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if err := a.requireAdmin(ctx); err != nil {
 		return nil, err
 	}
 
-	webhook, err := a.authService.RevokeWebhookProfileToken(ctx, request.FileName, request.TokenId)
+	webhook, err := hooks.RevokeWebhookProfileToken(ctx, request.FileName, request.TokenId)
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrWebhookNotFound):
@@ -461,7 +479,8 @@ func mapWebhookHMACError(err error, dagName string) (int, api.Error, bool) {
 // EnableDAGWebhookHMAC enables HMAC auth for an existing webhook.
 // Requires developer role or above.
 func (a *API) EnableDAGWebhookHMAC(ctx context.Context, request api.EnableDAGWebhookHMACRequestObject) (api.EnableDAGWebhookHMACResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if request.Body == nil {
@@ -474,7 +493,7 @@ func (a *API) EnableDAGWebhookHMAC(ctx context.Context, request api.EnableDAGWeb
 		}, nil
 	}
 
-	result, err := a.authService.EnableWebhookHMAC(
+	result, err := hooks.EnableWebhookHMAC(
 		ctx,
 		request.FileName,
 		auth.WebhookAuthMode(request.Body.AuthMode),
@@ -516,7 +535,8 @@ func (a *API) EnableDAGWebhookHMAC(ctx context.Context, request api.EnableDAGWeb
 // ConfigureDAGWebhookHMAC updates HMAC auth mode or enforcement for an existing webhook.
 // Requires developer role or above.
 func (a *API) ConfigureDAGWebhookHMAC(ctx context.Context, request api.ConfigureDAGWebhookHMACRequestObject) (api.ConfigureDAGWebhookHMACResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 	if request.Body == nil {
@@ -529,7 +549,7 @@ func (a *API) ConfigureDAGWebhookHMAC(ctx context.Context, request api.Configure
 		}, nil
 	}
 
-	webhook, err := a.authService.ConfigureWebhookHMAC(
+	webhook, err := hooks.ConfigureWebhookHMAC(
 		ctx,
 		request.FileName,
 		auth.WebhookAuthMode(request.Body.AuthMode),
@@ -568,11 +588,12 @@ func (a *API) ConfigureDAGWebhookHMAC(ctx context.Context, request api.Configure
 // RegenerateDAGWebhookHMACSecret regenerates the HMAC secret for an existing webhook.
 // Requires developer role or above.
 func (a *API) RegenerateDAGWebhookHMACSecret(ctx context.Context, request api.RegenerateDAGWebhookHMACSecretRequestObject) (api.RegenerateDAGWebhookHMACSecretResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	result, err := a.authService.RegenerateWebhookHMACSecret(ctx, request.FileName)
+	result, err := hooks.RegenerateWebhookHMACSecret(ctx, request.FileName)
 	if err != nil {
 		if statusCode, body, handled := mapWebhookHMACError(err, request.FileName); handled {
 			if statusCode == http.StatusNotFound {
@@ -608,11 +629,12 @@ func (a *API) RegenerateDAGWebhookHMACSecret(ctx context.Context, request api.Re
 // DisableDAGWebhookHMAC disables HMAC auth for an existing webhook.
 // Requires developer role or above.
 func (a *API) DisableDAGWebhookHMAC(ctx context.Context, request api.DisableDAGWebhookHMACRequestObject) (api.DisableDAGWebhookHMACResponseObject, error) {
-	if err := a.requireWebhookManagement(ctx); err != nil {
+	hooks, err := a.webhookManagement(ctx)
+	if err != nil {
 		return nil, err
 	}
 
-	webhook, err := a.authService.DisableWebhookHMAC(ctx, request.FileName)
+	webhook, err := hooks.DisableWebhookHMAC(ctx, request.FileName)
 	if err != nil {
 		if statusCode, body, handled := mapWebhookHMACError(err, request.FileName); handled {
 			if statusCode == http.StatusNotFound {
@@ -675,6 +697,9 @@ func (a *API) triggerWebhook(
 	target *WebhookProject,
 	request api.TriggerWebhookRequestObject,
 ) (api.TriggerWebhookResponseObject, error) {
+	if err := a.requireAdmission(); err != nil {
+		return nil, err
+	}
 	token := extractWebhookToken(valueOf(request.Params.Authorization))
 	signature := valueOf(request.Params.XDaguSignature)
 	requestedProfile, profileErr := requestedWebhookProfile(ctx, request.Params.XDaguProfile)
@@ -765,15 +790,6 @@ func (a *API) triggerWebhook(
 		}
 	}
 
-	if err := project.RefuseOtherProject(target.Name, project.ErrQueuedRun); err != nil {
-		logger.Warn(ctx, "Webhook: run cannot be queued", tag.Name(request.FileName), tag.Error(err))
-		return nil, &Error{
-			HTTPStatus: http.StatusServiceUnavailable,
-			Code:       api.ErrorCodeInternalError,
-			Message:    err.Error(),
-		}
-	}
-
 	profileName, err := a.webhookRunProfile(ctx, target, authz, request.FileName, dagWorkspaceName(dag), requestedProfile)
 	if err != nil {
 		return nil, err
@@ -816,7 +832,7 @@ func (a *API) triggerWebhook(
 		dagRunID = uuid.Must(uuid.NewV7()).String()
 	}
 
-	if err := target.DAGRunManager.CheckServiceRun(ctx, dag, dagRunID); err != nil {
+	if err := target.DAGRunManager.CheckNewRun(ctx, dag, dagRunID); err != nil {
 		return api.TriggerWebhook409JSONResponse{
 			Code:    api.ErrorCodeConflict,
 			Message: err.Error(),
@@ -969,14 +985,10 @@ func buildWebhookRequestRuntimeParams(
 // enforces developer-or-above role for all webhook management operations.
 func (a *API) requireWebhookManagement(ctx context.Context) error {
 	if a.authService == nil || !a.authService.HasWebhookStore() {
-		return &Error{
-			Code:       api.ErrorCodeUnauthorized,
-			Message:    "Webhook management is not enabled",
-			HTTPStatus: http.StatusUnauthorized,
-		}
+		return errWebhookManagementDisabled
 	}
 	// Enforce developer-or-above role when auth is enabled
-	return a.requireDeveloperOrAbove(ctx)
+	return a.requireDeveloperInScope(ctx)
 }
 
 // extractWebhookToken extracts the token from the Authorization header.

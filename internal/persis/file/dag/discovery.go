@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package dag
@@ -117,7 +117,9 @@ func discover(root string, opts DiscoveryOptions, match func(name string) bool) 
 			}
 			resolved, err := ResolveFile(root, relPath)
 			if err != nil {
-				result.Errors = append(result.Errors, fmt.Errorf("%s: %w", relPath, err))
+				if err := unresolvedLinkError(root, relPath, err, opts, opts.Symlinks); err != nil {
+					result.Errors = append(result.Errors, err)
+				}
 				return nil
 			}
 			if !opts.Symlinks || resolved.ExternalSymlink && opts.ConfineSymlinks {
@@ -127,7 +129,7 @@ func discover(root string, opts DiscoveryOptions, match func(name string) bool) 
 				return nil
 			}
 			// The walk has already skipped the skip roots above the entry.
-			if targetInSkipRoot(skipRoots, realRoot, resolved) {
+			if discoveryTargetSkipped(skipRoots, realRoot, resolved) {
 				return nil
 			}
 			appendResolvedFile(&result, relPath, resolved)
@@ -254,6 +256,31 @@ func targetInSkipRoot(roots []skipRoot, realRoot string, resolved ResolvedFile) 
 	return resolved.Symlink && underSkipRoot(roots, realRoot, resolved.ResolvedPath)
 }
 
+// discoveryTargetSkipped reports whether discovery leaves out a file symlink
+// because its target lies in a skip root. A target outside root lies in no
+// directory below it, but can lie in a skip root elsewhere, such as the
+// publishing directory.
+func discoveryTargetSkipped(roots []skipRoot, realRoot string, resolved ResolvedFile) bool {
+	return targetInSkipRoot(roots, realRoot, resolved) ||
+		resolved.Symlink && resolved.ExternalSymlink && underAnySkipRoot(roots, resolved.ResolvedPath)
+}
+
+// underAnySkipRoot reports whether path lies in one of roots, wherever they
+// are.
+func underAnySkipRoot(roots []skipRoot, path string) bool {
+	if len(roots) == 0 {
+		return false
+	}
+	for current := filepath.Dir(path); ; current = filepath.Dir(current) {
+		if sameAsSkipRoot(roots, current) {
+			return true
+		}
+		if filepath.Dir(current) == current {
+			return false
+		}
+	}
+}
+
 // underSkipRoot reports whether path lies in one of roots below dir. Every
 // ancestor is compared by identity, since a path given to a lookup may spell
 // a root's name otherwise, such as by a Windows short name.
@@ -326,7 +353,9 @@ func scanRoot(root string, opts DiscoveryOptions, match func(name string) bool) 
 		}
 		resolved, err := ResolveFile(root, entry.Name())
 		if err != nil {
-			result.Errors = append(result.Errors, fmt.Errorf("%s: %w", entry.Name(), err))
+			if err := unresolvedLinkError(root, entry.Name(), err, opts, true); err != nil {
+				result.Errors = append(result.Errors, err)
+			}
 			continue
 		}
 		if resolved.ExternalSymlink && (!opts.Symlinks || opts.ConfineSymlinks) {
@@ -334,7 +363,7 @@ func scanRoot(root string, opts DiscoveryOptions, match func(name string) bool) 
 			continue
 		}
 		// An entry of root lies below no skip root; only its target can.
-		if targetInSkipRoot(skipRoots, realRoot, resolved) {
+		if discoveryTargetSkipped(skipRoots, realRoot, resolved) {
 			continue
 		}
 		appendResolvedFile(&result, filepath.ToSlash(entry.Name()), resolved)
@@ -455,6 +484,51 @@ func appendResolvedFile(result *DiscoveryResult, relPath string, resolved Resolv
 		Size:         info.Size(),
 		ModTime:      info.ModTime().UnixNano(),
 	})
+}
+
+// unresolvedLinkError returns the error that discovery records for the
+// entry at relPath below root, which ResolveFile failed on with err. A file
+// symlink is judged by where its target path points, since its target may
+// be missing, as a link that resolves is: one out of root is a skipped link
+// unless discovery follows links out of root, and one inside root is passed
+// over when discovery follows no link inside root (followsInside false).
+func unresolvedLinkError(root, relPath string, err error, opts DiscoveryOptions, followsInside bool) error {
+	outside, link := linkTargetOutside(root, relPath)
+	switch {
+	case link && outside && (!opts.Symlinks || opts.ConfineSymlinks):
+		return externalSymlinkError(relPath, opts.ConfineSymlinks)
+	case link && !outside && !followsInside:
+		return nil
+	default:
+		return fmt.Errorf("%s: %w", relPath, err)
+	}
+}
+
+// linkTargetOutside reports whether the entry at relPath below root is a
+// symbolic link, and whether the path it points to lies out of root.
+func linkTargetOutside(root, relPath string) (outside, link bool) {
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return false, false
+	}
+	entry := filepath.Join(rootAbs, filepath.FromSlash(relPath))
+	target, err := os.Readlink(entry)
+	if err != nil {
+		return false, false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(entry), target)
+	}
+	// A directory link on the target path can lead it out of root.
+	if resolved, err := resolveExisting(target); err == nil {
+		target = resolved
+	}
+	if pathWithinRoot(target, rootAbs) {
+		return false, true
+	}
+	// A target can name root through the links that root itself resolves.
+	realRoot, err := filepath.EvalSymlinks(rootAbs)
+	return err != nil || !pathWithinRoot(target, realRoot), true
 }
 
 // externalSymlinkError reports a file symlink that discovery does not

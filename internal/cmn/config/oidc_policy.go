@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package config
@@ -42,7 +42,7 @@ func (l *OIDCPolicyLoader) Load() (OIDCPolicy, error) {
 	bindOIDCPolicyEnvironment(v)
 
 	for i, filename := range l.configFiles {
-		data, err := os.ReadFile(filename)
+		data, err := os.ReadFile(filename) //nolint:gosec // the config files the server loaded at startup
 		if err != nil {
 			return OIDCPolicy{}, fmt.Errorf("read OIDC policy config %q: %w", filename, err)
 		}
@@ -88,7 +88,7 @@ func (l *OIDCPolicyLoader) Load() (OIDCPolicy, error) {
 			return OIDCPolicy{}, err
 		}
 	} else {
-		roleMapping.ProjectMappings, roleMapping.DefaultProjectAccess = nil, ""
+		roleMapping.ProjectMappings, roleMapping.DefaultProjectAccess, roleMapping.DefaultAccessFromWorkspaceKey = nil, "", false
 	}
 
 	policy := cfg.Server.Auth.OIDC.Policy()

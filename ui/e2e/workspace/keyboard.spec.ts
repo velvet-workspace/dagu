@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { APIRequestContext, Locator, Page } from '@playwright/test';
@@ -113,13 +113,8 @@ async function openStepLogWithL(page: Page): Promise<void> {
   await expect(page).toHaveURL(/[?&]dock=log(&|$)/);
 }
 
-test.describe('workspace keyboard', () => {
-  // The node view needs the desktop layout.
-  test.skip(
-    ({ viewport }) => (viewport?.width ?? 0) < 1024,
-    'desktop layout only'
-  );
-
+// The node view needs the desktop layout.
+test.describe('workspace keyboard', { tag: '@desktop' }, () => {
   test('runs a step and reads its log without the mouse', async ({
     page,
     request,

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -149,7 +149,7 @@ func (a *API) ValidateDAGProfileUpdate(ctx context.Context, fileName, profileNam
 	if a.dagSettingsStore == nil {
 		return "", dagSettingsStoreUnavailable()
 	}
-	if err := a.requireManagerOrAbove(ctx); err != nil {
+	if err := a.requireManagerInScope(ctx); err != nil {
 		return "", err
 	}
 	if _, err := a.getDAGForSettings(ctx, fileName); err != nil {

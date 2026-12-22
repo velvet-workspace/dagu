@@ -1,10 +1,16 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NodeStatus } from '@/api/v1/schema';
+import {
+  ConnectionProviderName,
+  ConnectionStatus,
+  DAGType,
+  NodeStatus,
+} from '@/api/v1/schema';
+import { connectionHint } from '@/features/dags/components/dag-editor/__tests__/connectionHint';
 import { UserPreferencesProvider } from '@/contexts/UserPreference';
 import { parseDagDoc } from '../doc/parse';
 import { realSchema } from '../inspector/__tests__/realSchema';
@@ -52,6 +58,11 @@ vi.mock('@/hooks/useDAGRunSSE', () => ({
 }));
 vi.mock('@/contexts/AuthContext', () => ({
   useCanExecuteForWorkspace: () => true,
+  useIsAdmin: () => false,
+}));
+vi.mock('@/pages/connections/shared', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  useConnectionAccess: () => ({ canTest: true, canManage: true }),
 }));
 vi.mock('@/contexts/RemoteNodeContext', () => ({
   useRemoteNode: () => 'local',
@@ -300,6 +311,46 @@ describe.skipIf(realSchema === null)('VisualEditor', () => {
     expect(state.text).not.toContain('depends');
   });
 
+  // A file without a `type` key has the type of the base config, which only
+  // the DAG that the server built shows.
+  describe('a type from the base config', () => {
+    const steps =
+      'steps:\n  - name: a\n    run: echo a\n  - name: b\n    run: echo b\n';
+    const chainBase = {
+      issues: [],
+      dag: { name: 'example', type: DAGType.chain },
+    };
+    const edgeIds = () =>
+      [...document.querySelectorAll('[data-flow-edge]')].map((edge) =>
+        edge.getAttribute('data-flow-edge')
+      );
+
+    it('draws the order of the chain', () => {
+      renderEditor({ initial: steps, validation: chainBase });
+
+      expect(edgeIds()).toEqual(['order:steps[0]->steps[1]']);
+    });
+
+    it('adds a step with no depends', () => {
+      renderEditor({ initial: steps, validation: chainBase });
+
+      fireEvent.keyDown(screen.getByTestId('ve-canvas'), { key: 'n' });
+      const search = paletteSearch();
+      fireEvent.change(search, { target: { value: 'http.request' } });
+      fireEvent.keyDown(search, { key: 'Enter' });
+
+      expect(state.text).toContain('- name: http_request');
+      expect(state.text).not.toContain('depends');
+    });
+
+    // The details of the server can lag a `type` key that was just typed.
+    it('follows the type that the file sets', () => {
+      renderEditor({ initial: `type: graph\n${steps}`, validation: chainBase });
+
+      expect(edgeIds()).toEqual([]);
+    });
+  });
+
   // The flow of the definition of done: add a step after a selected step,
   // then set its URL in the inspector. Only the new lines change.
   it('adds a step after the selected step and sets its URL', () => {
@@ -517,10 +568,114 @@ describe.skipIf(realSchema === null)('VisualEditor', () => {
     });
     openForm('ve-canvas-node-steps[0]');
     const inspector = within(screen.getByTestId('ve-inspector'));
-    fireEvent.focus(inspector.getByRole('combobox', { name: 'provider' }));
+    fireEvent.focus(inspector.getByRole('combobox', { name: 'Agent CLI' }));
     expect(
       inspector.getByRole('option', { name: 'team-agent' })
     ).toBeInTheDocument();
+  });
+
+  it('offers the connections that the host gives in a connection field', () => {
+    vi.useFakeTimers();
+    try {
+      renderEditorWithBar({
+        initial: `steps:
+  - name: fetch
+    action: http.request
+    with:
+      method: GET
+      url: https://api.github.com/user
+`,
+        connections: {
+          state: 'ready',
+          workspace: 'global',
+          list: [
+            connectionHint({
+              name: 'github',
+              provider: ConnectionProviderName.oauth2,
+              status: ConnectionStatus.connected,
+              tools: { state: 'none' },
+            }),
+            connectionHint({
+              name: 'tracker',
+              provider: ConnectionProviderName.mcp,
+              status: ConnectionStatus.connected,
+              tools: { state: 'unread' },
+            }),
+          ],
+          refresh: vi.fn(),
+          readTools: vi.fn(),
+        },
+      });
+      openForm('ve-canvas-node-steps[0]');
+      const inspector = within(screen.getByTestId('ve-inspector'));
+      fireEvent.click(inspector.getByRole('button', { name: /^connection/ }));
+      const options = inspector.getAllByRole('option');
+      expect(options.map((option) => option.textContent)).toEqual([
+        'githubOAuth2Connected',
+      ]);
+
+      fireEvent.click(options[0]!);
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      expect(state.text).toContain('      connection: github\n');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  // An undo under the wizard could remove the step whose field opened it,
+  // and the wizard with it.
+  it('keeps the draft and the wizard on an undo in the wizard', () => {
+    vi.useFakeTimers();
+    try {
+      renderEditorWithBar({
+        initial: `steps:
+  - name: fetch
+    action: http.request
+    with:
+      method: GET
+      url: https://api.github.com/user
+`,
+        connections: {
+          state: 'ready',
+          workspace: 'global',
+          list: [
+            connectionHint({
+              name: 'github',
+              provider: ConnectionProviderName.oauth2,
+              status: ConnectionStatus.connected,
+              tools: { state: 'none' },
+            }),
+          ],
+          refresh: vi.fn(),
+          readTools: vi.fn(),
+        },
+      });
+      openForm('ve-canvas-node-steps[0]');
+      const inspector = within(screen.getByTestId('ve-inspector'));
+      const trigger = () =>
+        inspector.getByRole('button', { name: /^connection/ });
+      fireEvent.click(trigger());
+      fireEvent.click(inspector.getByRole('option', { name: /^github/ }));
+      act(() => {
+        vi.advanceTimersByTime(1000);
+      });
+      const draft = state.text;
+      expect(draft).toContain('      connection: github\n');
+
+      fireEvent.click(trigger());
+      fireEvent.click(
+        inspector.getByRole('button', { name: 'New connection' })
+      );
+      const wizard = screen.getByRole('dialog', { name: 'New connection' });
+      fireEvent.keyDown(wizard, { key: 'z', metaKey: true });
+
+      expect(state.text).toBe(draft);
+      expect(wizard).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('inserts an upstream output into the focused field', () => {
@@ -616,6 +771,41 @@ describe.skipIf(realSchema === null)('VisualEditor', () => {
     )[0]!;
     fireEvent.keyDown(field, { key: 'z', ctrlKey: true });
     expect(state.text).toBe(edited);
+  });
+
+  // A dialog of the editor is portaled over the page, but React passes its
+  // keys up to the editor: the dialog keeps undo and redo for itself.
+  it('leaves undo and redo to an open dialog', async () => {
+    renderEditor({ initial: yamlArraySteps });
+    const canvas = screen.getByTestId('ve-canvas');
+    for (let added = 0; added < 2; added++) {
+      fireEvent.keyDown(canvas, { key: 'n' });
+      fireEvent.keyDown(paletteSearch(), { key: 'Enter' });
+      // The edits of one task are one undo step.
+      await act(async () => undefined);
+    }
+    // One edit to undo and one to redo.
+    fireEvent.keyDown(canvas, { key: 'z', ctrlKey: true });
+    const draft = state.text;
+
+    const node = screen
+      .getByTestId('ve-canvas-node-steps[1]')
+      .closest<HTMLElement>('[data-flow-node]')!;
+    fireEvent.pointerEnter(node);
+    fireEvent.click(within(node).getByLabelText('Run step'));
+    const dialog = screen.getByRole('dialog');
+    const cancel = within(dialog).getByRole('button', { name: 'Cancel' });
+    for (const target of [cancel, dialog]) {
+      fireEvent.keyDown(target, { key: 'z', metaKey: true });
+      fireEvent.keyDown(target, { key: 'Z', ctrlKey: true, shiftKey: true });
+      fireEvent.keyDown(target, { key: 'y', ctrlKey: true });
+    }
+    expect(state.text).toBe(draft);
+    expect(dialog).toBeInTheDocument();
+
+    fireEvent.click(cancel);
+    fireEvent.keyDown(canvas, { key: 'z', ctrlKey: true });
+    expect(state.text).not.toBe(draft);
   });
 
   it('shows no edit controls to a reader', () => {

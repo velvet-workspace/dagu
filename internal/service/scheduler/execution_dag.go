@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package scheduler
@@ -20,10 +20,12 @@ func rehydrateExecutionDAG(
 	params any,
 	baseConfig string,
 	workspaceBaseConfigDir string,
+	dagsDir string,
 ) (*ir.DAG, error) {
 	fresh, err := spec.ResolveRuntimeParams(ctx, dag, params, spec.ResolveRuntimeParamsOptions{
 		BaseConfig:             baseConfig,
 		WorkspaceBaseConfigDir: workspaceBaseConfigDir,
+		DAGsDir:                dagsDir,
 		DeferEvals:             true,
 	})
 	if err != nil {

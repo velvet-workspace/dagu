@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package project
@@ -49,4 +49,17 @@ func ValidateDisplayName(displayName string) error {
 		return fmt.Errorf("%w: %d characters, more than %d", ErrInvalidDisplayName, n, maxDisplayNameLength)
 	}
 	return nil
+}
+
+// CompareNames orders the default project first, then the others by name.
+func CompareNames(a, b string) int {
+	aDefault, bDefault := a == DefaultName, b == DefaultName
+	switch {
+	case aDefault == bDefault:
+		return strings.Compare(a, b)
+	case aDefault:
+		return -1
+	default:
+		return 1
+	}
 }

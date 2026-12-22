@@ -1,7 +1,8 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
+  act,
   fireEvent,
   render,
   screen,
@@ -9,7 +10,7 @@ import {
   within,
 } from '@testing-library/react';
 import dayjs from 'dayjs';
-import userEvent from '@testing-library/user-event';
+import userEvent from '@/test/userEvent';
 import React from 'react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -65,6 +66,7 @@ vi.mock('@/contexts/SearchStateContext', () => ({
 
 vi.mock('@/contexts/AuthContext', () => ({
   useCanWriteForWorkspace: () => true,
+  useCanManageViews: () => true,
 }));
 
 vi.mock('@/hooks/useViews', () => ({
@@ -202,17 +204,17 @@ beforeEach(() => {
     refresh: vi.fn(),
     loadMore: vi.fn(),
   });
-  Object.defineProperty(window, 'matchMedia', {
-    writable: true,
-    value: vi.fn().mockImplementation((query: string) => ({
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn().mockImplementation((query: string) => ({
       matches: false,
       media: query,
       onchange: null,
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
       dispatchEvent: vi.fn(),
-    })),
-  });
+    }))
+  );
 });
 
 function makeRunView(overrides: Partial<View> = {}): View {
@@ -545,11 +547,12 @@ describe('DAGRuns page', () => {
     fireEvent.focus(input);
     expect(screen.queryByRole('listbox')).not.toBeInTheDocument();
 
-    // Suggestions arrive from /dags once the debounced input is set
+    // Suggestions arrive from /dags once the input rests for 300 ms.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     fireEvent.change(input, { target: { value: 'a' } });
-    await waitFor(() => {
-      expect(screen.getByRole('option', { name: 'deploy-api' })).toBeVisible();
-    });
+    act(() => vi.advanceTimersByTime(300));
+    vi.useRealTimers();
+    expect(screen.getByRole('option', { name: 'deploy-api' })).toBeVisible();
     expect(
       screen.getByRole('option', { name: 'nightly-backup' })
     ).toBeVisible();

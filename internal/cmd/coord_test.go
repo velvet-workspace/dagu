@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmd"
+	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/test"
 	"github.com/dagucloud/dagu/v2/internal/test/peercert"
 	"github.com/stretchr/testify/assert"
@@ -17,12 +18,18 @@ import (
 )
 
 func TestCoordinatorCommand(t *testing.T) {
+	t.Parallel()
+
 	t.Run("CoordinatorCommandHasHealthPortFlag", func(t *testing.T) {
+		t.Parallel()
+
 		cli := cmd.CmdCoordinator()
 		require.NotNil(t, cli.Flags().Lookup("coordinator.health-port"))
 	})
 
 	t.Run("StartCoordinator", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		cancelWhenLogContains(t, th, "Coordinator initialization")
 		port := findPort(t)
@@ -33,6 +40,8 @@ func TestCoordinatorCommand(t *testing.T) {
 	})
 
 	t.Run("StartCoordinatorWithHost", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		cancelWhenLogContains(t, th, "Coordinator initialization")
 		port := findPort(t)
@@ -43,6 +52,8 @@ func TestCoordinatorCommand(t *testing.T) {
 	})
 
 	t.Run("StartCoordinatorWithConfig", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		cancelWhenLogContains(t, th, "Coordinator initialization")
 		th.RunCommand(t, cmd.CmdCoordinator(), test.CmdTest{
@@ -52,6 +63,8 @@ func TestCoordinatorCommand(t *testing.T) {
 	})
 
 	t.Run("StartCoordinatorWithTLS", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		cancelWhenLogContains(t, th, "Coordinator initialization")
 		port := findPort(t)
@@ -67,6 +80,8 @@ func TestCoordinatorCommand(t *testing.T) {
 	})
 
 	t.Run("StartCoordinatorWithMutualTLS", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		cancelWhenLogContains(t, th, "Coordinator initialization")
 		port := findPort(t)
@@ -83,6 +98,8 @@ func TestCoordinatorCommand(t *testing.T) {
 	})
 
 	t.Run("StartCoordinatorWithAdvertiseAddress", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		cancelWhenLogContains(t, th, "Coordinator initialization")
 		port := findPort(t)
@@ -100,7 +117,9 @@ func TestCoordinatorCommand(t *testing.T) {
 	// While connections are off, the coordinator opens no connection store,
 	// so it creates none of the store's directories.
 	t.Run("NoConnectionStoreWhileOff", func(t *testing.T) {
-		th := test.SetupCommand(t)
+		t.Parallel()
+
+		th := test.SetupCommand(t, test.WithConfigMutator(func(c *config.Config) { c.ConnectionsEnabled = false }))
 		cancelWhenLogContains(t, th, "Starting to serve on coordinator service")
 		port := findPort(t)
 		th.RunCommand(t, cmd.CmdCoordinator(), test.CmdTest{
@@ -116,9 +135,13 @@ func TestCoordinatorCommand(t *testing.T) {
 // The coordinator checks its own certificates at start: a key that does not
 // match fails, and a certificate clients would soon fail to verify warns.
 func TestCoordinatorOwnCertificate(t *testing.T) {
+	t.Parallel()
+
 	const certName = "coordinator.test"
 
 	t.Run("KeyMismatch", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		dir := t.TempDir()
 		certFile, _ := peercert.Write(t, dir, peercert.Options{Name: "server"})
@@ -129,6 +152,8 @@ func TestCoordinatorOwnCertificate(t *testing.T) {
 	})
 
 	t.Run("Warnings", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		certFile, keyFile := peercert.Write(t, t.TempDir(), peercert.Options{
 			Name:     "server",
@@ -146,6 +171,8 @@ func TestCoordinatorOwnCertificate(t *testing.T) {
 	})
 
 	t.Run("Expired", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		certFile, keyFile := peercert.Write(t, t.TempDir(), peercert.Options{
 			Name:     "server",
@@ -160,6 +187,8 @@ func TestCoordinatorOwnCertificate(t *testing.T) {
 	})
 
 	t.Run("Valid", func(t *testing.T) {
+		t.Parallel()
+
 		th := test.SetupCommand(t)
 		certFile, keyFile := peercert.Write(t, t.TempDir(), peercert.Options{Name: "server", DNSNames: []string{certName}})
 		cancelWhenLogContains(t, th, coordinatorServing)

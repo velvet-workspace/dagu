@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package config
@@ -55,7 +55,9 @@ func (m CacheMode) Limits() CacheLimits {
 			Webhook:         CacheEntryLimits{Limit: 1000, TTL: 15 * time.Minute},
 			EventStoreBytes: eventStoreCacheHighBytes,
 		}
-	default: // CacheModeNormal or any invalid value defaults to normal
+	case CacheModeNormal:
+		fallthrough
+	default: // An invalid mode uses the normal limits.
 		return CacheLimits{
 			DAG:             CacheEntryLimits{Limit: 1000, TTL: 12 * time.Hour},
 			DAGRun:          CacheEntryLimits{Limit: 2000, TTL: time.Hour},

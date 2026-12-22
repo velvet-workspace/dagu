@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package computer
@@ -196,7 +196,7 @@ func (f pinnedField) validate() error {
 	if f.Container != nil {
 		return f.Container.Validate()
 	}
-	return f.Selector.Validate()
+	return f.Selector.Validate() //nolint:staticcheck // f.Validate would read as this method calling itself.
 }
 
 // validSystem reports whether a pin's system key is one the engine knows.
@@ -303,9 +303,6 @@ func (s pinnedStep) recordedAction() (recordedAction, bool) {
 	return recordedAction{}, false
 }
 
-//go:fix inline
-func ptr[T any](v T) *T { return new(v) }
-
 // pinnedOutcome is how far an act's pinned steps got.
 type pinnedOutcome struct {
 	done bool
@@ -319,7 +316,10 @@ type pinnedOutcome struct {
 	// carried lists the steps that acted, element or not, for the model
 	// that takes over when one misses.
 	carried []recordedAction
-	reason  string
+	// unsure is the step the application did not say it ran, when the
+	// steps stopped on one; see replayOutcome.
+	unsure *recordedAction
+	reason string
 }
 
 // replayPinned runs an act's pinned steps in order through the same element
@@ -363,7 +363,7 @@ func (r *run) replayPinned(ctx context.Context, index int, steps []pinnedStep, d
 			return result, err
 		}
 		if reason != "" {
-			result.reason, result.carried = reason, outcome.carried
+			result.reason, result.carried, result.unsure = reason, outcome.carried, outcome.unsure
 			keepRan()
 			return result, nil
 		}

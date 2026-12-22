@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -80,6 +80,7 @@ func itemFiles(item openapiv1.ArtifactListItem) []string {
 }
 
 func TestListArtifacts(t *testing.T) {
+	t.Parallel()
 	t.Run("NewestRunFirstWithNestedFiles", func(t *testing.T) {
 		a := newArtifactListAPI(t, "run-1", "run-2")
 

@@ -1,5 +1,5 @@
 import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import userEvent from '@/test/userEvent';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { UpdateBanner } from '@/components/UpdateBanner';
 import { ConfigContext, type Config } from '@/contexts/ConfigContext';
@@ -75,6 +75,43 @@ describe('UpdateBanner', () => {
     ).toBeInTheDocument();
   });
 
+  // An install-owner marker leaves updates to its owner, whose instruction
+  // takes the place of a command.
+  it.each([
+    ['desktop', 'Update from Dagu Desktop'],
+    ['managed-copy', 'Update from Dagu Desktop'],
+    ['apt', 'Update with apt'],
+    ['dnf', 'Update with dnf'],
+  ] as const)('tells a %s install how to update', (method, instruction) => {
+    renderBanner({ installMethod: method, upgradeCommand: '' });
+
+    expect(screen.getByText(new RegExp(instruction))).toBeInTheDocument();
+    expect(
+      screen.queryByRole('button', { name: 'Copy command' })
+    ).not.toBeInTheDocument();
+  });
+
+  // In the Dagu Desktop window, a button has the app update itself.
+  it('updates Dagu Desktop from its window', async () => {
+    const updateApp = vi.fn(() => Promise.resolve());
+    window.daguDesktop = {
+      openEventSource: vi.fn(),
+      openWebSocket: vi.fn(),
+      updateApp,
+    } as unknown as NonNullable<typeof window.daguDesktop>;
+    try {
+      renderBanner({ installMethod: 'desktop', upgradeCommand: '' });
+
+      await userEvent.click(screen.getByRole('button', { name: 'Update now' }));
+      expect(updateApp).toHaveBeenCalledOnce();
+      expect(
+        screen.queryByText(/Update from Dagu Desktop/)
+      ).not.toBeInTheDocument();
+    } finally {
+      delete window.daguDesktop;
+    }
+  });
+
   it('renders nothing when Dagu is up to date', () => {
     const { container } = renderBanner({ updateAvailable: false });
 
@@ -97,6 +134,18 @@ describe('UpdateBanner', () => {
       renderBanner({ upgradeCommand: 'brew upgrade dagu' });
       expect(screen.getByText(/v2\.0\.0 → v2\.1\.0/)).toBeInTheDocument();
       expect(screen.queryByText('brew upgrade dagu')).not.toBeInTheDocument();
+    } finally {
+      window.innerWidth = width;
+    }
+  });
+
+  // The owner's instruction needs no terminal.
+  it("keeps the owner's instruction on a phone", () => {
+    const width = window.innerWidth;
+    window.innerWidth = 390;
+    try {
+      renderBanner({ installMethod: 'apt', upgradeCommand: '' });
+      expect(screen.getByText(/Update with apt/)).toBeInTheDocument();
     } finally {
       window.innerWidth = width;
     }

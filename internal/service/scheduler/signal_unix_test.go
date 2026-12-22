@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //go:build !windows
@@ -32,6 +32,8 @@ func (e shutdownSignalCause) As(target any) bool {
 }
 
 func TestWaitForTickCancellation(t *testing.T) {
+	t.Parallel()
+
 	for _, signalReceived := range []bool{false, true} {
 		name := "LockLoss"
 		if signalReceived {

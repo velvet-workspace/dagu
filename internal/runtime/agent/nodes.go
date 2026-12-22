@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package agent
@@ -219,7 +219,7 @@ func (b *nodeBinding) credentialRefs() []secretref.Ref {
 }
 
 // sshConfig returns the connection to the node, through its bastion.
-func (b *nodeBinding) sshConfig(trusted sshconn.TrustedHostKeys) (sshconn.Config, error) {
+func (b *nodeBinding) sshConfig(trusted sshconn.TrustedHostKeys) sshconn.Config {
 	return sshconn.NodeConfig(b.node, b.bastion, trusted)
 }
 

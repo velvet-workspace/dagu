@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //go:build linux || darwin
@@ -24,7 +24,8 @@ func openFiles(t *testing.T) int {
 
 // The scheduler keeps a run history open for each service DAG, so a run
 // history holds no file open between two calls: after an open that repairs
-// the store, after runs that write every tier, and after a flush.
+// the store, after runs that write every tier, and after a flush. The
+// descriptors are counted for the whole process, so the test runs alone.
 func TestRunHistoryHoldsNoOpenFile(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()

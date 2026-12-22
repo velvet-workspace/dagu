@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package registry
@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	cmnvalue "github.com/dagucloud/dagu/v2/internal/cmn/value"
+	"github.com/dagucloud/dagu/v2/internal/connection"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 )
 
@@ -65,9 +66,14 @@ type ExecutorCapabilities struct {
 	// operation of the executor publishes any.
 	ActionPublishesOutputs func(step ir.Step) bool
 	// Connection returns the name of the connection whose token the step
-	// sends, or "" when it uses none. Dagu gets the token before the step's
-	// output is set up, so that the step's logs and outputs mask it.
-	Connection func(step ir.Step) string
+	// of dag sends, or "" when it uses none or names it only through a
+	// value known at run time. Dagu gets the token before the step's output
+	// is set up, so that the step's logs and outputs mask it. dag may be nil.
+	Connection func(dag *ir.DAG, step ir.Step) string
+	// AcceptsConnection reports whether the step takes a connection of
+	// provider. Dagu gets no token for a step whose connection it refuses,
+	// and the step reports the refusal. Nil takes every provider.
+	AcceptsConnection func(provider connection.Provider) bool
 }
 
 // executorCapabilitiesRegistry is a typed registry of executor capabilities.

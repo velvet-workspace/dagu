@@ -1,16 +1,16 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package agentloop
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"maps"
 	"slices"
 	"strings"
 
+	cmnvalue "github.com/dagucloud/dagu/v2/internal/cmn/value"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	llmpkg "github.com/dagucloud/dagu/v2/internal/llm"
 )
@@ -205,6 +205,14 @@ func (p *Planner) decision(call llmpkg.ToolCall) Decision {
 		return decision
 	}
 
+	// The model sets only the inputs that the tool offers. Another name could
+	// set a variable of the child run, such as PATH or LD_PRELOAD.
+	if name, ok := p.catalog.undeclaredArg(call.Function.Name, args); ok {
+		decision.Kind = DecideInvalid
+		decision.Problem = fmt.Sprintf("tool %q has no input %q", call.Function.Name, name)
+		return decision
+	}
+
 	decision.Kind = DecideRunStep
 	decision.Step = step
 	decision.Args = args
@@ -284,8 +292,8 @@ func decodeArgs(raw string) (map[string]any, error) {
 	if strings.TrimSpace(raw) == "" {
 		return map[string]any{}, nil
 	}
-	var args map[string]any
-	if err := json.Unmarshal([]byte(raw), &args); err != nil {
+	args, err := cmnvalue.DecodeJSONObject([]byte(raw))
+	if err != nil {
 		return nil, err
 	}
 	if args == nil {

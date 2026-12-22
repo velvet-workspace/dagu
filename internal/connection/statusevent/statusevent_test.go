@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package statusevent_test
@@ -26,7 +26,8 @@ import (
 )
 
 // Each status change records one event and one audit entry. An app's
-// event names every connection on the app.
+// event names every connection on the app, the notification connection
+// marked as such.
 func TestRecord(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -61,6 +62,7 @@ func TestRecord(t *testing.T) {
 	google, other := newApp("Google"), newApp("Other")
 	work := newConnection("ops", "work", google.ID)
 	newConnection(secret.GlobalWorkspace, "shared", google.ID)
+	newConnection("", connection.NotificationName, google.ID)
 	newConnection("ops", "unrelated", other.ID)
 
 	events, err := fileeventstore.New(filepath.Join(dir, "events"))
@@ -70,7 +72,7 @@ func TestRecord(t *testing.T) {
 	require.NoError(t, err)
 	recorder := statusevent.New(statusevent.Config{
 		Store:  func() (connection.Store, error) { return store, nil },
-		Events: eventService,
+		Events: func(string) *eventstore.Service { return eventService },
 		Audit:  func() (audit.Store, error) { return auditStore, nil },
 		Source: eventstore.Source{Service: eventstore.SourceServiceCLI, Instance: "test"},
 	})
@@ -88,8 +90,15 @@ func TestRecord(t *testing.T) {
 	recorded, _, err := eventService.ReadNotificationEvents(ctx, eventstore.DAGRunCursor{})
 	require.NoError(t, err)
 	require.Len(t, recorded, 2)
-	assert.Equal(t, eventstore.TypeConnectionNeedsAttention, recorded[0].Type)
-	appChange, err := eventstore.ConnectionChangeFromEvent(recorded[0])
+	// Events recorded within one tick of the clock, as on Windows, come back
+	// in either order, so each is found by its type.
+	byType := map[eventstore.EventType]*eventstore.Event{}
+	for _, event := range recorded {
+		byType[event.Type] = event
+	}
+	require.Contains(t, byType, eventstore.TypeConnectionNeedsAttention)
+	require.Contains(t, byType, eventstore.TypeConnectionRestored)
+	appChange, err := eventstore.ConnectionChangeFromEvent(byType[eventstore.TypeConnectionNeedsAttention])
 	require.NoError(t, err)
 	assert.Equal(t, google.ID, appChange.AppID)
 	assert.Equal(t, "Google", appChange.AppName)
@@ -98,10 +107,10 @@ func TestRecord(t *testing.T) {
 	assert.ElementsMatch(t, []eventstore.ConnectionName{
 		{Workspace: "ops", Name: "work"},
 		{Name: "shared"},
+		{Name: connection.NotificationName, Notification: true},
 	}, appChange.Connections)
 
-	assert.Equal(t, eventstore.TypeConnectionRestored, recorded[1].Type)
-	connChange, err := eventstore.ConnectionChangeFromEvent(recorded[1])
+	connChange, err := eventstore.ConnectionChangeFromEvent(byType[eventstore.TypeConnectionRestored])
 	require.NoError(t, err)
 	assert.Equal(t, []eventstore.ConnectionName{{Workspace: "ops", Name: "work"}}, connChange.Connections)
 	assert.Equal(t, "connected", connChange.Status)
@@ -135,7 +144,7 @@ func TestRecordWithoutStore(t *testing.T) {
 	require.NoError(t, err)
 	recorder := statusevent.New(statusevent.Config{
 		Store:  func() (connection.Store, error) { return nil, errors.New("store unavailable") },
-		Events: eventService,
+		Events: func(string) *eventstore.Service { return eventService },
 		Audit:  func() (audit.Store, error) { return auditStore, nil },
 	})
 
@@ -154,4 +163,53 @@ func TestRecordWithoutStore(t *testing.T) {
 	entries, err := auditStore.Query(ctx, audit.QueryFilter{Category: audit.CategoryConnection})
 	require.NoError(t, err)
 	assert.Len(t, entries.Entries, 1)
+}
+
+// A rejected model key records one connection.needs_attention event that
+// marks the key as rejected, so its message points to Rotate.
+func TestRecordKeyRejected(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	events, err := fileeventstore.New(filepath.Join(t.TempDir(), "events"))
+	require.NoError(t, err)
+	eventService := eventstore.New(events)
+	recorder := statusevent.New(statusevent.Config{Events: func(string) *eventstore.Service { return eventService }})
+
+	recorder.Record(ctx, broker.StatusChange{
+		Connection: connection.Key{Workspace: "ops", Name: "anthropic-main"}, ConnectionID: "conn-1",
+		ConnectionFrom: connection.TokenStatusConnected, ConnectionTo: connection.TokenStatusNeedsReconnect,
+		Reason: "the provider rejected the key (401)", KeyRejected: true,
+	})
+
+	recorded, _, err := eventService.ReadNotificationEvents(ctx, eventstore.DAGRunCursor{})
+	require.NoError(t, err)
+	require.Len(t, recorded, 1)
+	assert.Equal(t, eventstore.TypeConnectionNeedsAttention, recorded[0].Type)
+	change, err := eventstore.ConnectionChangeFromEvent(recorded[0])
+	require.NoError(t, err)
+	assert.Equal(t, &eventstore.ConnectionChange{
+		Connections: []eventstore.ConnectionName{{Workspace: "ops", Name: "anthropic-main"}},
+		Status:      "needs_reconnect", Reason: "the provider rejected the key (401)", KeyRejected: true,
+	}, change)
+}
+
+// A connect that ends a rejection through a rotation's pending status
+// records one connection.restored event.
+func TestRecordRestored(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	events, err := fileeventstore.New(filepath.Join(t.TempDir(), "events"))
+	require.NoError(t, err)
+	eventService := eventstore.New(events)
+	recorder := statusevent.New(statusevent.Config{Events: func(string) *eventstore.Service { return eventService }})
+
+	recorder.Record(ctx, broker.StatusChange{
+		Connection: connection.Key{Workspace: "ops", Name: "docs"}, ConnectionID: "conn-1",
+		ConnectionFrom: connection.TokenStatusPending, ConnectionTo: connection.TokenStatusConnected, Restored: true,
+	})
+
+	recorded, _, err := eventService.ReadNotificationEvents(ctx, eventstore.DAGRunCursor{})
+	require.NoError(t, err)
+	require.Len(t, recorded, 1)
+	assert.Equal(t, eventstore.TypeConnectionRestored, recorded[0].Type)
 }

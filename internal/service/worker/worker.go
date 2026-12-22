@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package worker
@@ -9,11 +9,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"math"
 	"os"
 	"runtime"
-	"slices"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -34,6 +32,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/service/healthcheck"
 	"github.com/dagucloud/dagu/v2/internal/service/resource"
 	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
+	"github.com/dagucloud/dagu/v2/internal/spec"
 	coordinatorv1 "github.com/dagucloud/dagu/v2/proto/coordinator/v1"
 )
 
@@ -119,6 +118,12 @@ var errWorkerRemoved = errors.New("this worker was removed from the coordinator"
 const (
 	ownerRunHeartbeatCallTimeout = 10 * time.Second
 	ownerHeartbeatTimeout        = dagrun.DefaultStaleLeaseThreshold
+)
+
+// Reasons a worker cancels a running task.
+const (
+	cancelByCoordinator  = "coordinator directive"
+	cancelByOwnerTimeout = "owner coordinator unreachable"
 )
 
 // Machine samples the resources of the machine a worker runs on, or of its
@@ -216,6 +221,13 @@ func NewWorker(
 	return w
 }
 
+// projectsEnabled reports whether the worker has projects on. Such a worker
+// runs the tasks of every project, and takes tasks only from coordinators
+// that serve every project.
+func (w *Worker) projectsEnabled() bool {
+	return w.cfg != nil && w.cfg.ProjectsEnabled
+}
+
 // Start begins the worker's operation, launching multiple polling goroutines.
 func (w *Worker) Start(ctx context.Context) (err error) {
 	if w.labelErr != nil {
@@ -233,6 +245,11 @@ func (w *Worker) Start(ctx context.Context) (err error) {
 	// This context is cancelled when either the parent context is done OR Stop() is called
 	internalCtx, cancel := context.WithCancel(ctx)
 	internalCtx = opencodehost.WithHost(internalCtx, w.openCodeHost)
+	if w.cfg != nil {
+		// Each run executes with the configuration of the worker, also when
+		// the caller's context carries none, as an embedded worker's.
+		internalCtx = config.WithConfig(internalCtx, w.cfg)
+	}
 	w.stopCancel = cancel
 	w.stopDone = make(chan struct{})
 	// Stop() ends polling first so that running tasks can finish before
@@ -306,6 +323,7 @@ func (w *Worker) Start(ctx context.Context) (err error) {
 			}
 			poller := NewPoller(w.id, w.coordinatorCli, wrappedHandler, pollerIndex, w.labels)
 			poller.removal = w.removal
+			poller.projects = w.projectsEnabled()
 			poller.Run(pollCtx)
 		}(i)
 	}
@@ -347,29 +365,12 @@ func (w *Worker) Start(ctx context.Context) (err error) {
 }
 
 // workerLabels applies the label rules to the configured labels and adds the
-// built-in platform labels. Keys and values are lowercased and a label with no
-// value is kept. The error names every label that breaks the rules.
+// built-in platform labels. The error names every label that breaks the
+// rules.
 func workerLabels(configured map[string]string) (map[string]string, error) {
-	labels := make(map[string]string, len(configured)+2)
-	var errs []error
-	for _, key := range slices.Sorted(maps.Keys(configured)) {
-		// Validate the label as configured, so a key holding "=" fails instead
-		// of being reparsed as key=value.
-		configuredLabel := ir.Label{Key: key, Value: configured[key]}
-		text := configuredLabel.String()
-		if err := ir.ValidateLabel(configuredLabel); err != nil {
-			errs = append(errs, fmt.Errorf("worker label %q: %w", text, err))
-			continue
-		}
-		label := ir.ParseLabel(text)
-		if _, ok := labels[label.Key]; ok {
-			errs = append(errs, fmt.Errorf("worker label %q: key %q is set more than once", text, label.Key))
-			continue
-		}
-		labels[label.Key] = label.Value
-	}
-	if len(errs) > 0 {
-		return nil, errors.Join(errs...)
+	labels, err := ir.WorkerLabels(configured)
+	if err != nil {
+		return nil, err
 	}
 	for _, platform := range []struct {
 		key   string
@@ -434,7 +435,7 @@ func (w *Worker) cleanupAgentSessions(ctx context.Context) {
 		}
 		completeCtx, completeCancel := context.WithTimeout(ctx, 15*time.Second)
 		_, completeErr := client.CompleteAgentSessionCleanupTo(completeCtx, owner, &coordinatorv1.CompleteAgentSessionCleanupRequest{
-			WorkerId: w.id, JobId: resp.JobId, ClaimToken: resp.ClaimToken, Error: message,
+			WorkerId: w.id, JobId: resp.JobId, ClaimToken: resp.ClaimToken, Error: message, Project: resp.Project,
 		})
 		completeCancel()
 		if completeErr != nil {
@@ -805,6 +806,7 @@ func (t *trackingHandler) Handle(ctx context.Context, task *coordinatorv1.Task) 
 		ParentDagRunName: task.ParentDagRunName,
 		ParentDagRunId:   task.ParentDagRunId,
 		AttemptKey:       attemptKey,
+		Project:          task.GetProject(),
 	}
 
 	if task.AttemptKey != "" && owner.Host != "" {
@@ -1020,7 +1022,7 @@ func (w *Worker) sendOwnerRunHeartbeats(ctx context.Context) {
 
 		w.markOwnerHeartbeatSuccess(group.tasks, time.Now().UTC())
 		if resp != nil && len(resp.CancelledRuns) > 0 {
-			w.processCancellations(ctx, resp.CancelledRuns)
+			w.processCancellations(ctx, resp.CancelledRuns, cancelByCoordinator)
 		}
 	}
 }
@@ -1059,7 +1061,7 @@ func (w *Worker) cancelTasksForOwnerTimeout(ctx context.Context, owner servicere
 		timedOut = append(timedOut, &coordinatorv1.CancelledRun{AttemptKey: task.AttemptKey})
 	}
 	if len(timedOut) > 0 {
-		w.processCancellations(ctx, timedOut)
+		w.processCancellations(ctx, timedOut, cancelByOwnerTimeout)
 	}
 }
 
@@ -1093,8 +1095,10 @@ func (w *Worker) sendHeartbeat(ctx context.Context) error {
 		Version: config.Version,
 		// The remote task handler asks the coordinator for connection
 		// tokens, so the worker may run a DAG that declares connections.
-		ConnectionTokens: true,
-		Environment:      coordinator.ProcessEnvironment(),
+		ConnectionTokens:    true,
+		ConnectionConsumers: spec.SupportedConnectionConsumers(),
+		Environment:         coordinator.ProcessEnvironment(),
+		Projects:            w.projectsEnabled(),
 	}
 
 	resp, err := w.coordinatorCli.Heartbeat(ctx, req)
@@ -1104,7 +1108,7 @@ func (w *Worker) sendHeartbeat(ctx context.Context) error {
 
 	// Process cancellation directives from the coordinator
 	if resp != nil && len(resp.CancelledRuns) > 0 {
-		w.processCancellations(ctx, resp.CancelledRuns)
+		w.processCancellations(ctx, resp.CancelledRuns, cancelByCoordinator)
 	}
 
 	return nil
@@ -1198,16 +1202,17 @@ func (w *Worker) signalRunningTasks(sig os.Signal) {
 	}
 }
 
-// processCancellations cancels tasks that the coordinator has marked for cancellation
-func (w *Worker) processCancellations(ctx context.Context, cancelledRuns []*coordinatorv1.CancelledRun) {
+// processCancellations cancels the listed tasks for reason.
+func (w *Worker) processCancellations(ctx context.Context, cancelledRuns []*coordinatorv1.CancelledRun, reason string) {
 	w.pollersMu.Lock()
 	defer w.pollersMu.Unlock()
 
 	for _, run := range cancelledRuns {
 		if cancelFunc, exists := w.cancelFuncs[run.AttemptKey]; exists {
-			logger.Info(ctx, "Cancelling task per coordinator directive",
+			logger.Info(ctx, "Cancelling task",
 				tag.WorkerID(w.id),
-				tag.AttemptKey(run.AttemptKey))
+				tag.AttemptKey(run.AttemptKey),
+				tag.Reason(reason))
 			cancelFunc()
 		}
 	}

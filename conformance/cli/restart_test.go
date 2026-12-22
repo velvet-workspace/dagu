@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cli_test
@@ -41,6 +41,6 @@ func TestRestartReplacesRun(t *testing.T) {
 	// Finalizing the aborted original attempt is asynchronous with the
 	// process actually exiting, so poll for its terminal status rather than
 	// checking once immediately after the process exits.
-	waitForStatus(t, dagu, env, originalRunID, "restartable.yaml", "Aborted")
-	waitForStatus(t, dagu, env, match[1], "restartable.yaml", "Succeeded")
+	dagu.WaitForStatus(env, originalRunID, "restartable.yaml", "Aborted")
+	dagu.WaitForStatus(env, match[1], "restartable.yaml", "Succeeded")
 }

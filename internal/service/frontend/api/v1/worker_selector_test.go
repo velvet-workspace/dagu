@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -35,6 +35,7 @@ func snapshotDAGOf(t *testing.T, server test.Server, name, runID string) *ir.DAG
 // paths are covered by the internal tests, since a selector dispatches to
 // the coordinator the test server has no running instance of.
 func TestWorkerSelectorFromSpec(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t)
 
 	spec := `

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { Request } from '@playwright/test';
@@ -57,14 +57,9 @@ function toSeen(request: Request): SeenRequest | null {
   };
 }
 
-test.describe('workspace remote node scope', () => {
-  // The sidebar node selector, the run list and the Workflow panel need the
-  // desktop layout.
-  test.skip(
-    ({ viewport }) => (viewport?.width ?? 0) < 768,
-    'desktop layout only'
-  );
-
+// The sidebar node selector, the run list and the Workflow panel need the
+// desktop layout.
+test.describe('workspace remote node scope', { tag: '@desktop' }, () => {
   test('keeps remoteNode on every workflow request of a remote DAG', async ({
     page,
     request,

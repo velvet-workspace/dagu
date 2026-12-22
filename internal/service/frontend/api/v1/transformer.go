@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -98,7 +98,17 @@ func toDAG(dag *ir.DAG) api.DAG {
 
 		RestartPolicy:  toRestartPolicy(dag),
 		RestartWaitSec: toRestartWaitSec(dag),
+		Disabled:       toDisabled(dag),
 	}
+}
+
+// toDisabled returns true for a DAG that sets disabled: true, and nil for any
+// other DAG so a listing sends the field only for a disabled one.
+func toDisabled(dag *ir.DAG) *bool {
+	if !dag.Disabled {
+		return nil
+	}
+	return ptrOf(true)
 }
 
 // toRestartPolicy returns the restart policy of a service DAG, and nil for any
@@ -630,7 +640,7 @@ func hasArtifactEntries(archiveDir string) bool {
 		return false
 	}
 
-	info, err := os.Stat(archiveDir)
+	info, err := os.Stat(archiveDir) // #nosec G703 -- callers pass the archive directory stored with a run.
 	if err != nil || !info.IsDir() {
 		return false
 	}
@@ -707,6 +717,21 @@ func toNode(node *ir.Node) api.Node {
 			Failure: ptrOf(api.NodeConnectionFailure(conn.Failure)),
 		}
 	}
+	result.ConnectionCause = ptrOf(node.ConnectionCause)
+	if len(node.MCPConnections) > 0 {
+		conns := make([]api.NodeMCPConnection, len(node.MCPConnections))
+		for i, conn := range node.MCPConnections {
+			conns[i] = api.NodeMCPConnection{
+				Name:        conn.Name,
+				Account:     ptrOf(conn.Account),
+				LastOutcome: ptrOf(conn.LastOutcome),
+				Failure:     ptrOf(api.NodeMCPConnectionFailure(conn.Failure)),
+			}
+		}
+		result.McpConnections = &conns
+	}
+	result.McpCalls = ptrOf(node.MCPCalls)
+	result.McpRefused = ptrOf(node.MCPRefused)
 	if node.Build != nil {
 		result.Build = &api.BuildExecution{
 			Decision:           api.BuildExecutionDecision(node.Build.Decision),
@@ -914,6 +939,7 @@ func toDAGDetails(dag *ir.DAG) *api.DAGDetails {
 		Tasks:             declaredAgentTasks(dag),
 		Artifacts:         artifacts,
 		DateNames:         dateNames,
+		Disabled:          ptrOf(dag.Disabled),
 		Name:              dag.Name,
 		Description:       ptrOf(dag.Description),
 		DefaultParams:     ptrOf(dag.DefaultParams),
@@ -945,11 +971,11 @@ func toDAGDetails(dag *ir.DAG) *api.DAGDetails {
 
 // agentDAGType exposes the DAG execution type, which the UI uses to decide
 // whether agent-specific views apply.
-func agentDAGType(dagType string) *api.DAGDetailsType {
+func agentDAGType(dagType string) *api.DAGType {
 	if dagType == "" {
 		return nil
 	}
-	return ptrOf(api.DAGDetailsType(dagType))
+	return ptrOf(api.DAGType(dagType))
 }
 
 // declaredAgentTasks lists the goals an agent DAG declares, before any
@@ -1213,6 +1239,9 @@ func toChatMessage(msg ir.LLMMessage) api.ChatMessage {
 			CompletionTokens: ptrOf(msg.Metadata.CompletionTokens),
 			TotalTokens:      ptrOf(msg.Metadata.TotalTokens),
 		}
+		if msg.Metadata.SentBy != "" {
+			apiMsg.Metadata.SentBy = ptrOf(msg.Metadata.SentBy)
+		}
 	}
 
 	return apiMsg
@@ -1229,6 +1258,24 @@ func toToolDefinitions(defs []ir.ToolDefinition) *[]api.ToolDefinition {
 			Name:        def.Name,
 			Description: ptrOf(def.Description),
 			Parameters:  ptrOf(def.Parameters),
+			Source:      ptrOf(def.Source),
+		}
+	}
+
+	return &result
+}
+
+func toSkillDefinitions(defs []ir.SkillDefinition) *[]api.SkillDefinition {
+	if len(defs) == 0 {
+		return nil
+	}
+
+	result := make([]api.SkillDefinition, len(defs))
+	for i, def := range defs {
+		result[i] = api.SkillDefinition{
+			Name:        def.Name,
+			Description: ptrOf(def.Description),
+			Hash:        ptrIfNotEmpty(def.Hash),
 		}
 	}
 
@@ -1250,6 +1297,10 @@ func authoredOutputDeclarations(declarations []ir.StepOutputDeclaration) []api.S
 		}
 		if declaration.Path != "" {
 			output.Path = &declaration.Path
+		}
+		if declaration.Display != "" {
+			display := api.StepOutputDeclarationDisplay(declaration.Display)
+			output.Display = &display
 		}
 		outputs = append(outputs, output)
 	}

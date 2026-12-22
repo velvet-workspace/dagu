@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package mail
@@ -13,14 +13,19 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/mailbox"
 	"github.com/dagucloud/dagu/v2/internal/cmn/mailer"
+	"github.com/dagucloud/dagu/v2/internal/connection/mailauth"
 	"github.com/dagucloud/dagu/v2/internal/executor/registry"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
+	"github.com/dagucloud/dagu/v2/internal/runtime/builtin/internal/workpath"
 	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
 	"github.com/go-viper/mapstructure/v2"
 )
 
-var _ executor.Executor = (*mail)(nil)
+var (
+	_ executor.Executor          = (*mail)(nil)
+	_ executor.SecretMaskerAware = (*mail)(nil)
+)
 
 // Operations of the mail executor. A step without an operation sends.
 const (
@@ -41,6 +46,9 @@ type mail struct {
 	// account is the mailbox the message is sent from, if any. It reads the
 	// answered email and, for a Gmail API account, sends the message.
 	account mailboxAccount
+	// auth is the token of the connection that signs in to the SMTP server,
+	// if any: the account's, or the DAG's smtp's.
+	auth *mailauth.Token
 }
 
 type mailConfig struct {
@@ -88,6 +96,17 @@ func newSend(ctx context.Context, step ir.Step) (executor.Executor, error) {
 		return nil, fmt.Errorf("failed to decode mail config: %w", err)
 	}
 	env := runtime.NewEnv(ctx, step)
+	workDir := env.WorkingDir
+	if stepEnv, ok := runtime.LookupEnv(ctx); ok && stepEnv.WorkingDir != "" {
+		workDir = stepEnv.WorkingDir
+	}
+	if len(cfg.Attachments) > 0 {
+		resolved := make([]string, len(cfg.Attachments))
+		for i, attachment := range cfg.Attachments {
+			resolved[i] = workpath.Resolve(workDir, attachment)
+		}
+		cfg.Attachments = resolved
+	}
 
 	exec := &mail{cfg: &cfg}
 	if cfg.InReplyTo != nil {
@@ -112,13 +131,13 @@ func newSend(ctx context.Context, step ir.Step) (executor.Executor, error) {
 		if err != nil {
 			return nil, err
 		}
-		if exec.account, err = newMailboxAccount(exec.address, account); err != nil {
+		if exec.account, err = newMailboxAccount(ctx, exec.address, account); err != nil {
 			return nil, err
 		}
 		// A Gmail API account sends through the API, so the mailer only composes.
 		var mailerConfig mailer.Config
 		if !exec.account.gmail {
-			if mailerConfig, err = smtpConfig(exec.address, account); err != nil {
+			if mailerConfig, err = exec.account.smtpConfig(exec.address, account); err != nil {
 				return nil, err
 			}
 		}
@@ -127,12 +146,21 @@ func newSend(ctx context.Context, step ir.Step) (executor.Executor, error) {
 		}
 		mailerConfig.RequireAttachments = true
 		exec.mailer = mailer.New(mailerConfig)
+		exec.auth = exec.account.auth
 		return exec, nil
 	}
 
 	mailerConfig, err := env.MailerConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to substitute string fields: %w", err)
+	}
+	if env.DAG != nil && env.DAG.SMTP != nil && env.DAG.SMTP.Connection != "" {
+		if exec.auth, err = resolveConnection(ctx, env.DAG.SMTP.Connection); err != nil {
+			return nil, fmt.Errorf("smtp: %w", err)
+		}
+		if mailerConfig, err = exec.auth.SignSMTP(mailerConfig); err != nil {
+			return nil, fmt.Errorf("smtp: %w", err)
+		}
 	}
 
 	// The workflow names these attachments, so a missing one must not be
@@ -149,6 +177,10 @@ func (e *mail) SetStdout(out io.Writer) {
 
 func (e *mail) SetStderr(out io.Writer) {
 	e.stderr = out
+}
+
+func (e *mail) SetSecretMasker(mask func(...string)) {
+	e.auth.SetMask(mask)
 }
 
 func (*mail) Kill(_ os.Signal) error {
@@ -217,7 +249,7 @@ func (e *mail) Run(ctx context.Context) error {
 	if e.account.gmail {
 		err = e.sendThroughGmail(ctx, msg, threadID)
 	} else {
-		err = e.mailer.SendMessage(ctx, msg)
+		err = e.auth.Do(ctx, func() error { return e.mailer.SendMessage(ctx, msg) })
 	}
 	if err != nil {
 		_, _ = e.stderr.Write([]byte("error occurred."))
@@ -281,6 +313,8 @@ func init() {
 		Command:                true,
 		PathInputs:             []string{"attachments"},
 		ActionPublishesOutputs: publishesOutputs,
+		Connection:             stepConnection,
+		AcceptsConnection:      mailauth.Accepts,
 	})
 }
 

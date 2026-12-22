@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cloudreport
@@ -490,8 +490,12 @@ func TestReportRunsBacklog(t *testing.T) {
 
 	dir := newEventDir(t)
 	console := newFakeConsole(t)
-	clock := startEventReporter(t, console, dir, testClockStart)
-	ids := dir.emitSucceeded(2*maxFinishedRuns + 1)
+	// Reports of a few runs show the cap without a backlog of thousands.
+	const perReport = 5
+	feed := newEventFeed(dir.events(), nil)
+	feed.maxRuns = perReport
+	_, clock := startFeedReporter(t, console.credentials, feed, testClockStart, config.ReportRuns)
+	ids := dir.emitSucceeded(2*perReport + 1)
 	dir.collect()
 
 	var batches [][]string
@@ -502,7 +506,7 @@ func TestReportRunsBacklog(t *testing.T) {
 		waits = append(waits, passed)
 	}
 
-	assert.Equal(t, [][]string{ids[:maxFinishedRuns], ids[maxFinishedRuns : 2*maxFinishedRuns], ids[2*maxFinishedRuns:], nil}, batches)
+	assert.Equal(t, [][]string{ids[:perReport], ids[perReport : 2*perReport], ids[2*perReport:], nil}, batches)
 	assert.Equal(t, []time.Duration{maxStartDelay / 2, 5 * time.Second, 5 * time.Second, time.Minute}, waits)
 }
 
@@ -513,20 +517,23 @@ func TestReportRunsBacklogInProgress(t *testing.T) {
 
 	dir := newEventDir(t)
 	console := newFakeConsole(t)
-	clock := startEventReporter(t, console, dir, testClockStart)
+	const perReport = 5
+	feed := newEventFeed(dir.events(), nil)
+	feed.maxRuns = perReport
+	_, clock := startFeedReporter(t, console.credentials, feed, testClockStart, config.ReportRuns)
 	dir.emit(eventstore.TypeDAGRunRunning, run("etl", "short", ir.Running))
 	dir.emit(eventstore.TypeDAGRunSucceeded, run("etl", "short", ir.Succeeded))
 	dir.emit(eventstore.TypeDAGRunRunning, run("etl", "long", ir.Running))
-	ids := dir.emitSucceeded(maxFinishedRuns)
+	ids := dir.emitSucceeded(perReport)
 	dir.emit(eventstore.TypeDAGRunSucceeded, run("etl", "long", ir.Succeeded))
 	dir.collect()
 
 	first := nextReport(t, clock, console)
 	second := nextReport(t, clock, console)
 
-	assert.Equal(t, append([]string{"short"}, ids[:maxFinishedRuns-1]...), decodeFinished(t, first).ids(t))
+	assert.Equal(t, append([]string{"short"}, ids[:perReport-1]...), decodeFinished(t, first).ids(t))
 	assert.Equal(t, []string{"long"}, decodeActive(t, first).ids(t))
-	assert.Equal(t, []string{ids[maxFinishedRuns-1], "long"}, decodeFinished(t, second).ids(t))
+	assert.Equal(t, []string{ids[perReport-1], "long"}, decodeFinished(t, second).ids(t))
 	assert.Equal(t, []string{}, decodeActive(t, second).ids(t))
 }
 
@@ -541,9 +548,8 @@ func TestReportRunsSizeCap(t *testing.T) {
 	_, clock := newEventReporterAt(t, console.credentials, dir, testClockStart, config.ReportErrors)
 	longName := strings.Repeat("あ", 300) // 900 bytes
 	longError := strings.Repeat("\u0001", 3000)
-	var ids []string
-	for i := range 45 {
-		failed := run("etl", fmt.Sprintf("run-%d", i), ir.Failed)
+	failedRun := func(id string) *ir.DAGRunStatus {
+		failed := run("etl", id, ir.Failed)
 		for j := range maxFailedSteps {
 			node := &ir.Node{Step: ir.Step{Name: fmt.Sprintf("%02d-%s", j, longName)}, Status: ir.NodeFailed}
 			// One error more than a run carries, so the cap is reached.
@@ -552,6 +558,13 @@ func TestReportRunsSizeCap(t *testing.T) {
 			}
 			failed.Nodes = append(failed.Nodes, node)
 		}
+		return failed
+	}
+	// More runs than two reports carry, so a third follows.
+	runs := 2*maxFinishedBytes/encodedSize(newFinishedRun(failedRun("run-0"), nil, testRecordedAt)) + 1
+	var ids []string
+	for i := range runs {
+		failed := failedRun(fmt.Sprintf("run-%d", i))
 		dir.emit(eventstore.TypeDAGRunFailed, failed)
 		ids = append(ids, failed.DAGRunID)
 	}
@@ -578,6 +591,100 @@ func TestReportRunsSizeCap(t *testing.T) {
 		}
 	}
 	assert.ElementsMatch(t, ids, delivered, "each run is reported once")
+}
+
+// A finished run carries what it used on models, by model, over its steps,
+// their sub-runs, and its handlers, and each step and handler what it used
+// itself and the tool whose usage Dagu could not read. It leaves out a
+// model whose name is longer than Dagu Console keeps, and a run that used
+// no model carries none.
+func TestReportRunsModelUsage(t *testing.T) {
+	t.Parallel()
+
+	dir := newEventDir(t)
+	console := newFakeConsole(t)
+	clock := startEventReporter(t, console, dir, testClockStart)
+
+	used := etlRun(ir.Succeeded)
+	used.Nodes = []*ir.Node{
+		{Step: ir.Step{Name: "ask"}, Status: ir.NodeSucceeded, ModelUsage: &ir.StepModelUsage{
+			Models: []ir.ModelUsage{{Provider: "anthropic", Model: "claude-sonnet-5-5", Calls: 2,
+				InputTokens: 1000, CachedInputTokens: 800, OutputTokens: 300, ReasoningTokens: 100}},
+			Reported: []ir.ReportedModelUsage{{Source: "sub-run", Models: []ir.ModelUsage{
+				{Provider: "openai", Model: "gpt-5", Calls: 1, InputTokens: 50, OutputTokens: 5}}}},
+		}},
+		{Step: ir.Step{Name: "local"}, Status: ir.NodeSucceeded, ModelUsage: &ir.StepModelUsage{
+			Models: []ir.ModelUsage{{Provider: "custom", Model: strings.Repeat("m", maxModelBytes+1), Calls: 1, InputTokens: 1}}}},
+		{Step: ir.Step{Name: "review"}, Status: ir.NodeSucceeded, ModelUsage: &ir.StepModelUsage{NotReported: "gemini"}},
+	}
+	used.OnExit = &ir.Node{Step: ir.Step{Name: "on_exit"}, Status: ir.NodeSucceeded, ModelUsage: &ir.StepModelUsage{
+		Models: []ir.ModelUsage{{Provider: "anthropic", Model: "claude-sonnet-5-5", Calls: 1,
+			InputTokens: 10, CacheWriteTokens: 10, OutputTokens: 1}}}}
+	dir.emit(eventstore.TypeDAGRunSucceeded, used)
+	dir.emit(eventstore.TypeDAGRunSucceeded, run("etl", "run-2", ir.Succeeded))
+
+	report, _ := clock.nextReport(console)
+	type usage struct {
+		Models      json.RawMessage `json:"models"`
+		NotReported string          `json:"not_reported"`
+	}
+	var runs []struct {
+		ModelUsage json.RawMessage `json:"model_usage"`
+		Steps      []struct {
+			Name string `json:"name"`
+			usage
+		} `json:"steps"`
+		Handlers map[string]usage `json:"handlers"`
+	}
+	require.NoError(t, json.Unmarshal(decodeFinished(t, report).Finished, &runs))
+	require.Len(t, runs, 2)
+	assert.JSONEq(t, `[
+		{"provider": "anthropic", "model": "claude-sonnet-5-5", "calls": 3, "input_tokens": 1010,
+			"cached_input_tokens": 800, "cache_write_tokens": 10, "output_tokens": 301, "reasoning_tokens": 100},
+		{"provider": "openai", "model": "gpt-5", "calls": 1, "input_tokens": 50, "output_tokens": 5}
+	]`, string(runs[0].ModelUsage))
+	assert.Nil(t, runs[1].ModelUsage)
+
+	steps := runs[0].Steps
+	require.Len(t, steps, 3)
+	assert.JSONEq(t, `[
+		{"provider": "anthropic", "model": "claude-sonnet-5-5", "calls": 2, "input_tokens": 1000,
+			"cached_input_tokens": 800, "output_tokens": 300, "reasoning_tokens": 100},
+		{"provider": "openai", "model": "gpt-5", "calls": 1, "input_tokens": 50, "output_tokens": 5}
+	]`, string(steps[0].Models), "a step's usage counts its sub-runs")
+	assert.Equal(t, usage{}, steps[1].usage)
+	assert.Equal(t, usage{NotReported: "gemini"}, steps[2].usage)
+	assert.JSONEq(t, `[{"provider": "anthropic", "model": "claude-sonnet-5-5", "calls": 1, "input_tokens": 10,
+		"cache_write_tokens": 10, "output_tokens": 1}]`, string(runs[0].Handlers["onExit"].Models))
+}
+
+// A finished run and each of its steps carry the models that used the most
+// tokens when they used more models than a report carries.
+func TestFinishedRunCarriesItsMostUsedModels(t *testing.T) {
+	t.Parallel()
+
+	// The model that sorts first by name used the fewest tokens.
+	var models []ir.ModelUsage
+	var byTokens []string
+	for i := range maxRunModels + 1 {
+		model := fmt.Sprintf("m%02d", i)
+		models = append(models, ir.ModelUsage{Provider: "openai", Model: model, Calls: 1, InputTokens: int64(i)})
+		byTokens = append([]string{model}, byTokens...)
+	}
+	status := run("etl", "run-1", ir.Succeeded)
+	status.Nodes = []*ir.Node{{Step: ir.Step{Name: "ask"}, Status: ir.NodeSucceeded, ModelUsage: &ir.StepModelUsage{Models: models}}}
+	names := func(usage []reportedModelUsage) []string {
+		var names []string
+		for _, u := range usage {
+			names = append(names, u.Model)
+		}
+		return names
+	}
+
+	finished := newFinishedRun(status, status.ModelUsageTotal(), testClockStart)
+
+	assert.Equal(t, byTokens[:maxRunModels], names(finished.ModelUsage))
+	assert.Equal(t, byTokens[:maxStepModels], names(finished.Steps[0].Models))
 }
 
 // A run carries its first steps in run order, as many as fit 32 KiB encoded
@@ -639,7 +746,7 @@ func TestReportRunsInProgressCarryTheirSteps(t *testing.T) {
 	events := dir.events()
 	events.Runs = runs
 	r := newReporter(console.credentials, nil, fixedLevel(config.ReportRuns))
-	r.events = newEventFeed(events)
+	r.events = newEventFeed(events, nil)
 	clock := startReporterAt(t.Context(), t, r, noJitter, testClockStart)
 	clock.wait()
 
@@ -746,7 +853,7 @@ func TestReportRunsWarnOfARunKey(t *testing.T) {
 		events := dir.events()
 		events.RunKeySet = runKey
 		r := newReporter(console.credentials, nil, fixedLevel(config.ReportRuns))
-		r.events = newEventFeed(events)
+		r.events = newEventFeed(events, nil)
 		clock := startReporterAt(ctx, t, r, noJitter, testClockStart)
 		clock.wait()
 		return clock, console, logs
@@ -784,7 +891,7 @@ func TestReportRunsUnreadable(t *testing.T) {
 	events := dir.events()
 	events.Reader = failingReader{}
 	r := newReporter(console.credentials, nil, fixedLevel(config.ReportRuns))
-	r.events = newEventFeed(events)
+	r.events = newEventFeed(events, nil)
 	clock := startReporterAt(ctx, t, r, noJitter, testClockStart)
 	clock.wait()
 
@@ -893,7 +1000,7 @@ func TestReportActiveRebuildInBackground(t *testing.T) {
 	release := dir.statuses.hold()
 	console := newFakeConsole(t)
 	r := newReporter(console.credentials, nil, fixedLevel(config.ReportRuns))
-	r.events = newEventFeed(dir.events())
+	r.events = newEventFeed(dir.events(), nil)
 	rebuilt := make(chan struct{}, 1)
 	clock := startReporterSpawning(t.Context(), t, r, noJitter, testClockStart, func(fn func()) {
 		go func() {
@@ -934,7 +1041,7 @@ func TestReportActiveRebuildRetries(t *testing.T) {
 		logger.WithQuiet(),
 	))
 	r := newReporter(console.credentials, nil, fixedLevel(config.ReportRuns))
-	r.events = newEventFeed(dir.events())
+	r.events = newEventFeed(dir.events(), nil)
 	clock := startReporterAt(ctx, t, r, noJitter, testClockStart)
 	clock.wait()
 
@@ -958,7 +1065,7 @@ func TestReportRunsPaused(t *testing.T) {
 	console := newFakeConsole(t, consoleResponse{status: http.StatusOK, body: `{"runs_paused_until": "2026-10-11T00:00:00Z"}`})
 	m := fixedLevel(config.ReportRuns)
 	r := newReporter(console.credentials, nil, m)
-	r.events = newEventFeed(dir.events())
+	r.events = newEventFeed(dir.events(), nil)
 	clock := startReporterAt(t.Context(), t, r, noJitter, testClockStart)
 	clock.wait()
 	nextReport(t, clock, console)
@@ -1118,8 +1225,21 @@ func newEventReporterAt(
 	level config.ReportLevel,
 ) (*Reporter, *fakeClock) {
 	t.Helper()
+	return startFeedReporter(t, credentials, newEventFeed(dir.events(), nil), start, level)
+}
+
+// startFeedReporter starts a reporter of feed at level, and returns it and its
+// clock once it waits.
+func startFeedReporter(
+	t *testing.T,
+	credentials func() (license.CloudCredentials, bool),
+	feed *eventFeed,
+	start time.Time,
+	level config.ReportLevel,
+) (*Reporter, *fakeClock) {
+	t.Helper()
 	r := newReporter(credentials, nil, fixedLevel(level))
-	r.events = newEventFeed(dir.events())
+	r.events = feed
 	clock := startReporterAt(t.Context(), t, r, noJitter, start)
 	clock.wait()
 	return r, clock

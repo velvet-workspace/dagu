@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package transform
@@ -104,6 +104,7 @@ func skippedNodeState(source *ir.Node) runtime.NodeState {
 	state.ChatMessages = append([]ir.LLMMessage(nil), source.ChatMessages...)
 	state.AgentSession = ir.CloneAgentSession(source.AgentSession)
 	state.ToolDefinitions = append([]ir.ToolDefinition(nil), source.ToolDefinitions...)
+	state.SkillDefinitions = append([]ir.SkillDefinition(nil), source.SkillDefinitions...)
 	state.HumanTaskInput = append(state.HumanTaskInput, source.HumanTaskInput...)
 	state.StepOutputsValue = cloneString(source.StepOutputsValue)
 	state.MaskedOutputs = source.MaskedOutputs.Clone()
@@ -120,6 +121,7 @@ func skippedNodeState(source *ir.Node) runtime.NodeState {
 	state.ApprovalIteration = source.ApprovalIteration
 	state.PushBackInputs = cloneStringMap(source.PushBackInputs)
 	state.PushBackHistory = dagrun.ClonePushBackHistory(source.PushBackHistory)
+	state.Chat = source.Chat.Clone()
 	return state
 }
 

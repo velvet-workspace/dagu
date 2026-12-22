@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -38,6 +38,7 @@ type Persistence struct {
 	DispatchTaskStore         dispatch.DispatchTaskStore
 	WorkerHeartbeatStore      dispatch.WorkerHeartbeatStore
 	DAGRunLeaseStore          dispatch.DAGRunLeaseStore
+	LeaseReleases             dispatch.LeaseReleaseWatcher
 	ActiveDistributedRunStore dispatch.ActiveDistributedRunStore
 	AgentSessionCleanupQueue  *agentsession.CleanupQueue
 	BackfillStore             backfill.Store
@@ -61,15 +62,13 @@ func openProject(
 	return stores, nil
 }
 
-// followProjects keeps the stores of every registered project open, and
-// records the projects it releases, until ctx ends, and returns the cache
-// that holds them. It does nothing and returns nil while projects are off,
-// since the default project is then the only one.
-func (c *Context) followProjects(ctx context.Context) *file.ProjectStoreCache {
+// newProjectStoreCache returns the cache of every registered project's
+// stores, which runProjectStores runs, or nil while projects are off.
+func (c *Context) newProjectStoreCache() *file.ProjectStoreCache {
 	if !c.Config.ProjectsEnabled {
 		return nil
 	}
-	cache := file.NewProjectStoreCache(
+	return file.NewProjectStoreCache(
 		projectregistry.New(c.Config.Paths.DataDir),
 		c.projectStores,
 		func(ctx context.Context, p project.Project) (*file.ProjectStores, error) {
@@ -77,8 +76,14 @@ func (c *Context) followProjects(ctx context.Context) *file.ProjectStoreCache {
 		},
 		c.serverStores.ProjectReleases,
 	)
-	go cache.Run(ctx)
-	return cache
+}
+
+// runProjectStores runs cache until ctx ends. It does nothing on a nil
+// cache.
+func runProjectStores(ctx context.Context, cache *file.ProjectStoreCache) {
+	if cache != nil {
+		go cache.Run(ctx)
+	}
 }
 
 // newPersistence gathers the stores that commands and services use from
@@ -100,6 +105,7 @@ func newPersistence(server *file.ServerStores, stores *file.ProjectStores) Persi
 		DispatchTaskStore:         server.DispatchTaskStore,
 		WorkerHeartbeatStore:      server.WorkerHeartbeatStore,
 		DAGRunLeaseStore:          server.DAGRunLeaseStore,
+		LeaseReleases:             server.LeaseReleases,
 		ActiveDistributedRunStore: server.ActiveDistributedRunStore,
 		AgentSessionCleanupQueue:  stores.AgentSessionCleanupQueue,
 		BackfillStore:             stores.BackfillStore,

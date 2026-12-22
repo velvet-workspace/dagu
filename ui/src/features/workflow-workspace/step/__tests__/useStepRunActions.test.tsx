@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -17,7 +17,8 @@ import {
   useLocation,
   useNavigationType,
 } from 'react-router-dom';
-import userEvent from '@testing-library/user-event';
+import { useCommitMark } from '@/test/renderHook';
+import userEvent from '@/test/userEvent';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   CarriedStepCheckStatus,
@@ -304,6 +305,7 @@ let navigations: string[] = [];
 function LocationProbe() {
   location = useLocation();
   const type = useNavigationType();
+  useCommitMark();
   if (navigations[navigations.length - 1] !== `${type}:${location.key}`) {
     navigations.push(`${type}:${location.key}`);
   }
@@ -316,6 +318,7 @@ let probeSubRun: Pick<StepRunActionsOptions, 'holder' | 'onChanged'> = {};
 
 function Probe() {
   actions = useStepRunActions({ stay: probeStay, ...probeSubRun });
+  useCommitMark();
   return <>{actions.dialogs}</>;
 }
 

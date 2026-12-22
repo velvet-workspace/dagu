@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package worker
@@ -74,6 +74,9 @@ func CoordinatorClientConfig(cfg *config.Config, localRegistry serviceregistry.S
 		if cred != nil && !writable() {
 			return StartClient{}, errCannotReplace(cfg.Paths.DataDir)
 		}
+	case keptExpired:
+		// No coordinator accepts it, so the start stops before dialing.
+		return StartClient{}, errExpired()
 	case keptRemoved:
 		// The check still dials with it, to show what coordinators answer.
 		removed = errRemoved(kubernetes)
@@ -129,6 +132,7 @@ func clientConfigOf(cfg *config.Config, localRegistry serviceregistry.ServiceReg
 	clientConfig := coordinator.ConfigFromPeer(cfg.Core.Peer)
 	clientConfig.WorkspaceBundleDir = workspacebundle.StoreDir(cfg.Paths.DataDir)
 	clientConfig.LocalRegistry = localRegistry
+	clientConfig.Projects = cfg.ProjectsEnabled
 	return clientConfig
 }
 

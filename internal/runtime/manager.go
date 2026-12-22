@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime
@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -75,6 +76,24 @@ func WithManagerProject(name string) ManagerOption {
 	}
 }
 
+// WithManagerWikiDir sets the wiki directory of the Manager's project. Each
+// run the Manager executes gives its steps their DAG's directory there as
+// DAG_WIKI_DIR.
+func WithManagerWikiDir(dir string) ManagerOption {
+	return func(m *Manager) {
+		m.wikiDir = dir
+	}
+}
+
+// WithManagerLibrary binds the Manager to the runs of the library DAGs of
+// its project, whose control sockets are apart from those of the project's
+// own runs of the same names.
+func WithManagerLibrary() ManagerOption {
+	return func(m *Manager) {
+		m.library = true
+	}
+}
+
 // AllHistory returns a Manager whose latest-status lookups search all retained
 // runs, whatever the latest_status_today setting says.
 func (m Manager) AllHistory() Manager {
@@ -110,6 +129,12 @@ type Manager struct {
 	// project names the project whose runs the Manager handles. It is
 	// empty while projects are off.
 	project string
+	// wikiDir is the wiki directory of the project, or empty when the runs
+	// use the configured one.
+	wikiDir string
+	// library reports that the Manager handles the runs of the library DAGs
+	// of its project.
+	library bool
 	// dataDir is the data directory of the install, which keeps the control
 	// sockets of its runs apart from those of other installs on the host.
 	dataDir string
@@ -121,14 +146,31 @@ func (m Manager) Project() string {
 	return m.project
 }
 
+// Library reports whether the Manager handles the runs of the library DAGs
+// of its project.
+func (m Manager) Library() bool {
+	return m.library
+}
+
+// WikiDir returns the wiki directory of the project whose runs the Manager
+// handles, or "" when its runs use the configured one.
+func (m Manager) WikiDir() string {
+	return m.wikiDir
+}
+
 // SocketAddr returns the address at which a run that the Manager handles
 // listens for control requests.
 func (m Manager) SocketAddr(dagRun ir.DAGRunRef) string {
+	if m.library {
+		// A project name holds no ".", so no project has this name.
+		return proc.ProjectDAGSocketAddr(m.dataDir, m.project+".library", dagRun)
+	}
 	return proc.ProjectDAGSocketAddr(m.dataDir, m.project, dagRun)
 }
 
 type processRepository interface {
 	ListAlive(ctx context.Context, groupName string) ([]ir.DAGRunRef, error)
+	ListAllAlive(ctx context.Context) (map[string][]ir.DAGRunRef, error)
 	IsRunAlive(ctx context.Context, groupName string, dagRun ir.DAGRunRef) (bool, error)
 	IsAttemptAlive(ctx context.Context, groupName string, dagRun ir.DAGRunRef, attemptID string) (bool, error)
 	FreshEntriesByDAGName(ctx context.Context, groupName, dagName string) ([]proc.ProcEntry, error)
@@ -144,8 +186,7 @@ func (m *Manager) Stop(ctx context.Context, dag *ir.DAG, dagRunID string) error 
 
 	if dagRunID == "" {
 		// If DAGRunID is not specified, stop all matching DAG runs
-		// Get the list of running DAG runs for the queue proc name
-		aliveRuns, err := m.procRepository.ListAlive(ctx, dag.ProcGroup())
+		aliveRuns, err := m.aliveRunsOf(ctx, dag)
 		if err != nil {
 			return fmt.Errorf("failed to list alive DAG runs: %w", err)
 		}
@@ -158,6 +199,7 @@ func (m *Manager) Stop(ctx context.Context, dag *ir.DAG, dagRunID string) error 
 
 		// Collect all matching DAG run IDs
 		var matchingRunIDs []string
+		runDAGs := make(map[string]*ir.DAG)
 		for _, runRef := range aliveRuns {
 			// Find the attempt for this run
 			attempt, err := m.dagRunRepository.FindAttempt(ctx, runRef)
@@ -182,6 +224,7 @@ func (m *Manager) Stop(ctx context.Context, dag *ir.DAG, dagRunID string) error 
 			// Check if the DAG name matches
 			if runDAG.Name == dag.Name {
 				matchingRunIDs = append(matchingRunIDs, runRef.ID)
+				runDAGs[runRef.ID] = runDAG
 				logger.Info(ctx, "Found matching DAG run to stop",
 					tag.RunID(runRef.ID),
 				)
@@ -197,7 +240,8 @@ func (m *Manager) Stop(ctx context.Context, dag *ir.DAG, dagRunID string) error 
 		// Stop all matching DAG runs
 		var stopErrors []error
 		for _, runID := range matchingRunIDs {
-			if err := m.stopSingleDAGRun(ctx, dag, runID); err != nil {
+			// The run's own DAG names the queue the run is in.
+			if err := m.stopSingleDAGRun(ctx, runDAGs[runID], runID, ""); err != nil {
 				stopErrors = append(stopErrors, fmt.Errorf("failed to stop DAG run %s: %w", runID, err))
 			}
 		}
@@ -211,16 +255,54 @@ func (m *Manager) Stop(ctx context.Context, dag *ir.DAG, dagRunID string) error 
 	}
 
 	// If dagRunID is specified, stop just that specific run
-	return m.stopSingleDAGRun(ctx, dag, dagRunID)
+	return m.stopSingleDAGRun(ctx, dag, dagRunID, "")
+}
+
+// aliveRunsOf returns the alive runs that may be the DAG's: those in its
+// queue, or in every queue when each run resolves its own.
+func (m *Manager) aliveRunsOf(ctx context.Context, dag *ir.DAG) ([]ir.DAGRunRef, error) {
+	if !dag.QueuePerRun() {
+		return m.procRepository.ListAlive(ctx, dag.ProcGroup())
+	}
+	byGroup, err := m.procRepository.ListAllAlive(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var refs []ir.DAGRunRef
+	for _, group := range slices.Sorted(maps.Keys(byGroup)) {
+		for _, ref := range byGroup[group] {
+			if ref.Name == dag.Name {
+				refs = append(refs, ref)
+			}
+		}
+	}
+	return refs, nil
+}
+
+// StopAttempt stops one attempt of a DAG-run, as Stop does for the run. It
+// changes no other attempt's saved state: while another attempt reads as the
+// run's latest, it only asks the run's socket to stop when attemptID holds a
+// fresh process record, and returns an error wrapping dagrun.ErrNoStatusData
+// when the socket does not answer. The socket belongs to the run, so a retry
+// that started after attemptID ended can receive that request.
+func (m *Manager) StopAttempt(ctx context.Context, dag *ir.DAG, dagRunID, attemptID string) error {
+	ctx = logger.WithValues(ctx, tag.DAG(dag.Name), tag.AttemptID(attemptID))
+	logger.Info(ctx, "Stopping DAG")
+	return m.stopSingleDAGRun(ctx, dag, dagRunID, attemptID)
 }
 
 // stopSingleDAGRun stops a single DAG run by its ID. For explicit run IDs, it
 // can also cancel a failed root run that is waiting for DAG-level auto-retry.
-func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID string) error {
+// A non-empty attemptID limits it to that attempt.
+func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID, attemptID string) error {
 	// Set run ID in context for all logs in this function
 	ctx = logger.WithValues(ctx, tag.RunID(dagRunID))
 	runRef := ir.NewDAGRunRef(dag.Name, dagRunID)
 	run, findErr := m.dagRunRepository.FindAttempt(ctx, runRef)
+	if findErr == nil && attemptID != "" && run.ID() != attemptID {
+		// The latest attempt is another one, whose state is not touched.
+		run, findErr = nil, fmt.Errorf("%w: attempt %s is not the latest", dagrun.ErrNoStatusData, attemptID)
+	}
 
 	if findErr == nil {
 		status, statusErr := run.ReadStatus(ctx)
@@ -237,7 +319,18 @@ func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID st
 	}
 
 	// Check if the process is running locally using proc store
-	alive, err := m.procRepository.IsRunAlive(ctx, dag.ProcGroup(), runRef)
+	var (
+		alive bool
+		err   error
+	)
+	// While the named attempt is the run's latest, the run's record counts
+	// as it does for Stop, so a record whose attempt ID does not match, as
+	// one an earlier version wrote, still reaches the socket.
+	if attemptID != "" && findErr != nil {
+		alive, err = m.procRepository.IsAttemptAlive(ctx, dag.ProcGroup(), runRef, attemptID)
+	} else {
+		alive, err = m.procRepository.IsRunAlive(ctx, dag.ProcGroup(), runRef)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to retrieve status from proc store: %w", err)
 	}
@@ -430,18 +523,23 @@ func (m *Manager) GetSavedStatus(ctx context.Context, dagRun ir.DAGRunRef) (*ir.
 		return nil, fmt.Errorf("failed to read status: %w", err)
 	}
 
-	if dagRun.ID == st.DAGRunID && st.Status == ir.Running {
-		var dag *ir.DAG
-		if isLocalWorkerID(st.WorkerID) {
-			dag, err = attempt.ReadDAG(ctx)
-			if err != nil {
-				logger.Error(ctx, "Failed to read DAG for stale status check", tag.Error(err))
-			}
-		}
-		st = m.resolveRunningStatus(ctx, dag, attempt, st, true)
+	if dagRun.ID == st.DAGRunID {
+		st = m.ResolveRootStatus(ctx, attempt, st)
 	}
-
 	return st, nil
+}
+
+// ResolveRootStatus checks a saved root status for live progress or a stale
+// local process without looking up the run's latest attempt again.
+func (m *Manager) ResolveRootStatus(ctx context.Context, attempt dagrun.Attempt, st *ir.DAGRunStatus) *ir.DAGRunStatus {
+	if st.Status != ir.Running || !isLocalWorkerID(st.WorkerID) {
+		return st
+	}
+	dag, err := attempt.ReadDAG(ctx)
+	if err != nil {
+		logger.Error(ctx, "Failed to read DAG for stale status check", tag.Error(err))
+	}
+	return m.resolveRunningStatus(ctx, dag, attempt, st, true)
 }
 
 // getPersistedOrCurrentStatus retrieves the persisted status of a dag-run by its ID.
@@ -530,8 +628,8 @@ func (m *Manager) currentStatusAt(dagRunID string, addrs ...string) (*ir.DAGRunS
 // own, then those of earlier versions, which named no data directory.
 func (m *Manager) dagSocketCandidates(dagRun ir.DAGRunRef, dag *ir.DAG) []string {
 	addrs := []string{m.SocketAddr(dagRun)}
-	// Earlier versions served the default project only.
-	if m.project != "" && !strings.EqualFold(m.project, project.DefaultName) {
+	// Earlier versions served the default project's own runs only.
+	if m.library || m.project != "" && !strings.EqualFold(m.project, project.DefaultName) {
 		return addrs
 	}
 	addrs = append(addrs, sock.LegacyAddr(dagRun.Name, dagRun.ID))
@@ -609,12 +707,12 @@ func (m *Manager) GetLatestStatus(ctx context.Context, dag *ir.DAG) (ir.DAGRunSt
 // without a run from a latest run that cannot be read: it returns the initial
 // status only for the first, and the read error for the second.
 func (m *Manager) ReadLatestStatus(ctx context.Context, dag *ir.DAG) (ir.DAGRunStatus, error) {
-	return m.readLatestStatus(ctx, dag, false)
+	return m.readLatestStatus(ctx, dag, false, true)
 }
 
 // readLatestStatus is ReadLatestStatus. With backfill, a backfill run whose
 // process is fresh stands for the DAG too, as no run it shows does.
-func (m *Manager) readLatestStatus(ctx context.Context, dag *ir.DAG, backfill bool) (ir.DAGRunStatus, error) {
+func (m *Manager) readLatestStatus(ctx context.Context, dag *ir.DAG, backfill, repair bool) (ir.DAGRunStatus, error) {
 	if m.dagRunRepository == nil {
 		return ir.InitialStatus(dag), nil
 	}
@@ -633,20 +731,23 @@ func (m *Manager) readLatestStatus(ctx context.Context, dag *ir.DAG, backfill bo
 			if readErr != nil || st.AttemptID != entry.Meta.AttemptID {
 				break
 			}
-			if st.Ephemeral || (st.BackfillID != "" && !backfill) {
+			if st.Ephemeral || (st.BackfillID != "" && !backfill) || st.Status.IsTerminal() {
 				// An ephemeral run reaches no history, and a backfill run
 				// stands for its DAG only when the DAG has no other run,
-				// which the history tells. The next fresh run may stand for
-				// the DAG.
+				// which the history tells. A run with a final status has a
+				// process that only cleans up, and a later run may have been
+				// queued meanwhile. The next fresh run may stand for the DAG.
 				continue
 			}
-			st = m.resolveRunningStatus(ctx, dag, attempt, st, entry.IsRoot())
+			if repair {
+				st = m.resolveRunningStatus(ctx, dag, attempt, st, entry.IsRoot())
+			}
 			return *st, nil
 		}
 	}
 
 	attempt, err := m.dagRunRepository.LatestAttempt(ctx, dag.Name, m.latestAttemptOptions)
-	if errors.Is(err, dagrun.ErrNoStatusData) {
+	if errors.Is(err, dagrun.ErrDAGRunIDNotFound) || errors.Is(err, dagrun.ErrNoStatusData) {
 		return ir.InitialStatus(dag), nil
 	}
 	if err != nil {
@@ -657,7 +758,10 @@ func (m *Manager) readLatestStatus(ctx context.Context, dag *ir.DAG, backfill bo
 		return ir.DAGRunStatus{}, fmt.Errorf("read the latest status of %s: %w", dag.Name, err)
 	}
 
-	if st.Status == ir.Running && isLocalWorkerID(st.WorkerID) {
+	if !repair || st.Status != ir.Running {
+		return *st, nil
+	}
+	if isLocalWorkerID(st.WorkerID) {
 		runDAG, err := attempt.ReadDAG(ctx)
 		if err != nil {
 			logger.Debug(ctx, "Failed to read DAG for current status lookup", tag.Error(err))
@@ -665,24 +769,35 @@ func (m *Manager) readLatestStatus(ctx context.Context, dag *ir.DAG, backfill bo
 			dag = runDAG
 		}
 	}
-	if st.Status == ir.Running {
-		st = m.resolveRunningStatus(ctx, dag, attempt, st, st.Parent.Zero())
-	}
-
-	return *st, nil
+	return *m.resolveRunningStatus(ctx, dag, attempt, st, st.Parent.Zero()), nil
 }
 
-// CheckServiceRun returns ErrServiceRunActive when dag sets restart_policy and a
+// CheckNewRun returns an error wrapping ir.ErrDAGDisabled when dag sets
+// disabled: true, and ErrServiceRunActive when dag sets restart_policy and a
 // run other than dagRunID is active. A latest run that cannot be read does not
 // count, so that it cannot keep an operator from bringing the DAG back.
-func (m *Manager) CheckServiceRun(ctx context.Context, dag *ir.DAG, dagRunID string) error {
+func (m *Manager) CheckNewRun(ctx context.Context, dag *ir.DAG, dagRunID string) error {
+	return m.checkNewRun(ctx, dag, dagRunID, true)
+}
+
+// CheckNewRunReadOnly checks as CheckNewRun does, reading stored service-run
+// status without repairing it. A run still recorded as running is considered
+// active.
+func (m *Manager) CheckNewRunReadOnly(ctx context.Context, dag *ir.DAG, dagRunID string) error {
+	return m.checkNewRun(ctx, dag, dagRunID, false)
+}
+
+func (m *Manager) checkNewRun(ctx context.Context, dag *ir.DAG, dagRunID string, repair bool) error {
+	if err := dag.DisabledError(); err != nil {
+		return err
+	}
 	if !dag.RestartPolicy.Enabled() {
 		return nil
 	}
 	allHistory := m.AllHistory()
 	// A running backfill run is active too, though it is not the DAG's
 	// latest run.
-	status, err := allHistory.readLatestStatus(ctx, dag, true)
+	status, err := allHistory.readLatestStatus(ctx, dag, true, repair)
 	if err != nil {
 		logger.Warn(ctx, "Failed to read the latest run of a service DAG", tag.DAG(dag.Name), tag.Error(err))
 		return nil

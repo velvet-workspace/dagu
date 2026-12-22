@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package executor
@@ -161,6 +161,9 @@ type RunParams struct {
 	// TargetWorkerID names the worker the child run runs on: the worker node
 	// it is bound to.
 	TargetWorkerID string
+	// ConfirmRecord asks the runner to confirm the record of the child run,
+	// as SubWorkflowRequest.ConfirmRecord states.
+	ConfirmRecord bool
 }
 
 // ChatMessageHandler is an interface for executors that handle chat session messages.
@@ -175,9 +178,22 @@ type AgentSessionHandler interface {
 	GetAgentSession() *ir.AgentSession
 }
 
+// ToolProgressHandler is implemented by executors that report the live,
+// sanitized state of their tool calls. A finished executor returns nil.
+type ToolProgressHandler interface {
+	GetToolProgress() []ir.ToolProgress
+}
+
 // ProgressCallbackAware reports executor side-channel changes during execution.
 type ProgressCallbackAware interface {
 	SetProgressCallback(func())
+}
+
+// ChatTurnAware is implemented by executors of chat steps (RFC 040). A turn
+// that answers a person's message gets the message before it runs, and
+// takes it as its prompt in place of the step's own.
+type ChatTurnAware interface {
+	SetChatMessage(message ir.ChatMessage)
 }
 
 // PushBackAware is implemented by executors that can incorporate
@@ -191,6 +207,21 @@ type PushBackAware interface {
 // previous stdout log path for push-back re-execution.
 type PushBackPreviousStdoutAware interface {
 	SetPushBackPreviousStdout(path string)
+}
+
+// RepeatCheck describes the failed until check that made a step repeat.
+type RepeatCheck struct {
+	Attempt    int    // the execution about to start, counted from 1
+	Limit      int    // the step's repeat limit, or 0 for none
+	Command    string // the check as written in the repeat policy
+	OutputFile string // the output of the failed check
+}
+
+// RepeatCheckAware is implemented by executors that can tell their agent why
+// the step repeats. It is called only for an execution that follows a failed
+// check.
+type RepeatCheckAware interface {
+	SetRepeatCheck(check RepeatCheck)
 }
 
 // SubRunProvider is an interface for executors that spawn sub-DAG runs.
@@ -219,12 +250,10 @@ type ToolDefinitionProvider interface {
 	GetToolDefinitions() []ir.ToolDefinition
 }
 
-// UntrustedRunner is implemented by executors that can run an untrusted step
-// (Spec 103). Such an executor starts each process of the step through
-// untrusted.StartManagedProcess, which applies the rules of an untrusted step.
-// The runtime refuses an untrusted step whose executor does not implement it.
-type UntrustedRunner interface {
-	RunsUntrusted()
+// SkillDefinitionProvider is implemented by executors that report the skills
+// that the effective catalog offered to the LLM.
+type SkillDefinitionProvider interface {
+	GetSkillDefinitions() []ir.SkillDefinition
 }
 
 // OutputsProvider is implemented by executors that publish DAG/action outputs.
@@ -256,6 +285,12 @@ type NamedOutputsPublisher interface {
 	// NamedOutputs returns the value of each named output, by name, that a
 	// successful execution publishes.
 	NamedOutputs() map[string]any
+}
+
+// StdoutLogAware is implemented by executors that keep a file next to the
+// stdout log of their step, which a step and a handler both have.
+type StdoutLogAware interface {
+	SetStdoutLog(path string)
 }
 
 // SecretMaskerAware is implemented by executors that learn secret values

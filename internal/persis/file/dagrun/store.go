@@ -1,10 +1,12 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package dagrun
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -291,14 +293,39 @@ func (store *Store) CompareAndSwapLatestAttemptStatus(
 		return status, false, nil
 	}
 
+	// Keep the encoded status from before Mutate, so a Mutate that changes
+	// nothing can be told apart from one that does.
+	unchanged, err := json.Marshal(status)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode status: %w", err)
+	}
+	if err := req.Mutate(status); err != nil {
+		return nil, false, err
+	}
+	mutated, err := json.Marshal(status)
+	if err != nil {
+		return nil, false, fmt.Errorf("encode status: %w", err)
+	}
+	if bytes.Equal(unchanged, mutated) {
+		// The stored status already is the requested one: report the swap,
+		// but leave the file as it was.
+		return status, true, nil
+	}
+	// Mutate may wait on side effects, such as a queue publication, and nothing
+	// renews the lock meanwhile. Past the stale threshold a contender can take
+	// the lock and write a newer status, which this snapshot would overwrite.
+	// Renewing first fails once ownership is lost and restarts the lease.
+	if err := root.Heartbeat(ctx); err != nil {
+		return nil, false, fmt.Errorf("lock for dag-run %s was lost before the status write: %w", dagRun.ID, err)
+	}
+
+	// Open only once there is a status to write: Close compacts the file, and
+	// a swap that writes nothing must leave it as it was.
 	if err := attempt.Open(ctx); err != nil {
 		return nil, false, fmt.Errorf("open attempt: %w", err)
 	}
 	defer func() { _ = attempt.Close(ctx) }()
 
-	if err := req.Mutate(status); err != nil {
-		return nil, false, err
-	}
 	if err := attempt.Write(ctx, *status); err != nil {
 		return nil, false, err
 	}
@@ -464,9 +491,16 @@ func (store *Store) LatestAttempt(ctx context.Context, query persis.DAGRunLatest
 		return attempt, nil
 	}
 
+	runs, err := root.Latest(ctx, latestAttemptLookback)
+	if err != nil {
+		return nil, err
+	}
+	if len(runs) == 0 {
+		return nil, dagrun.ErrDAGRunIDNotFound
+	}
 	// A run without a visible attempt, such as one whose creation was cut
 	// short, does not hide the runs before it.
-	for _, run := range root.Latest(ctx, latestAttemptLookback) {
+	for _, run := range runs {
 		attempt, err := run.LatestAttempt(ctx, store.cache)
 		if errors.Is(err, dagrun.ErrNoStatusData) {
 			continue
@@ -509,6 +543,17 @@ func (store *Store) FindAttempt(ctx context.Context, ref ir.DAGRunRef) (dagrun.A
 	}
 
 	return run.LatestAttempt(ctx, store.cache)
+}
+
+// ListAttempts returns the visible attempts of a DAG run, newest first,
+// including attempts that hold no status yet.
+func (store *Store) ListAttempts(ctx context.Context, ref ir.DAGRunRef) ([]dagrun.Attempt, error) {
+	root := store.dataRoot(ref.Name)
+	run, err := root.FindByDAGRunID(ctx, ref.ID)
+	if err != nil {
+		return nil, err
+	}
+	return run.listAttempts(ctx, store.cache)
 }
 
 // FindSubAttempt finds a sub dag-run by its ID.

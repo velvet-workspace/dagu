@@ -1,8 +1,8 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { render, screen, waitFor, within } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import userEvent from '@/test/userEvent';
 import React from 'react';
 import { MemoryRouter, Route, Routes } from 'react-router-dom';
 import { SWRConfig } from 'swr';
@@ -16,6 +16,7 @@ import {
   OAuthAppKind,
   OAuthAppStatus,
   OAuthClientType,
+  OAuthTokenAuth,
   UserRole,
   type components,
 } from '@/api/v1/schema';
@@ -23,6 +24,7 @@ import { AppBarContext } from '@/contexts/AppBarContext';
 import ConnectionsPage from '..';
 import ConnectionPage from '../ConnectionPage';
 
+type Connection = components['schemas']['Connection'];
 type OAuthApp = components['schemas']['OAuthApp'];
 type Handler = (init: { params?: unknown; body?: unknown }) => unknown;
 
@@ -31,6 +33,14 @@ const mocks = vi.hoisted(() => ({
   bodies: {} as Record<string, unknown>,
   role: 'manager',
 }));
+
+/** A handler's answer that the client reports as an API error. */
+class ApiFailure {
+  constructor(
+    readonly status: number,
+    readonly error: { code: string; message: string }
+  ) {}
+}
 
 function call(method: string) {
   return async (path: string, init: { params?: unknown; body?: unknown }) => {
@@ -43,7 +53,11 @@ function call(method: string) {
         response: { status: 404 },
       };
     }
-    return { data: await handler(init ?? {}), response: { status: 200 } };
+    const data = await handler(init ?? {});
+    if (data instanceof ApiFailure) {
+      return { error: data.error, response: { status: data.status } };
+    }
+    return { data, response: { status: 200 } };
   };
 }
 
@@ -88,6 +102,7 @@ function app(overrides: Partial<OAuthApp>): OAuthApp {
     clientId: 'agent.apps.googleusercontent.com',
     clientType: OAuthClientType.web,
     agent: true,
+    pkce: true,
     status: OAuthAppStatus.ok,
     clientSecretConfigured: true,
     createdAt: '2026-11-01T00:00:00Z',
@@ -132,6 +147,7 @@ function routes(apps: OAuthApp[], redirects = [CALLBACK, ...DESKTOP_ONLY]) {
     providers: [
       {
         name: ConnectionProviderName.google,
+        available: true,
         userScopes: ['openid', 'email'],
         setupLinks: {
           clients: 'https://console.cloud.google.com/auth/clients',
@@ -146,9 +162,22 @@ function routes(apps: OAuthApp[], redirects = [CALLBACK, ...DESKTOP_ONLY]) {
           preset('drive', ['drive.googleapis.com', 'drivemcp.googleapis.com']),
         ],
       },
+      otherProvider(ConnectionProviderName.mcp),
+      otherProvider(ConnectionProviderName.oauth2),
     ],
   });
   mocks.routes['GET /oauth-apps'] = () => ({ apps });
+}
+
+/** Answers the create of a connection, and its page, with record. */
+function created(record: Connection) {
+  mocks.routes['POST /connections'] = () => record;
+  mocks.routes['GET /connections/{name}'] = () => record;
+}
+
+/** A provider without presets, as the server lists it. */
+function otherProvider(name: ConnectionProviderName, available = true) {
+  return { name, available, userScopes: [], services: [] };
 }
 
 function renderPage() {
@@ -181,9 +210,6 @@ async function throughAgents(user: ReturnType<typeof userEvent.setup>) {
     await screen.findByRole('button', { name: 'New connection' })
   );
   const dialog = await screen.findByRole('dialog');
-  expect(
-    within(dialog).getByRole('button', { name: /Microsoft 365/ })
-  ).toBeDisabled();
   await user.click(
     within(dialog).getByRole('button', { name: /Google Workspace/ })
   );
@@ -212,6 +238,36 @@ beforeEach(() => {
 });
 
 describe('NewConnectionDialog', () => {
+  // The gallery has one tile for each provider the server lists, in its
+  // order, and one the server cannot connect is not available yet. A
+  // provider without the flag, as an older server lists it, is available.
+  it('renders the gallery from the provider list', async () => {
+    const user = userEvent.setup();
+    routes([]);
+    mocks.routes['GET /connection-providers'] = () => ({
+      redirects: [CALLBACK],
+      providers: [
+        { name: ConnectionProviderName.mcp, userScopes: [], services: [] },
+        otherProvider(ConnectionProviderName.oauth2, false),
+      ],
+    });
+
+    renderPage();
+    await user.click(
+      await screen.findByRole('button', { name: 'New connection' })
+    );
+    const dialog = await screen.findByRole('dialog');
+
+    const tiles = await within(dialog).findAllByRole('button', {
+      name: /Any MCP server|Custom OAuth2|Google Workspace/,
+    });
+    expect(tiles).toHaveLength(2);
+    expect(tiles[0]).toHaveAccessibleName(/^Any MCP server/);
+    expect(tiles[0]).toBeEnabled();
+    expect(tiles[1]).toHaveAccessibleName('Custom OAuth2Not available yet.');
+    expect(tiles[1]).toBeDisabled();
+  });
+
   // A manager picks a fitting app. Creating the connection opens its page
   // with the connect dialog, which runs Consent and Done.
   it('creates a connection and opens sign-in', async () => {
@@ -220,8 +276,7 @@ describe('NewConnectionDialog', () => {
       app({}),
       app({ id: 'std', name: 'Google standard', agent: false }),
     ]);
-    mocks.routes['POST /connections'] = () => ({});
-    mocks.routes['GET /connections/{name}'] = () => ({
+    created({
       name: 'work',
       workspace: 'ops',
       provider: ConnectionProviderName.google,
@@ -390,9 +445,10 @@ describe('NewConnectionDialog', () => {
     expect(
       within(dialog).getByText(/already has a connection named work/)
     ).toBeVisible();
-    expect(
-      within(dialog).getByRole('link', { name: 'Open it' })
-    ).toHaveAttribute('href', '/connections/work?workspace=ops');
+    // The connection opens in a new tab, so the wizard and its page stay.
+    const open = within(dialog).getByRole('link', { name: 'Open it' });
+    expect(open).toHaveAttribute('href', '/connections/work?workspace=ops');
+    expect(open).toHaveAttribute('target', '_blank');
     expect(within(dialog).getByRole('button', { name: 'Next' })).toBeDisabled();
   });
 
@@ -444,5 +500,699 @@ describe('NewConnectionDialog', () => {
     expect(
       within(dialog).queryByText(/cannot sign in through a web client/)
     ).toBeNull();
+  });
+});
+
+function oauth2App(overrides: Partial<OAuthApp> = {}): OAuthApp {
+  return app({
+    id: 'example',
+    name: 'Example',
+    provider: ConnectionProviderName.oauth2,
+    clientId: 'dagu',
+    agent: false,
+    endpoints: {
+      authorizeUrl: 'https://auth.example.com/authorize',
+      tokenUrl: 'https://auth.example.com/token',
+    },
+    tokenAuth: OAuthTokenAuth.client_secret_basic,
+    ...overrides,
+  });
+}
+
+/** Puts text in field at once, as a paste does. */
+async function fill(
+  user: ReturnType<typeof userEvent.setup>,
+  field: HTMLElement,
+  text: string
+) {
+  await user.click(field);
+  await user.paste(text);
+}
+
+/** The connection the OAuth2 wizard creates, and its page. */
+function createdConnectionRoute(grant: ConnectionGrant) {
+  created({
+    name: 'work',
+    workspace: 'ops',
+    provider: ConnectionProviderName.oauth2,
+    app: 'example',
+    grant,
+    services: [],
+    scopes: ['read'],
+    boundHosts: ['api.example.com'],
+    allowTokenExport: false,
+    status:
+      grant === ConnectionGrant.client_credentials
+        ? ConnectionStatus.connected
+        : ConnectionStatus.pending,
+    grantedScopes: [],
+    refreshTokenConfigured: false,
+    createdAt: '2026-11-01T00:00:00Z',
+    updatedAt: '2026-11-01T00:00:00Z',
+  });
+  mocks.routes['GET /oauth-apps/{appId}'] = () => oauth2App();
+  mocks.routes['GET /connections/{name}/tools'] = () => ({ servers: [] });
+}
+
+async function openOAuth2Wizard(user: ReturnType<typeof userEvent.setup>) {
+  renderPage();
+  await user.click(
+    await screen.findByRole('button', { name: 'New connection' })
+  );
+  const dialog = await screen.findByRole('dialog');
+  await user.click(
+    within(dialog).getByRole('button', { name: /Custom OAuth2/ })
+  );
+  return dialog;
+}
+
+/** Fills the connection step, checking a bound host on the way. */
+async function nameConnection(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement
+) {
+  await fill(user, within(dialog).getByLabelText('Name'), 'work');
+  await fill(user, within(dialog).getByLabelText('Scopes'), 'read');
+  const hosts = within(dialog).getByLabelText('Bound hosts');
+  await fill(user, hosts, 'https://api.example.com');
+  expect(within(dialog).getByText(/Not a host: https:/)).toBeVisible();
+  await user.clear(hosts);
+  await fill(user, hosts, 'api.example.com');
+}
+
+describe('OAuth2 wizard', () => {
+  // The admin's form checks each URL as the server does, and sends the
+  // secret once: nothing shows it after the app is registered.
+  it('registers an app with a write-only secret', async () => {
+    const user = userEvent.setup();
+    mocks.role = UserRole.admin;
+    routes([]);
+    mocks.routes['POST /oauth-apps'] = () => {
+      const registered = oauth2App();
+      mocks.routes['GET /oauth-apps'] = () => ({ apps: [registered] });
+      return registered;
+    };
+
+    const dialog = await openOAuth2Wizard(user);
+    const register = await within(dialog).findByRole('button', {
+      name: 'Register app',
+    });
+    await fill(user, within(dialog).getByLabelText('App name'), 'Example');
+    const authorize = within(dialog).getByLabelText('Authorization URL');
+    await fill(user, authorize, 'http://auth.example.com/authorize');
+    expect(within(dialog).getByText(/Use HTTPS/)).toBeVisible();
+    expect(register).toBeDisabled();
+    await user.clear(authorize);
+    await fill(user, authorize, 'https://auth.example.com/authorize');
+    await fill(
+      user,
+      within(dialog).getByLabelText('Token URL'),
+      'http://[::ffff:127.0.0.1]:9000/token'
+    );
+    await fill(user, within(dialog).getByLabelText('Client ID'), 'dagu');
+    expect(within(dialog).queryByText(/Use HTTPS/)).toBeNull();
+    expect(within(dialog).getByText(CALLBACK_URI)).toBeVisible();
+    const secret = within(dialog).getByLabelText('Client secret');
+    expect(secret).toHaveAttribute('type', 'password');
+    await fill(user, secret, 's3cret');
+    await user.click(
+      within(dialog).getByRole('combobox', {
+        name: 'How the client sends its secret',
+      })
+    );
+    await user.click(
+      await screen.findByRole('option', {
+        name: 'In the form (client_secret_post)',
+      })
+    );
+    const authParams = within(dialog).getByLabelText(
+      'Authorization parameters'
+    );
+    // One key=value per line: a line without '=' or a repeated key is
+    // refused, and a value keeps its own '=' and '&' undecoded.
+    for (const bad of ['offline', 'prompt=login\nprompt=none']) {
+      await user.clear(authParams);
+      await fill(user, authParams, bad);
+      expect(
+        within(dialog).getByText(/Write one key=value per line/)
+      ).toBeVisible();
+      expect(register).toBeDisabled();
+    }
+    await user.clear(authParams);
+    await fill(
+      user,
+      authParams,
+      'audience=https://api.example.com/?a=b&c=%20d\nprompt=login\n'
+    );
+    await user.click(register);
+
+    expect(
+      await within(dialog).findByRole('radio', { name: /Example/ })
+    ).toBeChecked();
+    expect(within(dialog).queryByDisplayValue('s3cret')).toBeNull();
+    expect(mocks.bodies['POST /oauth-apps']).toEqual({
+      name: 'Example',
+      provider: 'oauth2',
+      clientId: 'dagu',
+      clientSecret: 's3cret',
+      clientType: OAuthClientType.web,
+      endpoints: {
+        authorizeUrl: 'https://auth.example.com/authorize',
+        tokenUrl: 'http://[::ffff:127.0.0.1]:9000/token',
+      },
+      pkce: true,
+      tokenAuth: OAuthTokenAuth.client_secret_post,
+      authorizationParams: {
+        audience: 'https://api.example.com/?a=b&c=%20d',
+        prompt: 'login',
+      },
+    });
+  });
+
+  it('shows the server’s refusal of an app', async () => {
+    const user = userEvent.setup();
+    mocks.role = UserRole.admin;
+    routes([]);
+    mocks.routes['POST /oauth-apps'] = () =>
+      new ApiFailure(400, {
+        code: 'bad_request',
+        message: 'token URL: it holds credentials',
+      });
+
+    const dialog = await openOAuth2Wizard(user);
+    await fill(
+      user,
+      await within(dialog).findByLabelText('App name'),
+      'Example'
+    );
+    await fill(
+      user,
+      within(dialog).getByLabelText('Token URL'),
+      'https://auth.example.com/token'
+    );
+    await fill(user, within(dialog).getByLabelText('Client ID'), 'dagu');
+    // An app with neither a sign-in nor a secret would be hidden once
+    // registered, so the form does not send it.
+    const register = within(dialog).getByRole('button', {
+      name: 'Register app',
+    });
+    expect(register).toBeDisabled();
+    expect(
+      within(dialog).getByText(/An app needs an authorization URL/)
+    ).toBeVisible();
+    await fill(
+      user,
+      within(dialog).getByLabelText('Authorization URL'),
+      'https://auth.example.com/authorize'
+    );
+    await user.click(register);
+
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+      'token URL: it holds credentials'
+    );
+    // A public client sends neither a secret nor how to send one.
+    expect(mocks.bodies['POST /oauth-apps']).toMatchObject({
+      clientSecret: undefined,
+      tokenAuth: undefined,
+    });
+  });
+
+  // A public client has no secret, so a secret typed before switching to
+  // it is never sent; the device URL is what makes the app usable.
+  it('registers a public client without a secret', async () => {
+    const user = userEvent.setup();
+    mocks.role = UserRole.admin;
+    routes([]);
+    mocks.routes['POST /oauth-apps'] = (init) => {
+      const registered = oauth2App({
+        clientType: OAuthClientType.public,
+        endpoints: (init.body as OAuthApp).endpoints,
+      });
+      mocks.routes['GET /oauth-apps'] = () => ({ apps: [registered] });
+      return registered;
+    };
+
+    const dialog = await openOAuth2Wizard(user);
+    const register = await within(dialog).findByRole('button', {
+      name: 'Register app',
+    });
+    await fill(user, within(dialog).getByLabelText('App name'), 'Example');
+    await fill(
+      user,
+      within(dialog).getByLabelText('Token URL'),
+      'https://auth.example.com/token'
+    );
+    await fill(user, within(dialog).getByLabelText('Client ID'), 'dagu');
+    await fill(user, within(dialog).getByLabelText('Client secret'), 's3cret');
+    await user.click(
+      within(dialog).getByRole('combobox', { name: 'Client type' })
+    );
+    await user.click(
+      await screen.findByRole('option', { name: 'Public client (device code)' })
+    );
+    expect(register).toBeDisabled();
+    await fill(
+      user,
+      within(dialog).getByLabelText('Device authorization URL'),
+      'https://auth.example.com/device'
+    );
+    await user.click(register);
+
+    expect(
+      await within(dialog).findByRole('radio', { name: /Example/ })
+    ).toBeChecked();
+    expect(mocks.bodies['POST /oauth-apps']).toEqual({
+      name: 'Example',
+      provider: 'oauth2',
+      clientId: 'dagu',
+      clientSecret: undefined,
+      clientType: OAuthClientType.public,
+      endpoints: {
+        tokenUrl: 'https://auth.example.com/token',
+        deviceUrl: 'https://auth.example.com/device',
+      },
+      pkce: true,
+      tokenAuth: undefined,
+    });
+  });
+
+  // An app without an authorization URL serves only client credentials,
+  // which an admin may choose; its page opens without signing in.
+  it('creates a client credentials connection as admin', async () => {
+    const user = userEvent.setup();
+    mocks.role = UserRole.admin;
+    routes([
+      oauth2App({ endpoints: { tokenUrl: 'https://auth.example.com/token' } }),
+    ]);
+    createdConnectionRoute(ConnectionGrant.client_credentials);
+
+    const dialog = await openOAuth2Wizard(user);
+    await user.click(
+      await within(dialog).findByRole('radio', { name: /Example/ })
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Next' }));
+    await nameConnection(user, dialog);
+    expect(
+      within(dialog).getByRole('radio', { name: /Sign in an account/ })
+    ).toBeDisabled();
+    expect(
+      within(dialog).getByRole('radio', { name: /Client credentials/ })
+    ).toBeChecked();
+    expect(
+      within(dialog).getByText(/acts as the OAuth app itself/)
+    ).toBeVisible();
+    await user.click(within(dialog).getByRole('button', { name: 'Create' }));
+
+    expect(await screen.findByRole('heading', { name: 'work' })).toBeVisible();
+    expect(screen.queryByRole('dialog')).toBeNull();
+    expect(mocks.bodies['POST /connections']).toEqual({
+      name: 'work',
+      app: 'example',
+      grant: 'client_credentials',
+      services: [],
+      scopes: ['read'],
+      boundHosts: ['api.example.com'],
+    });
+  });
+
+  // Each wizard lists only its own provider's apps, so an app picked in
+  // one does not carry into the other.
+  it('drops a Google app when Custom OAuth2 opens', async () => {
+    const user = userEvent.setup();
+    routes([app({}), oauth2App()]);
+
+    const dialog = await throughAgents(user);
+    await user.click(
+      within(dialog).getByRole('radio', { name: /Google agents/ })
+    );
+    for (let i = 0; i < 3; i++) {
+      await user.click(within(dialog).getByRole('button', { name: 'Back' }));
+    }
+    await user.click(
+      within(dialog).getByRole('button', { name: /Custom OAuth2/ })
+    );
+
+    expect(
+      await within(dialog).findByRole('radio', { name: /Example/ })
+    ).not.toBeChecked();
+    expect(within(dialog).getByRole('button', { name: 'Next' })).toBeDisabled();
+  });
+
+  // A comma is valid in a scope, but a list typed as the CLI's --scopes
+  // takes it is more likely, so the step warns and still lets it through.
+  it('warns about a comma in a scope', async () => {
+    const user = userEvent.setup();
+    routes([oauth2App()]);
+
+    const dialog = await openOAuth2Wizard(user);
+    await user.click(
+      await within(dialog).findByRole('radio', { name: /Example/ })
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Next' }));
+    await fill(user, within(dialog).getByLabelText('Name'), 'work');
+    await fill(
+      user,
+      within(dialog).getByLabelText('Bound hosts'),
+      'api.example.com'
+    );
+    await fill(
+      user,
+      within(dialog).getByLabelText('Scopes'),
+      'openid,offline_access,read'
+    );
+
+    expect(
+      within(dialog).getByText(
+        'A comma does not separate scopes: openid,offline_access,read. Separate scopes with spaces.'
+      )
+    ).toBeVisible();
+    expect(
+      within(dialog).getByRole('button', { name: 'Create and sign in' })
+    ).toBeEnabled();
+  });
+
+  // client_credentials needs admin, so a manager neither sees an app that
+  // serves only it nor chooses the grant.
+  it('signs in a manager’s connection', async () => {
+    const user = userEvent.setup();
+    routes([
+      oauth2App(),
+      oauth2App({
+        id: 'reports',
+        name: 'Reports',
+        endpoints: { tokenUrl: 'https://auth.example.com/token' },
+      }),
+    ]);
+    createdConnectionRoute(ConnectionGrant.authorization_code);
+
+    const dialog = await openOAuth2Wizard(user);
+    await user.click(
+      await within(dialog).findByRole('radio', { name: /Example/ })
+    );
+    expect(within(dialog).queryByRole('radio', { name: /Reports/ })).toBeNull();
+    await user.click(within(dialog).getByRole('button', { name: 'Next' }));
+    await nameConnection(user, dialog);
+    expect(
+      within(dialog).queryByRole('radio', { name: /Client credentials/ })
+    ).toBeNull();
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Create and sign in' })
+    );
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Connect work' })
+    ).toBeVisible();
+    expect(mocks.bodies['POST /connections']).toMatchObject({
+      grant: 'authorization_code',
+      scopes: ['read'],
+      boundHosts: ['api.example.com'],
+    });
+  });
+
+  // A public client with a device URL signs in only with a code, so a
+  // manager's connection on it takes the device code grant.
+  it('signs in with a code on a public client', async () => {
+    const user = userEvent.setup();
+    const device = oauth2App({
+      clientType: OAuthClientType.public,
+      endpoints: {
+        tokenUrl: 'https://auth.example.com/token',
+        deviceUrl: 'https://auth.example.com/device',
+      },
+    });
+    routes([device]);
+    createdConnectionRoute(ConnectionGrant.device_code);
+    mocks.routes['GET /oauth-apps/{appId}'] = () => device;
+
+    const dialog = await openOAuth2Wizard(user);
+    await user.click(
+      await within(dialog).findByRole('radio', { name: /Example/ })
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Next' }));
+    await nameConnection(user, dialog);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Create and sign in' })
+    );
+
+    const connect = await screen.findByRole('dialog', { name: 'Connect work' });
+    expect(
+      within(connect).getByRole('button', { name: 'Get a sign-in code' })
+    ).toBeEnabled();
+    expect(mocks.bodies['POST /connections']).toMatchObject({
+      grant: 'device_code',
+    });
+  });
+});
+
+const MCP_URL = 'https://mcp.example.com/mcp';
+
+function mcpApp(overrides: Partial<OAuthApp> = {}): OAuthApp {
+  return app({
+    id: 'tracker-client',
+    name: 'Tracker',
+    provider: ConnectionProviderName.mcp,
+    clientId: 'tracker',
+    agent: false,
+    endpoints: {
+      authorizeUrl: 'https://auth.example.com/authorize',
+      tokenUrl: 'https://auth.example.com/token',
+    },
+    ...overrides,
+  });
+}
+
+/** The connection the MCP wizard creates, and its page. */
+function createdMCPRoute(): Connection {
+  const record: Connection = {
+    name: 'linear',
+    workspace: 'ops',
+    provider: ConnectionProviderName.mcp,
+    app: 'cimd-1',
+    grant: ConnectionGrant.authorization_code,
+    services: [],
+    scopes: [],
+    boundHosts: [],
+    resource: MCP_URL,
+    allowTokenExport: false,
+    status: ConnectionStatus.pending,
+    grantedScopes: [],
+    refreshTokenConfigured: false,
+    createdAt: '2026-11-01T00:00:00Z',
+    updatedAt: '2026-11-01T00:00:00Z',
+  };
+  created(record);
+  mocks.routes['GET /oauth-apps/{appId}'] = () =>
+    mcpApp({ id: 'cimd-1', kind: OAuthAppKind.cimd });
+  return record;
+}
+
+async function openMCPWizard(user: ReturnType<typeof userEvent.setup>) {
+  renderPage();
+  await user.click(
+    await screen.findByRole('button', { name: 'New connection' })
+  );
+  const dialog = await screen.findByRole('dialog');
+  await user.click(
+    within(dialog).getByRole('button', { name: /Any MCP server/ })
+  );
+  expect(
+    within(dialog).getByRole('heading', { name: 'Connect an MCP server' })
+  ).toBeVisible();
+  return dialog;
+}
+
+/** Fills the name and URL, and opens the advanced settings. */
+async function advanced(
+  user: ReturnType<typeof userEvent.setup>,
+  dialog: HTMLElement
+) {
+  await fill(user, within(dialog).getByLabelText('Name'), 'linear');
+  await fill(user, within(dialog).getByLabelText('MCP server URL'), MCP_URL);
+  await user.click(
+    within(dialog).getByRole('button', { name: 'Advanced settings' })
+  );
+}
+
+describe('MCP wizard', () => {
+  // The URL must be HTTPS, as the server requires, even to a loopback
+  // address. Without advanced settings, the server picks the client and
+  // the scopes, and the connect dialog opens on the new connection.
+  it('creates a connection from an HTTPS URL', async () => {
+    const user = userEvent.setup();
+    routes([]);
+    createdMCPRoute();
+
+    const dialog = await openMCPWizard(user);
+    await fill(user, within(dialog).getByLabelText('Name'), 'linear');
+    const url = within(dialog).getByLabelText('MCP server URL');
+    const create = within(dialog).getByRole('button', {
+      name: 'Create and sign in',
+    });
+    for (const insecure of [
+      'http://mcp.example.com/mcp',
+      'http://127.0.0.1:8080/mcp',
+    ]) {
+      await fill(user, url, insecure);
+      expect(within(dialog).getByText(/Use HTTPS/)).toBeVisible();
+      expect(create).toBeDisabled();
+      await user.clear(url);
+    }
+    await fill(user, url, `${MCP_URL}#tools`);
+    expect(within(dialog).getByText(/has a fragment/)).toBeVisible();
+    await user.clear(url);
+    await fill(user, url, MCP_URL);
+    await user.click(create);
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Connect linear' })
+    ).toBeVisible();
+    expect(mocks.bodies['POST /connections']).toEqual({
+      name: 'linear',
+      resource: MCP_URL,
+      services: [],
+    });
+  });
+
+  it('sends the chosen client kind and scopes', async () => {
+    const user = userEvent.setup();
+    routes([]);
+    createdMCPRoute();
+
+    const dialog = await openMCPWizard(user);
+    await advanced(user, dialog);
+    expect(
+      within(dialog).getByRole('radio', { name: /Automatic/ })
+    ).toBeChecked();
+    await user.click(
+      within(dialog).getByRole('radio', {
+        name: /Dynamic client registration/,
+      })
+    );
+    await fill(user, within(dialog).getByLabelText('Scopes'), 'read write');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Create and sign in' })
+    );
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Connect linear' })
+    ).toBeVisible();
+    expect(mocks.bodies['POST /connections']).toEqual({
+      name: 'linear',
+      resource: MCP_URL,
+      services: [],
+      scopes: ['read', 'write'],
+      client: 'dcr',
+    });
+  });
+
+  // Naming an app skips discovery, so the request carries the app and no
+  // client kind. Only an mcp app that a user registered, and that this
+  // server can sign in through, is offered: on a server without a public
+  // URL, neither a web client nor a public one qualifies.
+  it('names an mcp app an admin added', async () => {
+    const user = userEvent.setup();
+    routes(
+      [
+        mcpApp({ clientType: OAuthClientType.desktop }),
+        mcpApp({ id: 'web', name: 'Web MCP' }),
+        mcpApp({
+          id: 'public',
+          name: 'Public MCP',
+          clientType: OAuthClientType.public,
+        }),
+        mcpApp({ id: 'cimd-1', name: 'MCP auth', kind: OAuthAppKind.cimd }),
+        oauth2App(),
+      ],
+      DESKTOP_ONLY
+    );
+    createdMCPRoute();
+
+    const dialog = await openMCPWizard(user);
+    await advanced(user, dialog);
+    await user.click(
+      within(dialog).getByRole('radio', { name: /An MCP app an admin added/ })
+    );
+    const create = within(dialog).getByRole('button', {
+      name: 'Create and sign in',
+    });
+    expect(create).toBeDisabled();
+    await user.click(
+      await within(dialog).findByRole('radio', { name: /Tracker/ })
+    );
+    for (const hidden of [/Web MCP/, /Public MCP/, /MCP auth/, /Example/]) {
+      expect(within(dialog).queryByRole('radio', { name: hidden })).toBeNull();
+    }
+    await user.click(create);
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Connect linear' })
+    ).toBeVisible();
+    expect(mocks.bodies['POST /connections']).toEqual({
+      name: 'linear',
+      resource: MCP_URL,
+      services: [],
+      app: 'tracker-client',
+    });
+  });
+
+  // An authorization server that takes no CIMD client fails the create
+  // with the server's reason, which a DCR client may get past.
+  it('offers DCR when a chosen CIMD client is refused', async () => {
+    const user = userEvent.setup();
+    routes([]);
+    const refusal =
+      'authorization server https://auth.example.com takes no Client ID Metadata Document.';
+    const record = createdMCPRoute();
+    mocks.routes['POST /connections'] = ({ body }) =>
+      (body as { client?: string }).client === 'cimd'
+        ? new ApiFailure(400, { code: 'bad_request', message: refusal })
+        : record;
+
+    const dialog = await openMCPWizard(user);
+    await advanced(user, dialog);
+    await user.click(
+      within(dialog).getByRole('radio', {
+        name: /Client ID Metadata Document/,
+      })
+    );
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Create and sign in' })
+    );
+    expect(await within(dialog).findByRole('alert')).toHaveTextContent(refusal);
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Try again with DCR' })
+    );
+
+    expect(
+      await screen.findByRole('dialog', { name: 'Connect linear' })
+    ).toBeVisible();
+    expect(mocks.bodies['POST /connections']).toMatchObject({
+      client: 'dcr',
+    });
+  });
+
+  it('drops the MCP draft when a tile is picked', async () => {
+    const user = userEvent.setup();
+    routes([]);
+
+    const dialog = await openMCPWizard(user);
+    await advanced(user, dialog);
+    await user.click(
+      within(dialog).getByRole('radio', {
+        name: /Dynamic client registration/,
+      })
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Back' }));
+    await user.click(
+      within(dialog).getByRole('button', { name: /Any MCP server/ })
+    );
+
+    expect(within(dialog).getByLabelText('MCP server URL')).toHaveValue('');
+    await user.click(
+      within(dialog).getByRole('button', { name: 'Advanced settings' })
+    );
+    expect(
+      within(dialog).getByRole('radio', { name: /Automatic/ })
+    ).toBeChecked();
   });
 });

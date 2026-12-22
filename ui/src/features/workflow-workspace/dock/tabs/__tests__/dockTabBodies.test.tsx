@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
@@ -191,7 +191,7 @@ function Workspace({ children }: { children: ReactNode }) {
 }
 
 function renderAt(ui: ReactNode, url: string) {
-  return render(
+  const tree = () => (
     <SWRConfig value={{ provider: () => new Map(), shouldRetryOnError: false }}>
       <UserPreferencesProvider>
         <MemoryRouter initialEntries={[url]}>
@@ -205,6 +205,9 @@ function renderAt(ui: ReactNode, url: string) {
       </UserPreferencesProvider>
     </SWRConfig>
   );
+  const view = render(tree());
+  // Renders again with the current server.dag, as a refreshed DAG query does.
+  return { ...view, refresh: () => view.rerender(tree()) };
 }
 
 /** One registered body, as LogsDock mounts it, with a run picker. */
@@ -563,6 +566,27 @@ describe('dock tab bodies', () => {
       expect(screen.getByText('ok')).toBeInTheDocument();
     });
 
+    // A step writes its outputs as it ends: outputs read while it ran are
+    // read again when it ends, without waiting for a later change.
+    it('reads the outputs again when the step ends', async () => {
+      setLatest(run('run-1', [node('a', NodeStatus.Running)], Status.Running));
+      serveStepOutputs({ outputs: [] });
+      const view = await renderBody('outputs', `/dags/${FILE_NAME}`, 'a');
+      expect(
+        await screen.findByText('No outputs in this run')
+      ).toBeInTheDocument();
+
+      serveStepOutputs({
+        outputs: [
+          { name: 'token', value: 'abc123', truncated: false, size: 6 },
+        ],
+      });
+      setLatest(run('run-1', [node('a')], Status.Success));
+      view.refresh();
+
+      expect(await screen.findByText('abc123')).toBeInTheDocument();
+    });
+
     it('says that the step has no outputs', async () => {
       serveStepOutputs({ outputs: [] });
       await renderBody('outputs', `/dags/${FILE_NAME}`, 'a');
@@ -627,6 +651,44 @@ describe('dock tab bodies', () => {
       expect((propsOf('humanTasks').dagRun as ApiDAGRunDetails).dagRunId).toBe(
         'run-1'
       );
+    });
+
+    it('shows the approval resume alert for a queued run with an unpublished approval resume', async () => {
+      const queuedPending = run(
+        'run-queued',
+        [node('gate', NodeStatus.Success, { step: { approval: {} } })],
+        Status.Queued,
+        { approvalResumePending: true }
+      );
+      setLatest(queuedPending);
+      await renderBody('actions');
+      expect(screen.getByTestId('leaf-approvalResume')).toBeInTheDocument();
+    });
+
+    it('shows the approval resume alert on the approval step for a queued unpublished approval resume', async () => {
+      const queuedPending = run(
+        'run-queued',
+        [node('gate', NodeStatus.Success, { step: { approval: {} } })],
+        Status.Queued,
+        { approvalResumePending: true }
+      );
+      setLatest(queuedPending);
+      await renderBody('actions', `/dags/${FILE_NAME}`, 'gate');
+      expect(screen.getByTestId('leaf-approvalResume')).toBeInTheDocument();
+    });
+
+    it('hides the approval resume alert for a healthy indexed queued run', async () => {
+      setLatest(
+        run(
+          'run-queued-healthy',
+          [node('gate', NodeStatus.Success, { step: { approval: {} } })],
+          Status.Queued
+        )
+      );
+      await renderBody('actions');
+      expect(
+        screen.queryByTestId('leaf-approvalResume')
+      ).not.toBeInTheDocument();
     });
 
     it('refreshes the run when a human task changes', async () => {

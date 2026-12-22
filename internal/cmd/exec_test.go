@@ -1,9 +1,11 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
 
 import (
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/dagucloud/dagu/v2/internal/cmd"
@@ -12,12 +14,13 @@ import (
 )
 
 func TestExecCommand(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name        string
 		args        []string
 		expectErr   string
 		expectedOut []string
-		env         map[string]string
 	}{
 		{
 			name:        "ExecBasicCommand",
@@ -39,22 +42,12 @@ func TestExecCommand(t *testing.T) {
 			args:      []string{"exec", "--dotenv", "missing.env", "--", "sh", "-c", "echo hi"},
 			expectErr: "dotenv file",
 		},
-		{
-			name: "ExecWorkerLabelWithoutQueue",
-			args: []string{"exec", "--worker-label", "role=batch", "--", "sh", "-c", "echo hi"},
-			env: map[string]string{
-				"DAGU_QUEUE_ENABLED": "false",
-			},
-			expectErr: "worker selector requires queues",
-		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			// Not using t.Parallel because SetupCommand manipulates process-wide env vars.
-			for k, v := range tc.env {
-				t.Setenv(k, v)
-			}
+			t.Parallel()
+
 			th := test.SetupCommand(t)
 			run := cmd.Exec()
 
@@ -75,4 +68,32 @@ func TestExecCommand(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A command run is no run of a DAG file, so a base config that disables DAGs
+// leaves it enabled: the command runs, and so does a retry of its run.
+func TestExecUnderDisablingBaseConfig(t *testing.T) {
+	t.Parallel()
+
+	th := test.SetupCommand(t)
+	base := filepath.Join(t.TempDir(), "base.yaml")
+	require.NoError(t, os.WriteFile(base, []byte("disabled: true\n"), 0o600))
+	th.RunCommand(t, cmd.Exec(), test.CmdTest{
+		Args: []string{"exec", "--run-id=exec-under-base", "--name", "exec-under-base", "--base", base, "--", "sh", "-c", "echo hi"},
+	})
+	th.RunCommand(t, cmd.Retry(), test.CmdTest{
+		Args: []string{"retry", "--run-id=exec-under-base", "exec-under-base"},
+	})
+}
+
+// The dagu binary runs with queues turned off through its environment, so
+// the test runs in parallel.
+func TestExecWorkerLabelWithoutQueue(t *testing.T) {
+	t.Parallel()
+
+	th := test.SetupCommand(t, test.WithBuiltExecutable())
+	output, err := test.RunBuiltCLICommand(t, th.Helper, []string{"DAGU_QUEUE_ENABLED=false"},
+		"exec", "--worker-label", "role=batch", "--", "sh", "-c", "echo hi")
+	require.Error(t, err)
+	require.Contains(t, string(output), "worker selector requires queues")
 }

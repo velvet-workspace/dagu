@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package intg_test
@@ -49,6 +49,16 @@ func indentTestScript(script string, spaces int) string {
 		lines[i] = indent + line
 	}
 	return strings.Join(lines, "\n")
+}
+
+// parallelUnlessWindows marks t parallel except on Windows, where the tests
+// that call it run one at a time.
+func parallelUnlessWindows(t *testing.T) {
+	t.Helper()
+
+	if runtime.GOOS != "windows" {
+		t.Parallel()
+	}
 }
 
 func requireLinuxContainerRuntime(t *testing.T) {

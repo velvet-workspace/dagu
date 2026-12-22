@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package scheduler
@@ -7,6 +7,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -486,6 +488,83 @@ func TestRetryScannerSkipsRetryDisabledRun(t *testing.T) {
 	}
 }
 
+// TestRetryScannerSkipsUnsettledRun verifies that automatic DAG-level retries
+// skip a failed run with an unsettled failed node across summary, summary
+// without nodes, and legacy scan paths (#4893).
+func TestRetryScannerSkipsUnsettledRun(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name   string
+		listed func(stored *ir.DAGRunStatus) *ir.DAGRunStatus
+	}{
+		{
+			name: "Summary",
+			listed: func(stored *ir.DAGRunStatus) *ir.DAGRunStatus {
+				return cloneRetryStatus(stored)
+			},
+		},
+		{
+			name: "SummaryWithoutNodes",
+			listed: func(stored *ir.DAGRunStatus) *ir.DAGRunStatus {
+				listed := cloneRetryStatus(stored)
+				listed.Nodes = nil
+				return listed
+			},
+		},
+		{
+			name: "Legacy",
+			listed: func(stored *ir.DAGRunStatus) *ir.DAGRunStatus {
+				listed := cloneRetryStatus(stored)
+				listed.ProcGroup = ""
+				return listed
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			now := time.Date(2026, 3, 14, 14, 0, 0, 0, time.UTC)
+			dag := &ir.DAG{
+				Name:        "unsettled-run",
+				Location:    "/tmp/unsettled-run.yaml",
+				RetryPolicy: &ir.DAGRetryPolicy{Limit: 3, Interval: time.Minute, MaxInterval: 10 * time.Minute},
+			}
+			status := &ir.DAGRunStatus{
+				Name:         dag.Name,
+				DAGRunID:     "run-1",
+				AttemptID:    "att-1",
+				Status:       ir.Failed,
+				FinishedAt:   now.Add(-2 * time.Minute).Format(time.RFC3339),
+				ScheduleTime: now.Add(-10 * time.Minute).Format(time.RFC3339),
+				Nodes: []*ir.Node{
+					{
+						Step:      ir.Step{Name: "click"},
+						Status:    ir.NodeFailed,
+						Error:     "unconfirmed click",
+						Unsettled: true,
+					},
+				},
+			}
+			store := newRetryScannerStore(dag, status)
+			queueStore := &testutil.MockQueueStore{}
+
+			scanner, err := NewRetryScanner(store.repository(), queueStore, nil, 24*time.Hour, func() time.Time { return now })
+			require.NoError(t, err)
+
+			listed := tt.listed(store.mustStatus(status.DAGRun()))
+			require.NoError(t, scanner.processFailedRun(context.Background(), listed, now))
+
+			latest := store.mustStatus(status.DAGRun())
+			assert.Equal(t, ir.Failed, latest.Status)
+			assert.Equal(t, 0, latest.AutoRetryCount)
+			queueStore.AssertNotCalled(t, "Enqueue", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		})
+	}
+}
+
 func TestRetryScannerScanEnqueuesRetryWithoutLiveTargets(t *testing.T) {
 	t.Parallel()
 
@@ -744,6 +823,101 @@ func TestRetryScannerRetriesBackfillRunUnlessPaused(t *testing.T) {
 			assert.Equal(t, "bf123456", retried.BackfillID)
 		})
 	}
+}
+
+// The retries of a disabled DAG wait, a backfill run's too, until the DAG is
+// enabled again.
+func TestRetryScannerHoldsRetriesOfADisabledDAG(t *testing.T) {
+	t.Parallel()
+
+	for _, backfillID := range []string{"", "bf123456"} {
+		t.Run(fmt.Sprintf("backfill=%q", backfillID), func(t *testing.T) {
+			t.Parallel()
+			now := time.Date(2026, 3, 14, 14, 0, 0, 0, time.UTC)
+			dag := &ir.DAG{
+				Name:        "retry-dag",
+				Location:    "/tmp/retry-dag.yaml",
+				RetryPolicy: &ir.DAGRetryPolicy{Limit: 3, Interval: time.Minute, MaxInterval: 10 * time.Minute},
+			}
+			status := &ir.DAGRunStatus{
+				Name:         dag.Name,
+				DAGRunID:     "run-1",
+				AttemptID:    "att-1",
+				Status:       ir.Failed,
+				BackfillID:   backfillID,
+				FinishedAt:   now.Add(-2 * time.Minute).Format(time.RFC3339),
+				ScheduleTime: now.Add(-time.Hour).Format(time.RFC3339),
+			}
+			store := newRetryScannerStore(dag, status)
+			queueStore := &testutil.MockQueueStore{}
+			scanner, err := NewRetryScanner(
+				store.repository(),
+				queueStore,
+				func(context.Context, string) (bool, error) { return false, nil },
+				24*time.Hour,
+				func() time.Time { return now },
+			)
+			require.NoError(t, err)
+			disabled := true
+			scanner.isDisabled = func(context.Context, *ir.DAG) bool { return disabled }
+
+			require.NoError(t, scanner.scan(context.Background()))
+			queueStore.AssertNotCalled(t, "Enqueue", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			assert.Equal(t, ir.Failed, store.mustStatus(status.DAGRun()).Status)
+
+			disabled = false
+			queueStore.On("Enqueue", mock.Anything, dag.ProcGroup(), mock.Anything, status.DAGRun()).Return(nil).Once()
+			require.NoError(t, scanner.scan(context.Background()))
+			queueStore.AssertExpectations(t)
+			assert.Equal(t, ir.Queued, store.mustStatus(status.DAGRun()).Status)
+		})
+	}
+}
+
+// A due retry reads whether its DAG is disabled from the file its run came
+// from, which only the DAG saved with the run records.
+func TestRetryScannerHoldsRetryWhileFileDisabled(t *testing.T) {
+	t.Parallel()
+
+	file := filepath.Join(t.TempDir(), "retry-dag.yaml")
+	writeDAG := func(content string) {
+		require.NoError(t, os.WriteFile(file, []byte(content), 0o600))
+	}
+	writeDAG("disabled: true\nsteps:\n  - run: echo hi\n")
+	now := time.Date(2026, 3, 14, 14, 0, 0, 0, time.UTC)
+	dag := &ir.DAG{
+		Name:        "retry-dag",
+		SourceFile:  file,
+		RetryPolicy: &ir.DAGRetryPolicy{Limit: 3, Interval: time.Minute, MaxInterval: 10 * time.Minute},
+	}
+	status := &ir.DAGRunStatus{
+		Name:       dag.Name,
+		DAGRunID:   "run-1",
+		AttemptID:  "att-1",
+		Status:     ir.Failed,
+		FinishedAt: now.Add(-2 * time.Minute).Format(time.RFC3339),
+	}
+	store := newRetryScannerStore(dag, status)
+	queueStore := &testutil.MockQueueStore{}
+	scanner, err := NewRetryScanner(
+		store.repository(),
+		queueStore,
+		func(context.Context, string) (bool, error) { return false, nil },
+		24*time.Hour,
+		func() time.Time { return now },
+	)
+	require.NoError(t, err)
+	scanner.isDisabled = newDisabledChecker(nil)
+
+	require.NoError(t, scanner.scan(context.Background()))
+	queueStore.AssertNotCalled(t, "Enqueue", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	assert.Equal(t, ir.Failed, store.mustStatus(status.DAGRun()).Status)
+
+	writeDAG("steps:\n  - run: echo hi\n")
+	queueStore.On("Enqueue", mock.Anything, dag.ProcGroup(), mock.Anything, status.DAGRun()).Return(nil).Once()
+	require.NoError(t, scanner.scan(context.Background()))
+	queueStore.AssertExpectations(t)
+	assert.Equal(t, ir.Queued, store.mustStatus(status.DAGRun()).Status)
 }
 
 func TestRetryScannerLeavesRetryPendingWhenSuspensionReadFails(t *testing.T) {

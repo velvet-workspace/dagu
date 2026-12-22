@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package dagrun_test
@@ -16,6 +16,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	filedagrun "github.com/dagucloud/dagu/v2/internal/persis/file/dagrun"
+	persistestutil "github.com/dagucloud/dagu/v2/internal/persis/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -23,6 +24,8 @@ import (
 const partialStatusLine = `{"name":"cut short`
 
 func TestStoreLatestAttemptUsesPersistedLatestPointer(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	baseDir := t.TempDir()
 	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{})
@@ -51,9 +54,43 @@ func TestStoreLatestAttemptUsesPersistedLatestPointer(t *testing.T) {
 	require.Equal(t, ir.Succeeded, status.Status)
 }
 
+// ListAttempts lists a run's attempts newest first in the order the store
+// created them, including one that holds no status yet, and leaves out a
+// hidden attempt.
+func TestRepositoryListAttempts(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	repository := newFileRepository(t.TempDir(), persis.DAGRunRepositoryOptions{})
+	dag := &ir.DAG{Name: "list-attempts"}
+	startedAt := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	ref := ir.NewDAGRunRef(dag.Name, "run-1")
+
+	first, err := repository.CreateAttempt(ctx, dag, startedAt, ref.ID, persis.DAGRunCreateAttemptOptions{})
+	require.NoError(t, err)
+	require.NoError(t, first.Open(ctx))
+	require.NoError(t, first.Write(ctx, ir.DAGRunStatus{Name: dag.Name, DAGRunID: ref.ID, AttemptID: first.ID(), Status: ir.Failed}))
+	require.NoError(t, first.Close(ctx))
+	hidden, err := repository.CreateAttempt(ctx, dag, startedAt.Add(time.Minute), ref.ID, persis.DAGRunCreateAttemptOptions{Retry: true})
+	require.NoError(t, err)
+	require.NoError(t, hidden.Hide(ctx))
+	statusless, err := repository.CreateAttempt(ctx, dag, startedAt.Add(2*time.Minute), ref.ID, persis.DAGRunCreateAttemptOptions{Retry: true})
+	require.NoError(t, err)
+
+	attempts, err := repository.ListAttempts(ctx, ref)
+	require.NoError(t, err)
+	ids := make([]string, 0, len(attempts))
+	for _, attempt := range attempts {
+		ids = append(ids, attempt.ID())
+	}
+	require.Equal(t, []string{statusless.ID(), first.ID()}, ids)
+}
+
 // A newer run without a visible attempt, such as one whose creation was cut
 // short, does not hide the latest run when the latest pointer is gone.
 func TestStoreLatestAttemptSkipsStatuslessRun(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	baseDir := t.TempDir()
 	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{})
@@ -86,6 +123,8 @@ func TestStoreLatestAttemptSkipsStatuslessRun(t *testing.T) {
 // stays empty until its first status is written. An attempt left there by a
 // crash has no status.
 func TestStoreEmptyStatusFileHasNoStatus(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	repository := newFileRepository(t.TempDir(), persis.DAGRunRepositoryOptions{})
 	dag := &ir.DAG{Name: "empty-status"}
@@ -102,6 +141,8 @@ func TestStoreEmptyStatusFileHasNoStatus(t *testing.T) {
 // A crash during the first write leaves a line without its newline. An attempt
 // with only that line has no status.
 func TestStorePartialStatusLineIsNoStatus(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	baseDir := t.TempDir()
 	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{})
@@ -114,6 +155,8 @@ func TestStorePartialStatusLineIsNoStatus(t *testing.T) {
 
 // The same crash on a later write leaves the status before it readable.
 func TestStorePartialLaterLineKeepsStatus(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	baseDir := t.TempDir()
 	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{})
@@ -132,6 +175,8 @@ func TestStorePartialLaterLineKeepsStatus(t *testing.T) {
 // A newer run with a partial status does not hide the latest run when the latest
 // pointer is gone.
 func TestStoreLatestAttemptSkipsPartialStatus(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	baseDir := t.TempDir()
 	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{})
@@ -155,7 +200,60 @@ func TestStoreLatestAttemptSkipsPartialStatus(t *testing.T) {
 	require.Equal(t, "run-1", status.DAGRunID)
 }
 
+// A DAG without a run has no latest run, while a DAG whose only run holds no
+// status yet has one that cannot be read. Callers answer the two differently.
+func TestStoreLatestAttemptWithoutStatus(t *testing.T) {
+	t.Parallel()
+
+	startedAt := time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC)
+	for name, options := range map[string]persis.DAGRunRepositoryOptions{
+		"AllHistory": {},
+		"Today": {
+			LatestStatusToday: true,
+			Location:          time.UTC,
+			Now:               func() time.Time { return startedAt.Add(time.Hour) },
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			baseDir := t.TempDir()
+			repository := newFileRepository(baseDir, options)
+
+			_, err := repository.LatestAttempt(ctx, "dag", persis.DAGRunLatestAttemptOptions{})
+			require.ErrorIs(t, err, dagrun.ErrDAGRunIDNotFound)
+
+			createStatuslessRunDir(t, baseDir, "dag", startedAt, "run-1")
+			_, err = repository.LatestAttempt(ctx, "dag", persis.DAGRunLatestAttemptOptions{})
+			require.ErrorIs(t, err, dagrun.ErrNoStatusData)
+			require.NotErrorIs(t, err, dagrun.ErrDAGRunIDNotFound)
+		})
+	}
+}
+
+// A day of runs that cannot be read leaves the latest run unknown, so the
+// lookup fails instead of reporting that the DAG has no run.
+func TestStoreLatestAttemptUnreadableDay(t *testing.T) {
+	persistestutil.SkipIfPOSIXPermissionErrorsUnsupported(t)
+	t.Parallel()
+
+	ctx := context.Background()
+	baseDir := t.TempDir()
+	repository := newFileRepository(baseDir, persis.DAGRunRepositoryOptions{})
+	statusFile := createStatuslessRunDir(t, baseDir, "unreadable-day", time.Now(), "run-1")
+	dayDir := filepath.Dir(filepath.Dir(filepath.Dir(statusFile)))
+	require.NoError(t, os.Chmod(dayDir, 0o000))
+	t.Cleanup(func() { _ = os.Chmod(dayDir, 0o750) })
+
+	_, err := repository.LatestAttempt(ctx, "unreadable-day", persis.DAGRunLatestAttemptOptions{})
+	require.Error(t, err)
+	require.NotErrorIs(t, err, dagrun.ErrDAGRunIDNotFound)
+}
+
 func TestUpdateLatestAttemptPointerHonorsCanceledContext(t *testing.T) {
+	t.Parallel()
+
 	ctx := context.Background()
 	baseDir := t.TempDir()
 	dagName := "latest-pointer-canceled"

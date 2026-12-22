@@ -1,9 +1,12 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
 import { translateStatic } from '@/i18n/translateStatic';
 import { DOCK_TAB_LABELS } from '../dock/DockTabStrip';
+import { preloadStaticCatalogs } from '@/test/catalogs';
+
+preloadStaticCatalogs();
 
 describe('Japanese wording of the dock and the run list', () => {
   // The dock toggle (Logs) and its Log tab were both ログ.

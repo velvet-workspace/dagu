@@ -21,6 +21,22 @@ export type PathsConfig = {
 
 export type AuthMode = 'none' | 'basic' | 'builtin';
 
+/**
+ * How Dagu was installed. desktop, apt, dnf, and managed-copy come from an
+ * install-owner marker and leave updates to its owner.
+ */
+type InstallMethod =
+  | 'unknown'
+  | 'binary'
+  | 'homebrew'
+  | 'snap'
+  | 'container'
+  | 'go install'
+  | 'desktop'
+  | 'apt'
+  | 'dnf'
+  | 'managed-copy';
+
 export type LicenseStatus = {
   valid: boolean;
   plan: string;
@@ -66,11 +82,12 @@ export type Config = {
   gitSyncEnabled: boolean;
   /** Whether the server's experimental_connections switch is on. */
   connectionsEnabled?: boolean;
+  /** Whether the server's experimental_projects switch is on. */
+  projectsEnabled?: boolean;
   updateAvailable: boolean;
   latestVersion: string;
   upgradeCommand: string;
-  /** How Dagu was installed, such as binary, homebrew, or container. */
-  installMethod: string;
+  installMethod: InstallMethod;
   restartRequired: boolean;
   restartCommand: string;
   restartStopsRuns: boolean;

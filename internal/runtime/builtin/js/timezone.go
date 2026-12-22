@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package js
@@ -395,16 +395,16 @@ func applyDateFields(t time.Time, loc *time.Location, startIdx int, args []goja.
 		return 0, false
 	}
 	fields := dateFields(t)
+	targets := fields[startIdx:]
 	for i, arg := range args {
-		idx := startIdx + i
-		if idx >= len(fields) {
+		if i >= len(targets) {
 			break
 		}
 		v, ok := finiteIntArg(arg)
 		if !ok {
 			return 0, false
 		}
-		fields[idx] = v
+		targets[i] = v
 	}
 	return makeLocalTimeMillis(fields, loc)
 }

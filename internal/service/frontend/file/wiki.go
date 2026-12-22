@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package file
@@ -7,6 +7,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,6 +17,9 @@ import (
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/pagination"
 	persisfile "github.com/dagucloud/dagu/v2/internal/persis/file"
 	filewiki "github.com/dagucloud/dagu/v2/internal/persis/file/wiki"
@@ -28,6 +33,8 @@ const (
 	// and the directory of its revisions and page metadata in the project's
 	// state directory.
 	projectWikiDirName = "wiki"
+	// pageFileExt is the extension of a wiki page file.
+	pageFileExt = ".md"
 	// migratedWikiCheckInterval bounds how often the registry is read for
 	// the projects that migration made. Every process checks the registry
 	// for changes as often.
@@ -45,8 +52,12 @@ type projectWikis struct {
 	cfg      *config.Config
 	registry project.Registry
 	// shared is the store of the default wiki directory.
-	shared   wiki.PageStore
+	shared   *filewiki.Store
 	defaults *wikiView
+	// foldCase reports whether the file system of the default wiki directory
+	// ignores letter case, so that names differing only in case name one
+	// directory.
+	foldCase bool
 
 	mu        sync.Mutex
 	checkedAt time.Time
@@ -57,14 +68,22 @@ type projectWikis struct {
 	// own holds the stores of projects with wiki directories of their own,
 	// keyed by project ID.
 	own map[string]*filewiki.Store
+	// opening holds a lock per project ID, so opening one project's store,
+	// which can move its wiki history, holds up no other project's wiki.
+	opening map[string]*sync.Mutex
 }
 
-func newProjectWikis(cfg *config.Config, registry project.Registry, shared wiki.PageStore) *projectWikis {
+func newProjectWikis(cfg *config.Config, registry project.Registry, shared *filewiki.Store) *projectWikis {
 	w := &projectWikis{
 		cfg:      cfg,
 		registry: registry,
 		shared:   shared,
+		// The probe looks up the wiki directory's name in its parent, so it
+		// tests the file system that holds the wiki directory, such as a
+		// mounted DAGs directory, rather than the one above it.
+		foldCase: fileutil.IsCaseInsensitiveFS(filepath.Join(cfg.Paths.WikiDir, "x")),
 		own:      make(map[string]*filewiki.Store),
+		opening:  make(map[string]*sync.Mutex),
 	}
 	w.defaults = &wikiView{store: shared, excluded: w.migratedRoots}
 	return w
@@ -83,41 +102,142 @@ func (w *projectWikis) storeOf(ctx context.Context, p project.Project) (wiki.Pag
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(paths.DAGsDir, projectWikiDirName)
-	if p.MigratedFrom != "" {
-		exists, err := dirExists(dir)
-		if err != nil {
-			return nil, err
-		}
-		if !exists {
-			return &wikiView{store: w.shared, root: w.inPlaceRoot(p.MigratedFrom)}, nil
-		}
+	dir, inPlace, err := persisfile.ProjectWikiDir(w.cfg, p)
+	if err != nil {
+		return nil, err
 	}
-	return w.ownStore(p, paths, dir)
+	if inPlace {
+		return &wikiView{store: w.shared, root: w.inPlaceRoot(p.MigratedFrom)}, nil
+	}
+	return w.ownStore(ctx, p, paths, dir)
 }
 
-func (w *projectWikis) ownStore(p project.Project, paths config.ProjectPaths, dir string) (*filewiki.Store, error) {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	if store, ok := w.own[p.ID]; ok {
-		return store, nil
-	}
-	// Opening a store creates its directory, which must not bring back the
-	// DAG directory of a missing project.
+func (w *projectWikis) ownStore(ctx context.Context, p project.Project, paths config.ProjectPaths, dir string) (wiki.PageStore, error) {
+	opening := w.openingLock(p.ID)
+	opening.Lock()
+	defer opening.Unlock()
+	// A store writes its directory, which must not bring back the DAG
+	// directory of a missing project, also when the store was opened
+	// before that directory went away.
 	exists, err := dirExists(paths.DAGsDir)
 	if err != nil {
 		return nil, err
 	}
 	if !exists {
-		return nil, fmt.Errorf("project %q has no DAG directory %s: %w", p.Name, paths.DAGsDir, os.ErrNotExist)
+		return missingWiki{
+			err: fmt.Errorf("project %q has no DAG directory %s: %w", p.Name, paths.DAGsDir, os.ErrNotExist),
+		}, nil
+	}
+	if store := w.cachedStore(p.ID); store != nil {
+		return store, nil
 	}
 	stateDir := filepath.Join(paths.OtherStateDir, projectWikiDirName)
 	store, err := filewiki.New(dir, filewiki.WithDataDir(stateDir), filewiki.WithMetadataDir(stateDir))
 	if err != nil {
 		return nil, fmt.Errorf("wiki store of project %q: %w", p.Name, err)
 	}
+	if p.MigratedFrom != "" {
+		// The pages' history follows them out of the default wiki directory.
+		// The store is kept only once it holds that history, so a move that
+		// fails is tried again on the next open.
+		inRoot := w.inPlaceDirs(p.MigratedFrom)
+		if err := w.shared.MoveHistory(ctx, inRoot, store); err != nil {
+			return nil, fmt.Errorf("move the wiki history of project %q: %w", p.Name, err)
+		}
+		w.warnLeftPages(ctx, p, inRoot)
+	}
+	w.mu.Lock()
 	w.own[p.ID] = store
+	w.mu.Unlock()
 	return store, nil
+}
+
+func (w *projectWikis) openingLock(id string) *sync.Mutex {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	lock, ok := w.opening[id]
+	if !ok {
+		lock = new(sync.Mutex)
+		w.opening[id] = lock
+	}
+	return lock
+}
+
+func (w *projectWikis) cachedStore(id string) *filewiki.Store {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.own[id]
+}
+
+// inPlaceDirs returns a function that reports whether a top-level directory
+// of the default wiki directory holds the pages of the migrated project from
+// workspace name, by the rule inPlaceRoot follows. Call it after
+// migratedRoots.
+func (w *projectWikis) inPlaceDirs(name string) func(dir string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if inAnyCase(name, slices.Collect(maps.Keys(w.onDisk)), w.foldCase) {
+		return func(dir string) bool { return strings.EqualFold(dir, name) }
+	}
+	return func(dir string) bool { return dir == name }
+}
+
+// inAnyCase reports whether the in-place directory of the migrated project
+// from workspace name matches name without regard to case. It does only on
+// a file system that ignores case, where such names are one directory, and
+// only while no other of names differs from name only in case. Otherwise
+// the directory is spelled exactly as name. The rule cannot follow the
+// directories on disk, since moving the project's own directory away
+// leaves the others.
+func inAnyCase(name string, names []string, foldCase bool) bool {
+	return foldCase && !slices.ContainsFunc(names, func(other string) bool {
+		return other != name && strings.EqualFold(other, name)
+	})
+}
+
+// warnLeftPages logs the pages left in the v2 wiki directory of p, a
+// migrated project with a wiki directory of its own. Those pages show in no
+// project's wiki.
+func (w *projectWikis) warnLeftPages(ctx context.Context, p project.Project, inRoot func(dir string) bool) {
+	dirs, err := w.wikiDirNames([]string{p.MigratedFrom})
+	if err != nil {
+		logger.Warn(ctx, "Failed to look for wiki pages left behind", tag.Name(p.Name), tag.Error(err))
+		return
+	}
+	for _, dir := range dirs {
+		if !inRoot(dir) {
+			continue
+		}
+		path := filepath.Join(w.cfg.Paths.WikiDir, dir)
+		count, err := countPages(path)
+		if err != nil {
+			logger.Warn(ctx, "Failed to look for wiki pages left behind", tag.Name(p.Name), tag.Dir(path), tag.Error(err))
+			continue
+		}
+		if count > 0 {
+			logger.Warn(ctx, "Wiki pages left in the v2 directory show in no project's wiki; move them to the project's wiki directory",
+				tag.Name(p.Name), tag.Dir(path), tag.Count(count))
+		}
+	}
+}
+
+// countPages returns the number of page files under dir, outside the hidden
+// directories, which hold no pages.
+func countPages(dir string) (int, error) {
+	count := 0
+	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && path != dir && strings.HasPrefix(d.Name(), ".") {
+			return filepath.SkipDir
+		}
+		if d.Type().IsRegular() && strings.HasSuffix(d.Name(), pageFileExt) {
+			count++
+		}
+		return nil
+	})
+	return count, err
 }
 
 // migratedRoots returns the v2 workspace names of the projects that
@@ -149,6 +269,11 @@ func (w *projectWikis) migratedRoots(ctx context.Context) ([]string, error) {
 			delete(w.own, id)
 		}
 	}
+	for id := range w.opening {
+		if !live[id] {
+			delete(w.opening, id)
+		}
+	}
 	dirs, err := w.wikiDirNames(names)
 	if err != nil {
 		return nil, err
@@ -157,7 +282,10 @@ func (w *projectWikis) migratedRoots(ctx context.Context) ([]string, error) {
 	roots := slices.Clone(names)
 	onDisk := make(map[string]string, len(names))
 	for _, name := range names {
-		onDisk[name] = diskSpelling(name, dirs)
+		onDisk[name] = name
+		if inAnyCase(name, names, w.foldCase) {
+			onDisk[name] = diskSpelling(name, dirs)
+		}
 		for _, dir := range dirs {
 			if strings.EqualFold(dir, name) && !slices.Contains(roots, dir) {
 				roots = append(roots, dir)
@@ -169,8 +297,9 @@ func (w *projectWikis) migratedRoots(ctx context.Context) ([]string, error) {
 }
 
 // inPlaceRoot returns the directory under the default wiki directory that
-// holds the pages of the migrated project from workspace name. Call it
-// after migratedRoots.
+// holds the pages of the migrated project from workspace name: the one on
+// disk that matches name without regard to case when inAnyCase says so, and
+// otherwise the one spelled as name. Call it after migratedRoots.
 func (w *projectWikis) inPlaceRoot(name string) string {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -546,4 +675,272 @@ func (v *wikiView) PathExists(ctx context.Context, id string) (pageExists, direc
 		return false, false, err
 	}
 	return v.store.PathExists(ctx, storedID)
+}
+
+func (v *wikiView) ExactDirectoryExists(ctx context.Context, id string) (bool, error) {
+	storedID, ok, err := v.stored(ctx, id)
+	if err != nil || !ok {
+		return false, err
+	}
+	return v.store.ExactDirectoryExists(ctx, storedID)
+}
+
+// projectWiki is the wiki of one registered project. Each call opens the
+// project's wiki again, so a migrated project moves to its own wiki
+// directory as soon as that directory exists.
+type projectWiki struct {
+	wikis   *projectWikis
+	project project.Project
+}
+
+// dirOf returns the wiki directory in the DAG directory of p, a registered
+// project other than the default one, whether or not it exists. The pages
+// of a project migrated from a v2 workspace stay in the default wiki
+// directory until that directory appears.
+func (w *projectWikis) dirOf(_ context.Context, p project.Project) (string, error) {
+	paths, err := persisfile.ProjectStorePaths(w.cfg, p.Name)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(paths.DAGsDir, projectWikiDirName), nil
+}
+
+// projectStore returns the wiki of p, a registered project.
+func (w *projectWikis) projectStore(p project.Project) wiki.PageStore {
+	return projectWiki{wikis: w, project: p}
+}
+
+func (p projectWiki) store(ctx context.Context) (wiki.PageStore, error) {
+	return p.wikis.storeOf(ctx, p.project)
+}
+
+func (p projectWiki) List(ctx context.Context, opts wiki.ListPagesOptions) (*pagination.PaginatedResult[*wiki.PageTreeNode], error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.List(ctx, opts)
+}
+
+func (p projectWiki) ListFlat(ctx context.Context, opts wiki.ListPagesOptions) (*pagination.PaginatedResult[wiki.PageMetadata], error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.ListFlat(ctx, opts)
+}
+
+func (p projectWiki) Get(ctx context.Context, id string) (*wiki.Page, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.Get(ctx, id)
+}
+
+func (p projectWiki) Create(ctx context.Context, id, content string) error {
+	s, err := p.store(ctx)
+	if err != nil {
+		return err
+	}
+	return s.Create(ctx, id, content)
+}
+
+func (p projectWiki) Update(ctx context.Context, id, content string) error {
+	s, err := p.store(ctx)
+	if err != nil {
+		return err
+	}
+	return s.Update(ctx, id, content)
+}
+
+func (p projectWiki) Delete(ctx context.Context, id string) error {
+	s, err := p.store(ctx)
+	if err != nil {
+		return err
+	}
+	return s.Delete(ctx, id)
+}
+
+func (p projectWiki) DeleteBatch(ctx context.Context, ids []string) ([]string, []wiki.DeleteError, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.DeleteBatch(ctx, ids)
+}
+
+func (p projectWiki) Rename(ctx context.Context, oldID, newID string) error {
+	s, err := p.store(ctx)
+	if err != nil {
+		return err
+	}
+	return s.Rename(ctx, oldID, newID)
+}
+
+func (p projectWiki) Backlinks(ctx context.Context, target, pathPrefix string) ([]wiki.PageMetadata, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.Backlinks(ctx, target, pathPrefix)
+}
+
+func (p projectWiki) ListRevisions(ctx context.Context, id string) ([]wiki.PageRevision, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.ListRevisions(ctx, id)
+}
+
+func (p projectWiki) GetRevision(ctx context.Context, id, rev string) (*wiki.PageRevision, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.GetRevision(ctx, id, rev)
+}
+
+func (p projectWiki) PutAttachment(ctx context.Context, id, name string, content io.Reader) (*wiki.PageAttachment, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.PutAttachment(ctx, id, name, content)
+}
+
+func (p projectWiki) OpenAttachment(ctx context.Context, id, name string) (io.ReadCloser, *wiki.PageAttachment, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	return s.OpenAttachment(ctx, id, name)
+}
+
+func (p projectWiki) Search(ctx context.Context, query string) ([]*wiki.PageSearchResult, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.Search(ctx, query)
+}
+
+func (p projectWiki) SearchCursor(ctx context.Context, opts wiki.SearchPagesOptions) (*pagination.CursorResult[wiki.PageSearchResult], error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.SearchCursor(ctx, opts)
+}
+
+func (p projectWiki) SearchMatches(ctx context.Context, id string, opts wiki.SearchPageMatchesOptions) (*pagination.CursorResult[*textsearch.Match], error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.SearchMatches(ctx, id, opts)
+}
+
+func (p projectWiki) PathExists(ctx context.Context, id string) (bool, bool, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return false, false, err
+	}
+	return s.PathExists(ctx, id)
+}
+
+func (p projectWiki) ExactDirectoryExists(ctx context.Context, id string) (bool, error) {
+	s, err := p.store(ctx)
+	if err != nil {
+		return false, err
+	}
+	return s.ExactDirectoryExists(ctx, id)
+}
+
+// missingWiki is the wiki of a project whose DAG directory does not exist.
+// It has no pages, and a create fails with err, since writing a page would
+// make the directory again.
+type missingWiki struct {
+	err error
+}
+
+var _ wiki.PageStore = missingWiki{}
+
+func (missingWiki) List(_ context.Context, opts wiki.ListPagesOptions) (*pagination.PaginatedResult[*wiki.PageTreeNode], error) {
+	result := pagination.NewPaginatedResult([]*wiki.PageTreeNode{}, 0, pagination.NewPaginator(opts.Page, opts.PerPage))
+	return &result, nil
+}
+
+func (missingWiki) ListFlat(_ context.Context, opts wiki.ListPagesOptions) (*pagination.PaginatedResult[wiki.PageMetadata], error) {
+	result := pagination.NewPaginatedResult([]wiki.PageMetadata{}, 0, pagination.NewPaginator(opts.Page, opts.PerPage))
+	return &result, nil
+}
+
+func (missingWiki) Get(context.Context, string) (*wiki.Page, error) {
+	return nil, wiki.ErrPageNotFound
+}
+
+func (m missingWiki) Create(context.Context, string, string) error {
+	return m.err
+}
+
+func (missingWiki) Update(context.Context, string, string) error {
+	return wiki.ErrPageNotFound
+}
+
+func (missingWiki) Delete(context.Context, string) error {
+	return wiki.ErrPageNotFound
+}
+
+func (missingWiki) DeleteBatch(_ context.Context, ids []string) ([]string, []wiki.DeleteError, error) {
+	failed := make([]wiki.DeleteError, 0, len(ids))
+	for _, id := range ids {
+		failed = append(failed, wiki.DeleteError{ID: id, Error: wiki.ErrPageNotFound.Error()})
+	}
+	return nil, failed, nil
+}
+
+func (missingWiki) Rename(context.Context, string, string) error {
+	return wiki.ErrPageNotFound
+}
+
+func (missingWiki) Backlinks(context.Context, string, string) ([]wiki.PageMetadata, error) {
+	return nil, nil
+}
+
+func (missingWiki) ListRevisions(context.Context, string) ([]wiki.PageRevision, error) {
+	return nil, wiki.ErrPageNotFound
+}
+
+func (missingWiki) GetRevision(context.Context, string, string) (*wiki.PageRevision, error) {
+	return nil, wiki.ErrPageNotFound
+}
+
+func (missingWiki) PutAttachment(context.Context, string, string, io.Reader) (*wiki.PageAttachment, error) {
+	return nil, wiki.ErrPageNotFound
+}
+
+func (missingWiki) OpenAttachment(context.Context, string, string) (io.ReadCloser, *wiki.PageAttachment, error) {
+	return nil, nil, wiki.ErrPageNotFound
+}
+
+func (missingWiki) Search(context.Context, string) ([]*wiki.PageSearchResult, error) {
+	return nil, nil
+}
+
+func (missingWiki) SearchCursor(context.Context, wiki.SearchPagesOptions) (*pagination.CursorResult[wiki.PageSearchResult], error) {
+	return &pagination.CursorResult[wiki.PageSearchResult]{Items: []wiki.PageSearchResult{}}, nil
+}
+
+func (missingWiki) SearchMatches(context.Context, string, wiki.SearchPageMatchesOptions) (*pagination.CursorResult[*textsearch.Match], error) {
+	return nil, wiki.ErrPageNotFound
+}
+
+func (missingWiki) PathExists(context.Context, string) (bool, bool, error) {
+	return false, false, nil
+}
+
+func (missingWiki) ExactDirectoryExists(context.Context, string) (bool, error) {
+	return false, nil
 }

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package notification
@@ -197,6 +197,63 @@ func TestConnectionEventsOldestFirst(t *testing.T) {
 	assert.Equal(t, "Connection work is connected again.\n", texts[1])
 }
 
+// The notification connection's events go through the global routes to
+// every channel but email, which signs in through that connection, and
+// point at the notification settings. A connection of DAGs without a
+// workspace label, which also uses the global routes, still reaches email.
+func TestNotificationConnectionEvent(t *testing.T) {
+	t.Parallel()
+
+	store := newMemoryStore()
+	for _, channel := range []*notificationmodel.Channel{{
+		ID: "slack", Name: "Slack", Type: notificationmodel.ProviderSlack, Enabled: true,
+		Slack: &notificationmodel.SlackTarget{WebhookURL: "https://93.184.216.34/slack"},
+	}, {
+		ID: "email", Name: "Email", Type: notificationmodel.ProviderEmail, Enabled: true,
+		Email: &notificationmodel.EmailTarget{To: []string{"ops@example.com"}},
+	}} {
+		normalized, err := notificationmodel.NormalizeChannel(channel, "tester")
+		require.NoError(t, err)
+		require.NoError(t, store.SaveChannel(context.Background(), normalized))
+	}
+	var texts []string
+	svc := New(store, nil,
+		WithPublicURL("https://dagu.example.com"),
+		WithHTTPClient(&http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			var body map[string]string
+			require.NoError(t, json.NewDecoder(req.Body).Decode(&body))
+			texts = append(texts, body["text"])
+			return acceptedResponse(req), nil
+		})}),
+	)
+	events := []eventstore.EventType{eventstore.TypeConnectionNeedsAttention}
+	_, err := svc.SaveRouteSet(context.Background(), &notificationmodel.RouteSet{
+		Scope:   notificationmodel.RouteScopeGlobal,
+		Enabled: true,
+		Routes: []notificationmodel.Route{
+			{ID: "slack", ChannelID: "slack", Enabled: true, Events: events},
+			{ID: "email", ChannelID: "email", Enabled: true, Events: events},
+		},
+	}, "tester")
+	require.NoError(t, err)
+
+	event := func(conn eventstore.ConnectionName) chatbridge.NotificationEvent {
+		return chatbridge.NotificationEvent{
+			Key: "connection_1", Type: eventstore.TypeConnectionNeedsAttention, ObservedAt: time.Now(),
+			Connection: &eventstore.ConnectionChange{Connections: []eventstore.ConnectionName{conn}, Status: "needs_reconnect"},
+		}
+	}
+	notification := event(eventstore.ConnectionName{Name: "notifications", Notification: true})
+	slack := routeDestinationID(notificationmodel.RouteScopeGlobal, "", "slack")
+	email := routeDestinationID(notificationmodel.RouteScopeGlobal, "", "email")
+	assert.Equal(t, []string{slack}, svc.NotificationDestinationsForEvent(notification))
+	assert.ElementsMatch(t, []string{slack, email}, svc.NotificationDestinationsForEvent(event(eventstore.ConnectionName{Name: "shared"})))
+
+	batch := chatbridge.NotificationBatch{Class: chatbridge.NotificationClassUrgent, Events: []chatbridge.NotificationEvent{notification}}
+	require.True(t, svc.FlushNotificationBatch(context.Background(), slack, batch, false))
+	assert.Equal(t, []string{"Connection notifications (notification settings) needs to be reconnected.\nReconnect: https://dagu.example.com/notifications\n"}, texts)
+}
+
 // A channel that receives connection.needs_attention sends no failure
 // message for a run that a broken connection failed; it already got the
 // connection's message. This holds for a channel that a DAG's own settings
@@ -318,6 +375,7 @@ func TestConnectionText(t *testing.T) {
 		eventType eventstore.EventType
 		change    eventstore.ConnectionChange
 		publicURL string
+		projects  bool
 		want      string
 	}{{
 		name:      "NeedsReconnect",
@@ -335,11 +393,55 @@ Reconnect: https://dagu.example.com/base/connections/work-google?workspace=ops`,
 Reason: invalid_grant
 Reconnect it on the Connections page, or run: dagu connection reconnect work-google --workspace ops`,
 	}, {
+		// While projects are on, a connection event names the project.
+		name:      "InProject",
+		eventType: eventstore.TypeConnectionNeedsAttention,
+		change:    eventstore.ConnectionChange{Connections: ops, Status: "needs_reconnect"},
+		publicURL: "https://dagu.example.com",
+		projects:  true,
+		want: `Connection work-google (ops) needs to be reconnected.
+Reconnect: https://dagu.example.com/connections/work-google?project=ops`,
+	}, {
+		name:      "InProjectNoPublicURL",
+		eventType: eventstore.TypeConnectionNeedsAttention,
+		change:    eventstore.ConnectionChange{Connections: ops, Status: "needs_reconnect"},
+		projects:  true,
+		want: `Connection work-google (ops) needs to be reconnected.
+Reconnect it on the Connections page, or run: dagu connection reconnect work-google --project ops`,
+	}, {
 		name:      "GlobalNoPublicURL",
 		eventType: eventstore.TypeConnectionNeedsAttention,
 		change:    eventstore.ConnectionChange{Connections: []eventstore.ConnectionName{{Name: "shared"}}, Status: "needs_reconnect"},
 		want: `Connection shared needs to be reconnected.
 Reconnect it on the Connections page, or run: dagu connection reconnect shared`,
+	}, {
+		name:      "KeyRejected",
+		eventType: eventstore.TypeConnectionNeedsAttention,
+		change:    eventstore.ConnectionChange{Connections: ops, Status: "needs_reconnect", Reason: "the provider rejected the key (401)", KeyRejected: true},
+		publicURL: "https://dagu.example.com",
+		want: `Connection work-google (ops): Key rejected. Its model steps fail until a manager rotates the key.
+Reason: the provider rejected the key (401)
+Rotate the key: https://dagu.example.com/connections/work-google?workspace=ops`,
+	}, {
+		name:      "KeyRejectedNoPublicURL",
+		eventType: eventstore.TypeConnectionNeedsAttention,
+		change:    eventstore.ConnectionChange{Connections: ops, Status: "needs_reconnect", KeyRejected: true},
+		want: `Connection work-google (ops): Key rejected. Its model steps fail until a manager rotates the key.
+Rotate the key on the Connections page.`,
+	}, {
+		name:      "CredentialRejected",
+		eventType: eventstore.TypeConnectionNeedsAttention,
+		change:    eventstore.ConnectionChange{Connections: ops, Status: "needs_reconnect", Reason: "the server rejected the credential (401)", CredentialRejected: true},
+		publicURL: "https://dagu.example.com",
+		want: `Connection work-google (ops): Credential rejected. Its MCP steps fail until a manager rotates the credentials.
+Reason: the server rejected the credential (401)
+Rotate the credentials: https://dagu.example.com/connections/work-google?workspace=ops`,
+	}, {
+		name:      "CredentialRejectedNoPublicURL",
+		eventType: eventstore.TypeConnectionNeedsAttention,
+		change:    eventstore.ConnectionChange{Connections: ops, Status: "needs_reconnect", CredentialRejected: true},
+		want: `Connection work-google (ops): Credential rejected. Its MCP steps fail until a manager rotates the credentials.
+Rotate the credentials on the Connections page.`,
 	}, {
 		name:      "Restored",
 		eventType: eventstore.TypeConnectionRestored,
@@ -357,7 +459,7 @@ Reconnect it on the Connections page, or run: dagu connection reconnect shared`,
 			t.Parallel()
 			change := tt.change
 			event := chatbridge.NotificationEvent{Type: tt.eventType, Connection: &change}
-			assert.Equal(t, tt.want, connectionText(event, tt.publicURL))
+			assert.Equal(t, tt.want, connectionText(event, runLinks{publicURL: tt.publicURL, projects: tt.projects}))
 		})
 	}
 }

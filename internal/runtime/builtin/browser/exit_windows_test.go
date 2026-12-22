@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 //go:build windows
@@ -6,20 +6,22 @@
 package browser
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/dagucloud/dagu/v2/internal/browserhost"
 	"github.com/dagucloud/dagu/v2/internal/cmn/procutil"
+	"github.com/dagucloud/dagu/v2/internal/test/nettest"
 )
 
 // A helper started under the browser is part of its recorded process tree.
@@ -80,6 +82,28 @@ func TestCloseBrowserLeavesReusedProcessIDAlone(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, procutil.IsAlive(other.Process.Pid), "the process keeps running")
 	assert.True(t, procutil.IsAlive(helperPID), "its child keeps running")
+}
+
+// A session's browser that exited long before the session closes may have
+// passed its ID to another program. A child that program started looks like
+// a helper the browser left, as the helper of the ended browser here does,
+// so closing the session leaves it alone.
+func TestExitSessionBrowserLeavesChildrenOfExitedBrowser(t *testing.T) {
+	t.Parallel()
+
+	browser, childPID := startSleeperTree(t)
+	startedAt, ok := procutil.StartTime(browser.Process.Pid)
+	require.True(t, ok)
+	require.NoError(t, browser.Process.Kill())
+	_ = browser.Wait()
+
+	err := exitSessionBrowser(context.Background(), browserhost.Record{
+		CDPURL:           "http://" + nettest.RefusedAddr,
+		BrowserPID:       browser.Process.Pid,
+		BrowserStartedAt: startedAt,
+	})
+	require.NoError(t, err)
+	assert.True(t, procutil.IsAlive(childPID), "the child keeps running")
 }
 
 // The browser runtime ends a launched browser with taskkill, whose exit
@@ -236,18 +260,26 @@ func TestBrowserProcessTreeNamesRunningProcesses(t *testing.T) {
 	assert.Contains(t, described, fmt.Sprintf("%d (%s sleeper)", helperPID, program))
 }
 
-// profileHolders reports the processes whose command line names dir, and
-// every Chrome process, since Chrome helpers do not all name the profile.
-func profileHolders(dir string) string {
-	escaped := strings.ReplaceAll(dir, "'", "''")
-	script := fmt.Sprintf(`$all = Get-CimInstance Win32_Process
-"processes naming the profile:"
-$all | Where-Object { $_.CommandLine -like '*%s*' } | ForEach-Object { "  $($_.ProcessId) $($_.ParentProcessId) $($_.Name)" }
-"chrome processes:"
-$all | Where-Object { $_.Name -eq 'chrome.exe' } | ForEach-Object { "  $($_.ProcessId) $($_.ParentProcessId) $($_.CreationDate) $($_.CommandLine.Substring(0, [Math]::Min(160, $_.CommandLine.Length)))" }`, escaped)
-	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).CombinedOutput()
-	if err != nil {
-		return fmt.Sprintf("list processes: %v\n%s", err, out)
-	}
-	return string(out)
+// startSleeperTree starts a process that stands in for a browser and a child
+// of it that stands in for a helper, and returns the child's process ID.
+func startSleeperTree(t *testing.T) (*exec.Cmd, int) {
+	t.Helper()
+	cmd := exec.Command(os.Args[0], "-test.run=^TestSleeperHelper$")
+	cmd.Env = append(os.Environ(), sleeperHelperEnv+"=tree")
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, cmd.Start())
+	t.Cleanup(func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	})
+	var helperPID int
+	_, err = fmt.Fscanf(bufio.NewReader(stdout), "SLEEPER %d\n", &helperPID)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		if helper, err := os.FindProcess(helperPID); err == nil {
+			_ = helper.Kill()
+		}
+	})
+	return cmd, helperPID
 }

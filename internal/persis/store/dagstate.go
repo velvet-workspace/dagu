@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package store
@@ -263,6 +263,12 @@ func dagStateRefFromRecordID(id string) (dagrun.StateRef, error) {
 	}
 	ref := dagrun.StateRef{Scope: dagrun.StateScope(parts[1]), Namespace: namespace, Key: key}
 	return ref, ref.Validate()
+}
+
+// DAGStateNamespaceIDPrefix returns the prefix of the IDs of the DAG state
+// records of namespace in scope, ending in "/".
+func DAGStateNamespaceIDPrefix(scope dagrun.StateScope, namespace string) string {
+	return dagStateRecordIDVersion + "/" + string(scope) + "/" + encodeDAGStateRecordIDPart(namespace) + "/"
 }
 
 func dagStateRecordIDPrefix(opts dagrun.StateListOptions) (string, error) {

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec
@@ -495,7 +495,7 @@ func TestBuildParamsJSON(t *testing.T) {
 		{
 			name: "PreservesRawJSONInput",
 			ctx:  testBuildContextWithOpts(buildOpts{Parameters: `{"alpha":"one","beta":2}`}),
-			dag:  &dag{},
+			dag:  &dag{Params: "alpha=x beta=y"},
 			want: `{"alpha":"one","beta":2}`,
 		},
 		{
@@ -1485,19 +1485,19 @@ func TestBuildSSH(t *testing.T) {
 			},
 		},
 		{
-			name: "ShellStringWithArgs",
+			// The remote shell reads a string as written, so it is not split.
+			name: "ShellStringAsWritten",
 			input: &ssh{
 				User:  "admin",
 				Host:  "server.example.com",
-				Shell: shellValue("/bin/bash -e"),
+				Shell: shellValue(`~/bin/bash --rcfile '/opt/my rc' -e`),
 			},
 			expected: &ir.SSHConfig{
 				User:          "admin",
 				Host:          "server.example.com",
 				Port:          "22",
 				StrictHostKey: true,
-				Shell:         "/bin/bash",
-				ShellArgs:     []string{"-e"},
+				Shell:         `~/bin/bash --rcfile '/opt/my rc' -e`,
 			},
 		},
 		{
@@ -2659,6 +2659,15 @@ func TestBuildSecrets(t *testing.T) {
 					{Name: "DB_PASSWORD", Ref: "prod/db-password"},
 				},
 			},
+			{
+				name: "AIRegistryRef",
+				input: []secretRef{
+					{Name: "API_KEY", Ref: "ai/endpoint/anthropic"},
+				},
+				expected: []secretref.Ref{
+					{Name: "API_KEY", Ref: "ai/endpoint/anthropic"},
+				},
+			},
 		}
 
 		for _, tt := range tests {
@@ -2727,20 +2736,6 @@ func TestBuildSecrets(t *testing.T) {
 					{Name: "MY_SECRET", Ref: "../db-password"},
 				},
 				errContains: "registry ref must be a slash-separated lowercase slug path",
-			},
-			{
-				name: "ReservedEndpointKeyRef",
-				input: []secretRef{
-					{Name: "MY_SECRET", Ref: "ai/endpoint/anthropic"},
-				},
-				errContains: `registry ref "ai/endpoint/anthropic" is reserved for the AI feature`,
-			},
-			{
-				name: "ReservedMCPCredentialRef",
-				input: []secretRef{
-					{Name: "MY_SECRET", Ref: "ai/mcp/search/authorization"},
-				},
-				errContains: `registry ref "ai/mcp/search/authorization" is reserved for the AI feature`,
 			},
 			{
 				name: "DuplicateNames",
@@ -3949,8 +3944,8 @@ func TestRouterNotAllowedInChainType(t *testing.T) {
 }
 
 // A step listed under several routes of one router runs when any of them
-// matches, so those patterns share one precondition. Another router targeting
-// the same step adds its own precondition, which must also pass.
+// matches, so those patterns share one route condition. Another router
+// targeting the same step has its own route condition, which must also pass.
 func TestRouterSharedTarget(t *testing.T) {
 	t.Parallel()
 
@@ -3987,17 +3982,18 @@ func TestRouterSharedTarget(t *testing.T) {
 	for _, step := range built.Steps {
 		steps[step.Name] = step
 	}
-	assert.Equal(t, []*ir.Condition{
-		{Condition: "${MODE}", ExpectedAny: []string{"full", "minimal", "re:^m"}},
-		{Condition: "${REGION}", Expected: "eu"},
-	}, steps["shared"].Preconditions)
+	router, router2 := steps["router"].Router, steps["router2"].Router
+	assert.Equal(t, &ir.Condition{Condition: "${MODE}", ExpectedAny: []string{"full", "minimal", "re:^m"}},
+		router.RouteCondition("shared"))
+	assert.Equal(t, &ir.Condition{Condition: "${REGION}", Expected: "eu"}, router2.RouteCondition("shared"))
 	assert.Equal(t, []string{"router", "router2"}, steps["shared"].Depends)
-	assert.Equal(t, []*ir.Condition{{Condition: "${MODE}", Expected: "full"}}, steps["single"].Preconditions)
-	assert.Equal(t, []*ir.Condition{{Condition: "${MODE}", Expected: "x"}}, steps["repeated"].Preconditions)
+	assert.Equal(t, &ir.Condition{Condition: "${MODE}", Expected: "full"}, router.RouteCondition("single"))
+	assert.Equal(t, &ir.Condition{Condition: "${MODE}", Expected: "x"}, router.RouteCondition("repeated"))
+	assert.Nil(t, router2.RouteCondition("single"))
 }
 
 // A route names its target by id or by name, as depends does. Either way the
-// built route lists the step name, and both forms share one precondition.
+// built route lists the step name, and both forms share one route condition.
 func TestRouterTargetByID(t *testing.T) {
 	t.Parallel()
 
@@ -4030,11 +4026,11 @@ func TestRouterTargetByID(t *testing.T) {
 		{Pattern: "b", Targets: []string{"Route B"}},
 		{Pattern: "re:^b", Targets: []string{"Route B"}},
 	}, steps["Pick route"].Router.Routes)
-	assert.Equal(t, []*ir.Condition{{Condition: "${MODE}", Expected: "a"}}, steps["Route A"].Preconditions)
+	router := steps["Pick route"].Router
+	assert.Equal(t, &ir.Condition{Condition: "${MODE}", Expected: "a"}, router.RouteCondition("Route A"))
 	assert.Equal(t, []string{"Pick route"}, steps["Route A"].Depends)
-	assert.Equal(t, []*ir.Condition{
-		{Condition: "${MODE}", ExpectedAny: []string{"b", "re:^b"}},
-	}, steps["Route B"].Preconditions)
+	assert.Equal(t, &ir.Condition{Condition: "${MODE}", ExpectedAny: []string{"b", "re:^b"}},
+		router.RouteCondition("Route B"))
 	assert.Equal(t, []string{"Pick route"}, steps["Route B"].Depends)
 }
 
@@ -4083,5 +4079,225 @@ func TestRouterNumericRoutePattern(t *testing.T) {
 		_, err := newDAG("re:[").build(testBuildContext())
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "regexp is invalid")
+	})
+}
+
+func TestResolveQueue(t *testing.T) {
+	t.Parallel()
+
+	t.Run("Cases", func(t *testing.T) {
+		t.Parallel()
+		for _, tc := range []struct {
+			name    string
+			yaml    string
+			opts    []LoadOption
+			want    string
+			wantErr error
+		}{
+			{
+				name: "ParamsDefaultAndOverride",
+				yaml: "params:\n  DEVICE_ID: dev-1\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{WithParams("DEVICE_ID=dev-2")},
+				want: "bench-dev-2",
+			},
+			{
+				name: "EnvAndConsts",
+				yaml: "consts:\n  - PREFIX: hil\nenv:\n  - TARGET: car01\nqueue: \"${consts.PREFIX}-${env.TARGET}\"\n",
+				want: "hil-car01",
+			},
+			{
+				name: "StaticQueueUntouched",
+				yaml: "queue: static-Q_1\n",
+				want: "static-Q_1",
+			},
+			{
+				name: "StaticQueueWithSpace",
+				yaml: "queue: nightly batch\n",
+				want: "nightly batch",
+			},
+			{
+				// An unknown $NAME stays as written, as in worker_selector.
+				name: "UnknownDollarNameStaysAsWritten",
+				yaml: "queue: \"team$DAGU_TEST_UNSET_QUEUE_PART\"\n",
+				want: "team$DAGU_TEST_UNSET_QUEUE_PART",
+			},
+			{
+				name:    "StaticQueueRejectsPathSeparator",
+				yaml:    "queue: team/a\n",
+				wantErr: ir.ErrQueueNameInvalidChars,
+			},
+			{
+				name:    "StaticQueueRejectedUnderWithoutEval",
+				yaml:    "queue: team/a\n",
+				opts:    []LoadOption{WithoutEval()},
+				wantErr: ir.ErrQueueNameInvalidChars,
+			},
+			{
+				name: "WithoutEvalPreservesTemplate",
+				yaml: "params:\n  - DEVICE_ID\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{WithoutEval()},
+				want: "bench-${params.DEVICE_ID}",
+			},
+			{
+				name: "DeferAllParamEvalsPreservesTemplate",
+				yaml: "params:\n  - DEVICE_ID\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{DeferAllParamEvals()},
+				want: "bench-${params.DEVICE_ID}",
+			},
+			{
+				name:    "MissingParamError",
+				yaml:    "params:\n  - DEVICE_ID\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				wantErr: ir.ErrQueueNameUnresolved,
+			},
+			{
+				name:    "UnsafePathCharsRejected",
+				yaml:    "params:\n  DEVICE_ID: default\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts:    []LoadOption{WithParams("DEVICE_ID=../escape")},
+				wantErr: ir.ErrQueueNameInvalidChars,
+			},
+			{
+				// A DAG that declares named params refuses any other name, so
+				// no run can resolve the queue.
+				name:    "UndeclaredParamRejected",
+				yaml:    "params:\n  DEVICE_ID: a\nqueue: \"bench-${params.DEVICE}\"\n",
+				wantErr: ir.ErrQueueNameUndeclaredParam,
+			},
+			{
+				name:    "UndeclaredParamRejectedUnderWithoutEval",
+				yaml:    "params:\n  DEVICE_ID: a\nqueue: \"bench-${params.DEVICE}\"\n",
+				opts:    []LoadOption{WithoutEval()},
+				wantErr: ir.ErrQueueNameUndeclaredParam,
+			},
+			{
+				name:    "ClosedSchemaRejectsUndeclaredParam",
+				yaml:    "params:\n  type: object\n  additionalProperties: false\n  properties:\n    DEVICE_ID:\n      type: string\nqueue: \"bench-${params.DEVICE}\"\n",
+				opts:    []LoadOption{WithoutEval()},
+				wantErr: ir.ErrQueueNameUndeclaredParam,
+			},
+			{
+				// The queue resolves no unbraced $params.NAME, so the text
+				// is a literal name.
+				name: "UnbracedParamTextIsLiteral",
+				yaml: "params:\n  DEVICE_ID: a\nqueue: 'bench-$params.DEVICE'\n",
+				want: "bench-$params.DEVICE",
+			},
+			{
+				name: "PatternSchemaAcceptsMatchingParam",
+				yaml: "params:\n  type: object\n  additionalProperties: false\n  properties: {}\n  patternProperties:\n    '^DEVICE_':\n      type: string\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{WithParams("DEVICE_ID=a")},
+				want: "bench-a",
+			},
+			{
+				// Metadata loads of the DAG store skip schema validation.
+				name: "PatternSchemaAcceptsMatchingParamWithoutSchemaValidation",
+				yaml: "params:\n  type: object\n  additionalProperties: false\n  properties: {}\n  patternProperties:\n    '^DEVICE_':\n      type: string\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{WithoutEval(), SkipSchemaValidation()},
+				want: "bench-${params.DEVICE_ID}",
+			},
+			{
+				name:    "PatternSchemaRejectsOtherParam",
+				yaml:    "params:\n  type: object\n  additionalProperties: false\n  properties: {}\n  patternProperties:\n    '^DEVICE_':\n      type: string\nqueue: \"bench-${params.SITE}\"\n",
+				opts:    []LoadOption{WithoutEval()},
+				wantErr: ir.ErrQueueNameUndeclaredParam,
+			},
+			{
+				name:    "UndeclaredParamRejectedWithoutNamedParams",
+				yaml:    "queue: \"bench-${params.DEVICE}\"\n",
+				opts:    []LoadOption{WithoutEval()},
+				wantErr: ir.ErrQueueNameUndeclaredParam,
+			},
+			{
+				name: "AnyParamWithOpenSchema",
+				yaml: "params:\n  type: object\n  additionalProperties: true\n  properties:\n    DEVICE_ID:\n      type: string\nqueue: \"bench-${params.DEVICE}\"\n",
+				opts: []LoadOption{WithoutEval()},
+				want: "bench-${params.DEVICE}",
+			},
+			{
+				// A webhook run passes WEBHOOK_PAYLOAD without a declaration.
+				name: "InternalParamAccepted",
+				yaml: "params:\n  DEVICE_ID: a\nqueue: \"hook-${params.WEBHOOK_PAYLOAD}\"\n",
+				opts: []LoadOption{WithoutEval()},
+				want: "hook-${params.WEBHOOK_PAYLOAD}",
+			},
+			{
+				// A run that already holds its queue is rebuilt with the queue
+				// deferred, so the field is not checked again.
+				name: "DeferQueueSkipsUndeclaredParamCheck",
+				yaml: "params:\n  DEVICE_ID: a\nqueue: \"bench-${params.DEVICE}\"\n",
+				opts: []LoadOption{DeferQueue()},
+				want: "bench-${params.DEVICE}",
+			},
+			{
+				name: "WithQueueBypassesUnusedTemplate",
+				yaml: "params:\n  DEVICE_ID: default\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{WithParams("DEVICE_ID=foo/bar"), WithQueue("manual")},
+				want: "manual",
+			},
+			{
+				name:    "WithQueueRejectsInvalidOverride",
+				yaml:    "queue: default\n",
+				opts:    []LoadOption{WithQueue("../bad")},
+				wantErr: ir.ErrQueueNameInvalidChars,
+			},
+			{
+				name: "WithQueueAppliesUnderWithoutEval",
+				yaml: "params:\n  - DEVICE_ID\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{WithoutEval(), WithQueue("manual")},
+				want: "manual",
+			},
+			{
+				name: "WithQueueAppliesUnderDeferAllParamEvals",
+				yaml: "params:\n  - DEVICE_ID\nqueue: \"bench-${params.DEVICE_ID}\"\n",
+				opts: []LoadOption{DeferAllParamEvals(), WithQueue("manual")},
+				want: "manual",
+			},
+			{
+				name:    "WithQueueRejectsInvalidOverrideUnderWithoutEval",
+				yaml:    "queue: default\n",
+				opts:    []LoadOption{WithoutEval(), WithQueue("../bad")},
+				wantErr: ir.ErrQueueNameInvalidChars,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				dag, err := LoadYAML(context.Background(), []byte(tc.yaml), tc.opts...)
+				if tc.wantErr != nil {
+					require.ErrorIs(t, err, tc.wantErr)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, tc.want, dag.Queue)
+			})
+		}
+	})
+
+	t.Run("EmptyResolvedRejected", func(t *testing.T) {
+		t.Parallel()
+		_, err := LoadYAML(context.Background(), []byte("params:\n  - DEVICE_ID\nqueue: \"${params.DEVICE_ID}\"\n"), WithParams(`DEVICE_ID="   "`))
+		require.ErrorContains(t, err, "empty value")
+	})
+
+	t.Run("BaseConfigInheritance", func(t *testing.T) {
+		t.Parallel()
+		baseCfg := "env:\n  - SITE: sz\nqueue: \"${env.SITE}-${params.VIN}\"\n"
+		dag, err := LoadYAML(context.Background(), []byte("params:\n  - VIN\n"), WithBaseConfigContent([]byte(baseCfg)), WithParams("VIN=car9"))
+		require.NoError(t, err)
+		assert.Equal(t, "sz-car9", dag.Queue)
+	})
+
+	t.Run("BaseConfigParamAccepted", func(t *testing.T) {
+		t.Parallel()
+		baseCfg := "params:\n  - SITE: sz\n"
+		dag, err := LoadYAML(context.Background(), []byte("params:\n  - VIN\nqueue: \"${params.SITE}-${params.VIN}\"\n"), WithBaseConfigContent([]byte(baseCfg)), WithoutEval())
+		require.NoError(t, err)
+		assert.Equal(t, "${params.SITE}-${params.VIN}", dag.Queue)
+	})
+
+	t.Run("DeferQueueEvaluatesOtherFields", func(t *testing.T) {
+		t.Parallel()
+		yaml := "env:\n  - WORKLOAD: intraday\nparams:\n  - DEVICE_ID\nworker_selector:\n  workload: \"${WORKLOAD}\"\nqueue: \"bench-${params.DEVICE_ID}\"\n"
+		dag, err := LoadYAML(context.Background(), []byte(yaml), DeferQueue())
+		require.NoError(t, err)
+		assert.Equal(t, "bench-${params.DEVICE_ID}", dag.Queue)
+		assert.Equal(t, map[string]string{"workload": "intraday"}, dag.WorkerSelector)
 	})
 }

@@ -1,9 +1,10 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package distr_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -14,11 +15,13 @@ import (
 	goruntime "runtime"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/artifactpath"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/runenv"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/inventory"
@@ -53,8 +56,10 @@ type fixtureConfig struct {
 	procConfig              *procConfig
 	staleHeartbeatThreshold time.Duration
 	staleLeaseThreshold     time.Duration
+	dispatchReservationTTL  time.Duration
 	zombieDetectionInterval time.Duration
 	workerWaitTimeout       time.Duration
+	schedulerLog            bool
 }
 
 type procConfig struct {
@@ -63,6 +68,17 @@ type procConfig struct {
 }
 
 type fixtureOption func(*fixtureConfig)
+
+// parallelUnlessWindows marks t parallel except on Windows, where the test
+// runs alone: its heartbeat and lease thresholds stay short there, and
+// Windows starts step processes slowly.
+func parallelUnlessWindows(t *testing.T) {
+	t.Helper()
+
+	if goruntime.GOOS != "windows" {
+		t.Parallel()
+	}
+}
 
 func distrTestTimeout(timeout time.Duration) time.Duration {
 	switch {
@@ -103,10 +119,10 @@ func withConfigMutator(mutator func(*config.Config)) fixtureOption {
 	}
 }
 
-// withConnections turns experimental_connections on for the coordinator
+// withConnectionsOff turns experimental_connections off for the coordinator
 // and its workers.
-func withConnections() fixtureOption {
-	return withConfigMutator(func(c *config.Config) { c.ConnectionsEnabled = true })
+func withConnectionsOff() fixtureOption {
+	return withConfigMutator(func(c *config.Config) { c.ConnectionsEnabled = false })
 }
 
 func withDAGsDir(dir string) fixtureOption {
@@ -141,6 +157,16 @@ func withStaleThresholds(heartbeat, lease time.Duration) fixtureOption {
 	}
 }
 
+// withDispatchReservationTTL sets the dispatch store's reservation TTL. An
+// unacknowledged task claim older than it returns to pending, and the
+// coordinator's bind check releases a queue admission older than it. The
+// scheduler's admission cleanup still uses the lease threshold from
+// withStaleThresholds, so a later reservation can drop an older admission;
+// the queue rescan dispatches that run again.
+func withDispatchReservationTTL(ttl time.Duration) fixtureOption {
+	return func(c *fixtureConfig) { c.dispatchReservationTTL = ttl }
+}
+
 func withZombieDetectionInterval(interval time.Duration) fixtureOption {
 	return func(c *fixtureConfig) {
 		c.zombieDetectionInterval = interval
@@ -151,6 +177,30 @@ func withWorkerWaitTimeout(timeout time.Duration) fixtureOption {
 	return func(c *fixtureConfig) {
 		c.workerWaitTimeout = timeout
 	}
+}
+
+// withSchedulerLog keeps what the fixture's schedulers log, for a test that
+// waits for a decision a scheduler only logs.
+func withSchedulerLog() fixtureOption {
+	return func(c *fixtureConfig) { c.schedulerLog = true }
+}
+
+// logBuffer collects log output written from several goroutines.
+type logBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *logBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *logBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
 }
 
 type testFixture struct {
@@ -167,6 +217,8 @@ type testFixture struct {
 	schedulerErrCh      chan error
 	schedulerErr        error
 	schedulerErrSet     bool
+	// schedulerLog holds what the schedulers log, with withSchedulerLog.
+	schedulerLog *logBuffer
 }
 
 func newTestFixture(t *testing.T, yaml string, opts ...fixtureOption) *testFixture {
@@ -211,6 +263,9 @@ func newTestFixture(t *testing.T, yaml string, opts ...fixtureOption) *testFixtu
 	if cfg.staleHeartbeatThreshold > 0 || cfg.staleLeaseThreshold > 0 {
 		coordOpts = append(coordOpts, test.WithStaleThresholds(cfg.staleHeartbeatThreshold, cfg.staleLeaseThreshold))
 	}
+	if cfg.dispatchReservationTTL > 0 {
+		coordOpts = append(coordOpts, test.WithDispatchReservationTTL(cfg.dispatchReservationTTL))
+	}
 	if cfg.workerWaitTimeout > 0 {
 		coordOpts = append(coordOpts, test.WithWorkerWaitTimeout(cfg.workerWaitTimeout))
 	}
@@ -227,6 +282,10 @@ func newTestFixture(t *testing.T, yaml string, opts ...fixtureOption) *testFixtu
 		h:                   intgharness.New(t, coord.Helper),
 		coordinatorClient:   coord.GetCoordinatorClient(t),
 		workerMaxActiveRuns: cfg.workerMaxActiveRuns,
+	}
+
+	if cfg.schedulerLog {
+		f.schedulerLog = &logBuffer{}
 	}
 
 	for i := range cfg.workerCount {
@@ -410,7 +469,15 @@ func (f *testFixture) startSchedulerWithOptions(
 	schedulerCtx, schedulerCancel := f.schedulerCtx, f.schedulerCancel
 	ownsSchedulerCtx := false
 	if schedulerCtx == nil || schedulerCancel == nil {
-		schedulerCtx, schedulerCancel = context.WithCancel(f.coord.Context)
+		parent := f.coord.Context
+		if f.schedulerLog != nil {
+			parent = logger.WithLogger(parent, logger.NewLogger(
+				logger.WithDebug(),
+				logger.WithFormat("text"),
+				logger.WithWriter(f.schedulerLog),
+			))
+		}
+		schedulerCtx, schedulerCancel = context.WithCancel(parent)
 		ownsSchedulerCtx = true
 	}
 	schedulerErrCh := make(chan error, 1)
@@ -563,6 +630,7 @@ func (f *testFixture) enqueueCatchup(scheduleTime time.Time) (string, error) {
 		f.coord.Config.Paths.ArtifactDir,
 		f.coord.Config.Paths.BaseConfig,
 		"",
+		f.coord.Config.Paths.DAGsDir,
 		f.dagWrapper.FileName(),
 		f.dagWrapper.DAG,
 		runID,
@@ -588,14 +656,44 @@ func (f *testFixture) startWithLabels(labels string) error {
 	f.t.Helper()
 	subCmdBuilder := launcher.NewSubCmdBuilder(f.coord.Config)
 	startSpec := subCmdBuilder.Start(f.dagWrapper.DAG, launcher.StartOptions{Quiet: true, Labels: labels})
-	return launcher.Start(f.coord.Context, asUser(startSpec))
+	return f.launch(asUser(startSpec))
 }
 
 func (f *testFixture) retry(dagRunID string) error {
 	f.t.Helper()
 	subCmdBuilder := launcher.NewSubCmdBuilder(f.coord.Config)
 	retrySpec := subCmdBuilder.Retry(f.dagWrapper.DAG, launcher.RetryOptions{DAGRunID: dagRunID})
-	return launcher.Start(f.coord.Context, asUser(retrySpec))
+	return f.launch(asUser(retrySpec))
+}
+
+// commandExitWait bounds how long the cleanup of a test waits for a command
+// it started to exit before ending it.
+const commandExitWait = 10 * time.Second
+
+// launch starts the dagu command spec without waiting for it. The command
+// follows its run, so the test's cleanup, which runs before the coordinator
+// and workers stop, waits for it to exit. A command that outlives the wait
+// fails the test and is ended, so none outlives the services it talks to.
+func (f *testFixture) launch(spec launcher.CmdSpec) error {
+	f.t.Helper()
+	proc, err := launcher.StartProcess(f.coord.Context, spec)
+	if err != nil {
+		return err
+	}
+	f.t.Cleanup(func() {
+		wait := distrTestTimeout(commandExitWait)
+		select {
+		case <-proc.Done:
+			return
+		case <-time.After(wait):
+		}
+		f.t.Errorf("dagu %s (pid %d) still running %s after the test; ending it", strings.Join(spec.Args, " "), proc.PID, wait)
+		if p, err := os.FindProcess(proc.PID); err == nil {
+			_ = p.Kill()
+		}
+		<-proc.Done
+	})
+	return nil
 }
 
 // asUser returns spec as a user runs the command: without the placement

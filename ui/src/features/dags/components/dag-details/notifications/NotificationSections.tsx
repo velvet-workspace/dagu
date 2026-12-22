@@ -77,6 +77,7 @@ import { I18nProps } from '@/i18n/I18nProps';
 import { useI18n } from '@/i18n/I18nProvider';
 import { I18nTemplate } from '@/i18n/I18nTemplate';
 import { useRemoteNode } from '@/contexts/RemoteNodeContext';
+import { useProjectLabel } from '@/contexts/ProjectContext';
 import {
   useCanManageCommandChannels,
   useCommandChannelsEnabled,
@@ -238,6 +239,16 @@ function ProviderFieldsBody({ draft, onChange }: ProviderFieldsProps) {
     const hasSlackURL =
       isSlackIncomingWebhookURL(draft.webhook.url) ||
       isSlackIncomingWebhookURL(draft.webhook.urlPreview || '');
+    const dropsSavedHeaders =
+      Object.keys(draft.webhook.headerPreviews || {}).length > 0 &&
+      !draft.webhook.headers.trim() &&
+      !draft.webhook.clearHeaders;
+    const dropsSavedHMAC =
+      !!draft.webhook.hmacSecretConfigured &&
+      !draft.webhook.hmacSecret.trim() &&
+      !draft.webhook.clearHmacSecret;
+    const dropsSavedSecrets =
+      draft.webhook.url.trim() !== '' && (dropsSavedHeaders || dropsSavedHMAC);
     return (
       <div className="space-y-3">
         <div className="space-y-2">
@@ -260,6 +271,15 @@ function ProviderFieldsBody({ draft, onChange }: ProviderFieldsProps) {
               })
             }
           />
+          {dropsSavedSecrets && (
+            <p className="text-xs text-muted-foreground">
+              <I18nText
+                text={
+                  'A new URL drops the saved headers and HMAC secret. Enter them again to keep them.'
+                }
+              />
+            </p>
+          )}
         </div>
         {hasSlackURL && (
           <div className="rounded-md border border-warning/30 bg-warning/10 px-3 py-2 text-xs text-warning">
@@ -782,6 +802,9 @@ export function NotificationOverviewCard({
   onEnabledChange,
   onEventsChange,
 }: NotificationOverviewCardProps) {
+  // While projects are on, the project's rules stand in for workspace and
+  // Global ones.
+  const projectLabel = useProjectLabel();
   return (
     <Card>
       <CardHeader className="grid-cols-[minmax(0,1fr)_auto]">
@@ -871,7 +894,9 @@ export function NotificationOverviewCard({
             <div className="text-xs text-muted-foreground">
               <I18nText
                 text={
-                  'This workflow override replaces workspace and Global rules for future runs. Send test verifies delivery now.'
+                  projectLabel
+                    ? 'This workflow override replaces the project rules for future runs. Send test verifies delivery now.'
+                    : 'This workflow override replaces workspace and Global rules for future runs. Send test verifies delivery now.'
                 }
               />
             </div>
@@ -905,7 +930,9 @@ export function NotificationOverviewCard({
             <div className="mt-1 text-sm text-muted-foreground">
               <I18nText
                 text={
-                  'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then workspace, then Global.'
+                  projectLabel
+                    ? 'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then project.'
+                    : 'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then workspace, then Global.'
                 }
               />
             </div>
@@ -1337,7 +1364,7 @@ export function NotificationChannelsSection({
         </div>
       </div>
       <div className="relative max-w-sm">
-        <Search className="pointer-events-none absolute left-3 top-3.5 size-4 text-muted-foreground" />
+        <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
         <Input
           type="search"
           aria-label={ts('Search channels')}

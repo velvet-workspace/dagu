@@ -213,6 +213,11 @@
       "type": "boolean",
       "description": "When true, Dagu checks if this DAG has already succeeded since the last scheduled time. If it has, Dagu will skip the current scheduled run. This is useful for resource-intensive tasks or data processing jobs that shouldn't run twice. Note: Manual triggers always run regardless of this setting."
     },
+    "disabled": {
+      "type": "boolean",
+      "default": false,
+      "description": "When true, the DAG gets no new run: not from its schedule, a retry, a backfill, the API, the UI, a webhook, the CLI, or a parent DAG, whose step that calls it fails. Queued runs are aborted when their turn comes; runs already in progress keep running until they end or its stop schedule stops them. A DAG sets false to override true in the base config."
+    },
     "catchup_window": {
       "type": "string",
       "description": "Lookback horizon for replaying missed cron runs when the scheduler restarts. Accepts Go duration syntax with day support (e.g. \"6h\", \"2d12h\", \"30m\"). Must be positive. If omitted, missed runs are not replayed."
@@ -608,6 +613,10 @@
         },
         "oauth": {
           "$ref": "#/definitions/smtpOAuth"
+        },
+        "connection": {
+          "$ref": "#/definitions/connectionName",
+          "description": "Name of the connection whose token signs in with XOAUTH2, in place of password or oauth. Needs host and username; port defaults to 587. The token goes only to a host on the connection's bound hosts, over TLS with a verified certificate: TLS on port 465, STARTTLS on any other. A literal name."
         }
       },
       "dependencies": {
@@ -617,6 +626,10 @@
             "username": { "pattern": "\\S" },
             "password": { "not": { "pattern": "\\S" } }
           }
+        },
+        "connection": {
+          "required": ["host", "username"],
+          "not": { "anyOf": [{ "required": ["password"] }, { "required": ["oauth"] }] }
         }
       },
       "description": "SMTP server configuration for sending email notifications."
@@ -704,7 +717,7 @@
     },
     "queue": {
       "type": "string",
-      "description": "Name of the queue to assign this DAG to. If not specified, defaults to the DAG name. Used with global queue configuration to control concurrent execution across multiple DAGs."
+      "description": "Name of the queue to assign this DAG to. Supports variable substitution (e.g. bench-${params.DEVICE_ID}) resolved from params, env, and consts. If not specified, defaults to the DAG name. Used with global queue configuration to control concurrent execution across multiple DAGs."
     },
     "max_active_steps": {
       "type": "integer",
@@ -1087,6 +1100,11 @@
       "type": "string",
       "pattern": "^[A-Za-z0-9_-]+$",
       "examples": ["weekdays", "none"]
+    },
+    "connectionName": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+      "description": "Name of a connection of the DAG's workspace: up to 63 lowercase letters, digits, and hyphens, starting with a letter or digit."
     },
     "scheduleAtEntry": {
       "type": "object",
@@ -1816,9 +1834,15 @@
             "properties": { "action": { "const": "human.task" } },
             "required": ["action"]
           }
+        },
+        {
+          "not": {
+            "properties": { "action": { "const": "agent.run" } },
+            "required": ["action"]
+          }
         }
       ],
-      "description": "Executable foreach body step. Human tasks require a persistent, uniquely addressable workflow step."
+      "description": "Executable foreach body step. Human tasks require a persistent, uniquely addressable workflow step. The action agent.run is not valid on it."
     },
     "step": {
       "type": "object",
@@ -2106,6 +2130,45 @@
             }
           ],
           "description": "Conditions under which the DAG should continue executing even if this step fails or is skipped. Can be a string ('skipped' or 'failed') or an object with detailed configuration."
+        },
+        "fail_on": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "exit_code": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "const": 0,
+                  "description": "Fails the step when its command exits with 0. Any other exit code already fails it."
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "integer",
+                    "const": 0
+                  },
+                  "description": "Fails the step when its command exits with 0. Any other exit code already fails it."
+                }
+              ]
+            },
+            "output": {
+              "oneOf": [
+                {
+                  "type": "string",
+                  "description": "Output text or pattern that fails the step. Supports regex with 're:' prefix. Numeric comparison with 'num:' is not supported here."
+                },
+                {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "description": "Output text or patterns that fail the step. Supports regex with 're:' prefix. Numeric comparison with 'num:' is not supported here."
+                  }
+                }
+              ]
+            }
+          },
+          "description": "Conditions that fail this step even though its command succeeded: exit code 0, or a line of the attempt's stdout or stderr that matches a pattern. The step then fails as if its command had failed, so retry_policy, continue_on, and handler_on.failure apply."
         },
         "retry_policy": {
           "$ref": "#/definitions/stepRetryPolicy"
@@ -2454,6 +2517,14 @@
           },
           "description": "Worker labels for a sub-DAG step. Values can be strings, numbers, or booleans (non-string values are coerced to strings). For example: {\"gpu\": true, \"memory\": \"64G\"} requires a worker with gpu=true and memory=64G labels. Use a map of label key-value pairs to target specific workers. Map keys and values support variable substitution (e.g. ${VAR}) resolved from the runtime environment; parallel sub-DAG children can reference the item via ${ITEM}."
         },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$"
+          },
+          "description": "Names of the secrets block of the DAG that this step gets. When a step of the DAG has this key, each step gets only the secrets that its list names, and a step with no list gets none. A reference ${NAME} to a secret that the step does not get is a validation error. Not valid in defaults, on a foreach step, or on a step of foreach.steps."
+        },
         "env": {
           "oneOf": [
             {
@@ -2502,7 +2573,10 @@
           "description": "Legacy alias for 'with'. Use 'with' for new DAGs."
         },
         "llm": {
-          "$ref": "#/definitions/standardLLMConfig",
+          "allOf": [
+            { "$ref": "#/definitions/standardLLMConfig" },
+            { "$ref": "#/definitions/chatConnectionRules" }
+          ],
           "deprecated": true,
           "description": "Deprecated LLM configuration for type-based chat steps. Use action: chat.completion with with."
         },
@@ -2542,13 +2616,6 @@
           },
           "deprecated": true,
           "description": "Deprecated top-level messages for chat steps. Use action with with.prompt or with.messages."
-        },
-        "tools": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          },
-          "description": "List of tool DAG names available to the LLM for function calling. Only valid when type is 'chat'. Tools are other DAGs that can be called by the LLM to perform specific tasks."
         },
         "value": {
           "type": "string",
@@ -2600,6 +2667,19 @@
                 { "required": ["parallel"] },
                 { "required": ["type"] }
               ]
+            }
+          }
+        },
+        {
+          "if": {
+            "anyOf": [
+              { "required": ["parallel"] },
+              { "required": ["foreach"] }
+            ]
+          },
+          "then": {
+            "properties": {
+              "fail_on": { "not": { "required": ["output"] } }
             }
           }
         },
@@ -2681,6 +2761,7 @@
               "anyOf": [
                 { "required": ["approval"] },
                 { "required": ["container"] },
+                { "required": ["fail_on"] },
                 { "required": ["foreach"] },
                 { "required": ["log_output"] },
                 { "required": ["mail_on_error"] },
@@ -3286,6 +3367,37 @@
         },
         {
           "if": {
+            "required": ["llm"],
+            "not": { "properties": { "type": { "const": "chat" } }, "required": ["type"] }
+          },
+          "then": {
+            "properties": {
+              "llm": { "$ref": "#/definitions/actionLLMConfig" }
+            }
+          }
+        },
+        {
+          "if": {
+            "properties": { "action": { "const": "agent.run" } },
+            "required": ["action"]
+          },
+          "then": {
+            "required": ["with"],
+            "not": {
+              "anyOf": [
+                { "required": ["container"] },
+                { "required": ["secrets"] }
+              ]
+            },
+            "properties": {
+              "with": { "$ref": "#/definitions/agentRunActionConfig" },
+              "output_schema": { "$ref": "#/definitions/agentRunOutputSchema" }
+            },
+            "allOf": [{ "$ref": "#/definitions/agentRunProviderRules" }]
+          }
+        },
+        {
+          "if": {
             "properties": { "action": { "const": "browser.extract" } },
             "required": ["action"]
           },
@@ -3600,9 +3712,9 @@
           "if": { "properties": { "type": { "const": "harness" } }, "required": ["type"] },
           "then": {
             "properties": {
-              "with": { "$ref": "#/definitions/harnessExecutorConfig" },
+              "with": { "$ref": "#/definitions/harnessOptionsConfig" },
               "config": {
-                "$ref": "#/definitions/harnessExecutorConfig",
+                "$ref": "#/definitions/harnessOptionsConfig",
                 "deprecated": true,
                 "doNotSuggest": true
               }
@@ -3953,7 +4065,7 @@
       "oneOf": [
         {
           "type": "string",
-          "description": "Path to the private key file."
+          "description": "Path to a private key file, or to a public key file whose private key ssh-agent holds."
         },
         {
           "type": "object",
@@ -3963,13 +4075,13 @@
             "file": {
               "type": "string",
               "minLength": 1,
-              "description": "Path to the private key file."
+              "description": "Path to a private key file, or to a public key file whose private key ssh-agent holds."
             }
           }
         },
         { "$ref": "#/definitions/sshSecretCredential" }
       ],
-      "description": "SSH private key: a file path, {file: <path>}, or {secret: <ref>}. If not specified, defaults are tried: ~/.ssh/id_rsa, ~/.ssh/id_ecdsa, ~/.ssh/id_ed25519, ~/.ssh/id_dsa."
+      "description": "SSH key: a file path, {file: <path>}, or {secret: <ref>}. It holds a private key, or the public key of a key that ssh-agent holds. An encrypted private key without a passphrase also signs through ssh-agent. With neither key nor password, the default keys ~/.ssh/id_rsa, id_ecdsa, id_ed25519, and id_dsa are offered, then the keys ssh-agent holds."
     },
     "sshPassword": {
       "oneOf": [
@@ -4276,12 +4388,26 @@
           "then": {
             "not": { "required": ["body"] }
           }
+        },
+        {
+          "$comment": "Debug output and a skipped certificate check would expose the connection's token; the executor also rejects an Authorization header beside connection.",
+          "if": { "required": ["connection"] },
+          "then": {
+            "properties": {
+              "debug": { "not": { "const": true } },
+              "skip_tls_verify": { "not": { "const": true } }
+            }
+          }
         }
       ],
       "properties": {
         "method": {
           "type": "string",
           "description": "HTTP method for action: http.request."
+        },
+        "connection": {
+          "$ref": "#/definitions/connectionName",
+          "description": "Name of the connection whose token the request carries, only over HTTPS to the connection's bound hosts. A literal name. Cannot be combined with debug: true, skip_tls_verify: true, an Authorization or Host header, or a command URL."
         },
         "url": {
           "type": "string",
@@ -4577,15 +4703,20 @@
         },
         "password": {
           "type": "string",
-          "description": "Password or app password. Set exactly one of password or oauth."
+          "description": "Password or app password. Set exactly one of password, oauth, or connection."
         },
         "oauth": {
           "$ref": "#/definitions/mailAccountOAuth"
+        },
+        "connection": {
+          "$ref": "#/definitions/connectionName",
+          "description": "Name of the connection whose token signs in with XOAUTH2, in place of password or oauth. The token goes only to IMAP and SMTP servers on the connection's bound hosts, over TLS with a verified certificate. A literal name. Cannot be combined with skip_tls_verify or tls_cert_sha256."
         }
       },
       "oneOf": [
         { "required": ["password"] },
-        { "required": ["oauth"] }
+        { "required": ["oauth"] },
+        { "required": ["connection"] }
       ],
       "if": {
         "properties": { "provider": { "const": "google" } },
@@ -5793,7 +5924,7 @@
       "anyOf": [
         {
           "type": "string",
-          "enum": ["aider", "amp", "claude", "cline", "codex", "copilot", "cursor", "deepseek", "droid", "gemini", "goose", "kilo", "kiro", "opencode", "pi", "qwen"],
+          "enum": ["aider", "amp", "claude", "cline", "codex", "copilot", "cursor", "deepseek", "droid", "gemini", "goose", "kilo", "kiro", "omp", "opencode", "pi", "qwen"],
           "description": "Built-in CLI harness provider."
         },
         {
@@ -5814,16 +5945,30 @@
         "provider": {
           "$ref": "#/definitions/harnessProvider"
         },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Arguments of the CLI, each passed as written, after the options that Dagu builds from the other keys. Beside args, no key passes to the CLI as a flag."
+        },
         "model": {
           "type": "string",
-          "description": "Provider model passed through as a CLI flag."
+          "description": "Provider model passed through as a CLI flag; beside args, a custom harness passes it only through option_flags.model. With connection, a model ID of the connection, or an alias that the CLI lists; it can be a reference. With connection and no model, the step takes llm.model when llm.connection names the same connection."
+        },
+        "connection": {
+          "$ref": "#/definitions/harnessConfigValue",
+          "description": "For a built-in CLI with a model adapter (Spec 093 \"CLIs\"), the name of the model connection that serves the model, a literal name. A built-in CLI with no adapter cannot take it. A custom harness passes it as a CLI flag only in a config without args, the deprecated form."
+        },
+        "effort": {
+          "$ref": "#/definitions/harnessConfigValue",
+          "description": "Provider effort passed through as a CLI flag; beside args, a custom harness passes it only through option_flags.effort. With connection, one of low, medium, high, xhigh, or max that the CLI accepts (Spec 093 \"CLIs\")."
         }
       },
       "additionalProperties": {
         "$ref": "#/definitions/harnessConfigValue"
       },
       "required": ["provider"],
-      "description": "Primary or fallback harness provider configuration. Reserved keys are provider and fallback; all other keys are passed through to the CLI as flags."
+      "allOf": [{ "$ref": "#/definitions/harnessConnectionRules" }, { "$ref": "#/definitions/harnessArgsRules" }],
+      "description": "Primary or fallback harness provider configuration. Pass the options of the CLI in args. Without args, every key that is no key of harness.run passes to the CLI as a flag; that form is deprecated."
     },
     "harnessExecutorConfig": {
       "type": "object",
@@ -5843,24 +5988,105 @@
           },
           "description": "Ordered fallback harness provider configs tried after the primary config fails. The fallback key is reserved and is not passed through as a CLI flag."
         },
+        "args": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "Arguments of the CLI, each passed as written, after the options that Dagu builds from the other keys. Beside args, no key passes to the CLI as a flag."
+        },
         "model": {
           "type": "string",
-          "description": "Provider model passed through as a CLI flag."
+          "description": "Provider model passed through as a CLI flag; beside args, a custom harness passes it only through option_flags.model. With connection, a model ID of the connection, or an alias that the CLI lists; it can be a reference. With connection and no model, the step takes llm.model when llm.connection names the same connection."
+        },
+        "connection": {
+          "$ref": "#/definitions/harnessConfigValue",
+          "description": "For a built-in CLI with a model adapter (Spec 093 \"CLIs\"), the name of the model connection that serves the model, a literal name. A built-in CLI with no adapter cannot take it. A custom harness passes it as a CLI flag only in a config without args, the deprecated form."
+        },
+        "effort": {
+          "$ref": "#/definitions/harnessConfigValue",
+          "description": "Provider effort passed through as a CLI flag; beside args, a custom harness passes it only through option_flags.effort. With connection, one of low, medium, high, xhigh, or max that the CLI accepts (Spec 093 \"CLIs\")."
+        },
+        "skills": {
+          "$ref": "#/definitions/harnessSkills"
+        },
+        "mcp_servers": {
+          "$ref": "#/definitions/mcpServers",
+          "description": "MCP servers that the CLI reaches through the MCP gateway of each attempt, each an mcp connection (Spec 095). Declare them on the step, not in harness defaults or fallback providers. A built-in CLI with an MCP adapter for harness.run takes them, outside a container (Spec 095 \"CLIs\")."
         }
       },
       "additionalProperties": {
         "$ref": "#/definitions/harnessConfigValue"
       },
-      "description": "Harness step configuration. Unknown keys are passed through to the CLI as flags. When no DAG-level harness defaults exist, specify provider."
+      "allOf": [{ "$ref": "#/definitions/harnessConnectionRules" }],
+      "description": "Harness step configuration. Pass the options of the CLI in args. Without args, every key that is no key of harness.run passes to the CLI as a flag; that form is deprecated. When no DAG-level harness defaults exist, specify provider."
+    },
+    "harnessOptionsConfig": {
+      "allOf": [{ "$ref": "#/definitions/harnessExecutorConfig" }, { "$ref": "#/definitions/harnessArgsRules" }],
+      "description": "Harness configuration with no input: the DAG-level defaults, or the config of a step of type harness, whose command is the prompt."
+    },
+    "harnessArgsRules": {
+      "if": { "type": "object", "required": ["args"] },
+      "then": { "propertyNames": { "$ref": "#/definitions/harnessKey" } },
+      "description": "A config with args holds no option of the CLI beside it: each other key is a key of harness.run (Spec 067 \"Arguments\")."
+    },
+    "harnessRunArgsRules": {
+      "if": { "type": "object", "required": ["args"] },
+      "then": {
+        "propertyNames": { "anyOf": [{ "$ref": "#/definitions/harnessKey" }, { "enum": ["prompt", "stdin"] }] }
+      },
+      "description": "The with of a harness.run step with args holds no option of the CLI beside it: each other key is a key of harness.run or one of the inputs prompt and stdin (Spec 067 \"Arguments\")."
+    },
+    "harnessKey": {
+      "enum": [
+        "prompt_files", "provider", "fallback", "skills", "mcp_servers", "managed", "acp_permission",
+        "connection", "model", "effort", "session", "session_config", "args"
+      ],
+      "description": "A key of harness.run that a config with args can hold. The inputs prompt and stdin are keys only of the with of a harness.run step; elsewhere they pass to the CLI as flags."
+    },
+    "harnessConnectionRules": {
+      "if": {
+        "required": ["provider"],
+        "properties": { "provider": { "pattern": "\\$\\{" } }
+      },
+      "then": { "not": { "required": ["connection"] } },
+      "description": "A harness attempt whose provider is a reference takes no connection. The other checks of connection, effort, and options depend on whether the provider is a built-in CLI, which a harnesses entry of the same name replaces, so dagu validate makes them."
+    },
+    "harnessSkills": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          { "$ref": "#/definitions/skillEntry" },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["source", "name"],
+            "properties": {
+              "source": {
+                "type": "string",
+                "pattern": "^[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9_.][A-Za-z0-9_.-]*(@[A-Za-z0-9][A-Za-z0-9_.+/-]*)?$",
+                "description": "GitHub owner/repo, optionally followed by @<tag> or @<full 40-character commit SHA>. Without a revision the default branch is used."
+              },
+              "name": {
+                "type": "string",
+                "maxLength": 64,
+                "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+                "description": "Name of the skill in the repository."
+              }
+            }
+          }
+        ]
+      },
+      "description": "Agent Skills put in the step's working directory before each attempt: the name of a skill of the skills directory, for any provider that runs on this host, or a skill from GitHub, for a supported built-in CLI provider. Declare them on the step, not in harness defaults or fallback providers."
     },
     "harnessDefaultsConfig": {
       "allOf": [
         {
-          "$ref": "#/definitions/harnessExecutorConfig"
+          "$ref": "#/definitions/harnessOptionsConfig"
         },
-        { "required": ["provider"] }
+        { "required": ["provider"] },
+        { "not": { "required": ["skills"] } },
+        { "not": { "required": ["session_config"] } }
       ],
-      "description": "DAG-level harness defaults. Specify provider plus optional CLI flags and fallback providers."
+      "description": "DAG-level harness defaults. Specify provider plus optional args and fallback providers. A step with args of its own replaces the args of the defaults."
     },
     "kubernetesKeySelector": {
       "type": "object",
@@ -7055,9 +7281,24 @@
               "type": "array",
               "items": {
                 "type": "object",
-                "required": ["provider", "name"],
+                "required": ["name"],
+                "if": { "required": ["connection"] },
+                "then": {
+                  "not": {
+                    "anyOf": [
+                      { "required": ["provider"] },
+                      { "required": ["base_url"] },
+                      { "required": ["api_key_name"] }
+                    ]
+                  }
+                },
+                "else": { "required": ["provider"] },
                 "properties": {
                   "provider": { "$ref": "#/definitions/llmProvider" },
+                  "connection": {
+                    "$ref": "#/definitions/connectionName",
+                    "description": "Name of the model connection that serves this model, in place of provider, base_url, and api_key_name. A literal name. chat.completion only."
+                  },
                   "name": { "type": "string" },
                   "temperature": { "type": "number" },
                   "max_tokens": { "type": "integer" },
@@ -7070,6 +7311,10 @@
             }
           ],
           "description": "Model name (string) or array of model objects for fallback."
+        },
+        "connection": {
+          "$ref": "#/definitions/connectionName",
+          "description": "Name of the model connection that serves the model, in place of provider, base_url, and api_key_name. A literal name. chat.completion only; in the DAG-level llm block, the default of chat.completion steps that set no provider or connection, and of agent.run steps that set no connection. A step that sets no model takes llm.model when llm.connection names the same connection."
         },
         "system": {
           "type": "string",
@@ -7112,6 +7357,31 @@
           "$ref": "#/definitions/thinkingConfig",
           "description": "Extended thinking/reasoning configuration. Enables deeper reasoning for complex tasks."
         },
+        "dags": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/toolDAGEntry" },
+          "description": "DAGs offered to the model as tools. A call runs the DAG as a child run. Do not use it with the list form of tools."
+        },
+        "tools": {
+          "$ref": "#/definitions/toolList"
+        },
+        "skills": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/skillEntry" },
+          "description": "Names of the skills offered to the model (skills/<name>/SKILL.md). The system message lists the skills, and the model reads one with the tool load_skill."
+        },
+        "max_tools": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 64,
+          "description": "Maximum number of tools in the effective catalog of the step. A larger catalog fails the step. The default is the key agent_tools.max_tools of the Dagu configuration."
+        },
+        "tool_result_max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 524288,
+          "description": "Maximum size in bytes of one tool result sent to the model. Set to zero to disable the limit. The default is the key agent_tools.tool_result_max_bytes of the Dagu configuration."
+        },
         "max_context_tokens": {
           "type": "integer",
           "minimum": 0,
@@ -7123,11 +7393,6 @@
           "minimum": 0,
           "default": 524288,
           "description": "Maximum UTF-8 byte size of one agent-facing tool observation. Only valid in an agent DAG's root llm configuration. Set to zero to disable the limit. The full step output remains stored on the step."
-        },
-        "tools": {
-          "type": "array",
-          "items": { "type": "string", "minLength": 1 },
-          "description": "Names of DAGs that chat.completion steps may call as tools."
         },
         "max_tool_iterations": {
           "type": "integer",
@@ -7154,6 +7419,7 @@
           "description": "Maximum characters of text the files of a chat.completion step may hold together, 1,000,000 by default. Raise it for a model whose context window holds more, lower it for one that holds less."
         }
       },
+      "not": { "required": ["dags", "tools"] },
       "description": "LLM configuration. Supports OpenAI, Anthropic, Google Gemini, OpenRouter, and local models (Ollama/vLLM)."
     },
     "standardLLMConfig": {
@@ -7170,6 +7436,318 @@
         }
       ],
       "description": "LLM configuration without agent-only context management settings."
+    },
+    "agentRunToolMap": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "builtin": { "$ref": "#/definitions/agentRunBuiltinTools" }
+      },
+      "description": "The tool map of an agent.run step: the category builtin. Only the map form is valid: the list form of tools is for chat.completion."
+    },
+    "agentRunBuiltinTools": {
+      "type": "object",
+      "additionalProperties": false,
+      "minProperties": 1,
+      "properties": {
+        "read": { "const": true, "description": "Read files of the workspace." },
+        "write": { "const": true, "description": "Write files of the workspace." },
+        "edit": { "const": true, "description": "Replace one exact text in a file." },
+        "search": { "const": true, "description": "Search files by content and by name." },
+        "shell": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["allow"],
+          "properties": {
+            "allow": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "$ref": "#/definitions/agentRunCommandPattern" },
+              "description": "Command patterns. A pattern is a command prefix. A final ' *' means any arguments."
+            },
+            "deny": {
+              "type": "array",
+              "items": { "$ref": "#/definitions/agentRunCommandPattern" },
+              "description": "Command patterns that never run, also when allow matches."
+            }
+          },
+          "description": "The shell tool, limited to the command patterns of allow."
+        }
+      },
+      "description": "The neutral built-in tools of an agent: Read, Write, Edit, Search and Shell. Dagu maps them to the tools of the CLI."
+    },
+    "agentRunCommandPattern": {
+      "type": "string",
+      "pattern": "\\S",
+      "not": { "pattern": "^\\s*\\*\\s*$" },
+      "description": "A command prefix of the shell tool. A pattern that is empty or * is not valid, also with spaces around it."
+    },
+    "agentRunActionConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Prompt template. Value references resolve when the step starts. No command substitution runs. A DAG secret and the output of an agent.run step must not appear in it. The step needs a prompt."
+        },
+        "system": {
+          "type": "string",
+          "description": "System text that the CLI adds to its instructions. A DAG secret and the output of an agent.run step must not appear in it."
+        },
+        "provider": {
+          "anyOf": [
+            { "type": "string", "enum": ["aider", "amp", "claude", "cline", "codex", "copilot", "cursor", "deepseek", "droid", "gemini", "goose", "kilo", "kiro", "omp", "opencode", "pi", "qwen"], "description": "Built-in CLI." },
+            { "type": "string", "pattern": "\\S", "not": { "pattern": "\\$\\{" }, "description": "An entry of harnesses." }
+          ],
+          "description": "The agent provider: an entry of harnesses, which comes before a built-in CLI of the same name, or a built-in CLI (Spec 091 \"Provider\"). The value is a literal name, not a reference. A key that needs a capability that the provider lacks is a validation error. The step needs a provider."
+        },
+        "connection": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{0,62}$",
+          "description": "Name of a model connection of the project (Spec 093). The value is a name, not a reference. The step then needs a model."
+        },
+        "model": { "type": "string", "minLength": 1, "description": "Model ID of the connection, or an alias that the CLI lists. The value can be a reference. Model names do not translate between providers." },
+        "effort": {
+          "type": "string",
+          "enum": ["low", "medium", "high", "xhigh", "max"],
+          "description": "Effort level of the model."
+        },
+        "dags": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/toolDAGEntry" },
+          "description": "DAGs offered to the agent as tools. Dagu serves them to the CLI through the tool bridge, an MCP server of the attempt. A call runs the DAG as a child run."
+        },
+        "tools": {
+          "$ref": "#/definitions/agentRunToolMap",
+          "description": "Other tools of the agent: a map with the category builtin, of the built-in tools that the provider has (Spec 091 \"Built-in tools\")."
+        },
+        "skills": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/skillEntry" },
+          "description": "Names of the skills (skills/<name>/SKILL.md). Dagu gives them to the agent for the attempt, in the way that its provider reads skills."
+        },
+        "max_tool_iterations": { "type": "integer", "minimum": 1, "description": "Limit of turns of the CLI. An attempt that reaches it before an answer fails. This differs from chat.completion, where reaching the limit does not fail the step." },
+        "max_tool_calls": { "type": "integer", "minimum": 1, "default": 100, "description": "Limit of the calls of the tool bridge in one attempt." },
+        "session": { "type": "string", "description": "ACP session to continue with session/load. Only an ACP agent takes it. Declare the output session_id to get the session ID." },
+        "mcp_servers": {
+          "$ref": "#/definitions/mcpServers",
+          "description": "MCP servers that the CLI reaches through the MCP gateway of the step, each an mcp connection (Spec 095). The provider needs an MCP gateway (Spec 091 \"Capabilities\")."
+        },
+        "session_config": {
+          "type": "array",
+          "items": { "type": "object", "minProperties": 1, "maxProperties": 1, "additionalProperties": { "type": "string" } },
+          "description": "ACP session configuration options to set before the prompt, in order: each item maps an option ID that the agent advertises to one of its values. Only an ACP provider accepts it (Spec 067)."
+        }
+      },
+      "required": ["prompt", "provider"],
+      "allOf": [
+        {
+          "if": { "required": ["connection"] },
+          "then": { "required": ["model"] }
+        }
+      ],
+      "description": "Configuration for action: agent.run. The action runs the CLI agent of an agent provider (Spec 091). Each key has the same meaning for every agent provider, and a key that needs a capability that the provider lacks is a validation error."
+    },
+    "agentRunProviderRules": {
+      "allOf": [
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*aider[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "system": false, "dags": false, "max_tool_calls": false, "tools": false, "max_tool_iterations": false, "mcp_servers": false, "session_config": false, "session": false } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*amp[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "system": false, "dags": false, "max_tool_calls": false, "tools": false, "max_tool_iterations": false, "mcp_servers": false, "session_config": false, "session": false, "connection": false, "model": false, "effort": false } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*claude[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false } } } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*cline[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "shell": false }, "dependencies": { "write": ["edit"], "edit": ["write"] } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*codex[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "read": false, "search": false }, "dependencies": { "write": ["edit"], "edit": ["write"] }, "not": { "anyOf": [{ "required": ["shell", "write"] }, { "required": ["shell", "edit"] }] } } } } } } } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*copilot[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "shell": false }, "dependencies": { "write": ["edit"], "edit": ["write"] } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*cursor[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "system": false, "dags": false, "max_tool_calls": false, "tools": false, "max_tool_iterations": false, "mcp_servers": false, "session_config": false, "session": false, "connection": false, "model": false, "effort": false } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*deepseek[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "system": false, "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "shell": false } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*droid[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "shell": false } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*gemini[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "dependencies": { "write": ["edit"], "edit": ["write"] } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*goose[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "read": false, "search": false, "shell": false } } } } } } } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*kilo[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "dependencies": { "write": ["edit"], "edit": ["write"] } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*kiro[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "system": false, "dags": false, "max_tool_calls": false, "tools": false, "max_tool_iterations": false, "mcp_servers": false, "session_config": false, "session": false, "connection": false, "model": false, "effort": false } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*omp[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "system": false, "dags": false, "max_tool_calls": false, "tools": false, "max_tool_iterations": false, "mcp_servers": false, "session_config": false, "session": false, "connection": false, "model": false, "effort": false } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*opencode[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "dependencies": { "write": ["edit"], "edit": ["write"] } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*pi[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "shell": false } } } } } }, "output_schema": false } }
+        },
+        {
+          "if": { "properties": { "with": { "properties": { "provider": { "type": "string", "pattern": "^[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*qwen[\u0009-\u000d \u0085\u00a0\u1680\u2000-\u200a\u2028-\u2029\u202f\u205f\u3000]*$" } }, "required": ["provider"] } }, "required": ["with"] },
+          "then": { "properties": { "with": { "properties": { "session_config": false, "session": false, "tools": { "properties": { "builtin": { "properties": { "search": false }, "dependencies": { "write": ["edit"], "edit": ["write"] } } } } } } } }
+        }
+      ],
+      "description": "The rules of an agent.run step whose provider names a built-in CLI, with the white space around it that the loader removes (Spec 091 \"Capabilities\"): the step has none of the keys that the CLI lacks, output_schema included, and only the built-in tools that the CLI turns on, with those that turn on only together and without a pair that it cannot turn on together. An entry of harnesses that takes the name of a built-in CLI lacks them too. make schema writes allOf from the definitions of the CLIs."
+    },
+    "agentRunOutputSchema": {
+      "allOf": [{ "$ref": "#/definitions/agentRunClosedSchema" }],
+      "type": "object",
+      "required": ["type", "properties"],
+      "properties": {
+        "type": { "const": "object" },
+        "properties": {
+          "type": "object",
+          "not": { "required": ["tool_calls"] }
+        }
+      },
+      "description": "Closed JSON Schema of the result of an agent.run step (Spec 091). It has type: object and properties, no property named tool_calls, and additionalProperties: false in each object schema. Each name in required is listed under properties, and the schema is at most 100000 bytes as one line of JSON."
+    },
+    "agentRunClosedSchema": {
+      "if": {
+        "anyOf": [
+          { "properties": { "type": { "const": "object" } }, "required": ["type"] },
+          { "properties": { "type": { "type": "array", "contains": { "const": "object" } } }, "required": ["type"] },
+          { "required": ["properties"] },
+          { "required": ["additionalProperties"] },
+          { "required": ["patternProperties"] },
+          { "required": ["unevaluatedProperties"] }
+        ]
+      },
+      "then": {
+        "required": ["additionalProperties"],
+        "properties": { "additionalProperties": { "const": false } }
+      },
+      "properties": {
+        "properties": { "additionalProperties": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "patternProperties": { "additionalProperties": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "definitions": { "additionalProperties": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "$defs": { "additionalProperties": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "dependencies": { "additionalProperties": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "dependentSchemas": { "additionalProperties": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "items": { "allOf": [{ "$ref": "#/definitions/agentRunClosedSchema" }, { "items": { "$ref": "#/definitions/agentRunClosedSchema" } }] },
+        "prefixItems": { "items": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "additionalItems": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "unevaluatedItems": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "contains": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "not": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "if": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "then": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "else": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "propertyNames": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "unevaluatedProperties": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "contentSchema": { "$ref": "#/definitions/agentRunClosedSchema" },
+        "anyOf": { "items": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "allOf": { "items": { "$ref": "#/definitions/agentRunClosedSchema" } },
+        "oneOf": { "items": { "$ref": "#/definitions/agentRunClosedSchema" } }
+      },
+      "description": "A schema in the output_schema of an agent.run step. An object schema in it sets additionalProperties: false."
+    },
+    "chatConnectionRules": {
+      "if": { "required": ["connection"] },
+      "then": {
+        "not": {
+          "anyOf": [
+            { "required": ["provider"] },
+            { "required": ["base_url"] },
+            { "required": ["api_key_name"] }
+          ]
+        },
+        "properties": { "model": { "type": "string" } }
+      },
+      "description": "A chat.completion step with connection sets no provider, base_url, or api_key_name, and names one model, not a model list."
+    },
+    "actionLLMConfig": {
+      "allOf": [
+        { "$ref": "#/definitions/standardLLMConfig" },
+        { "not": { "required": ["skills"] } },
+        { "not": { "required": ["connection"] } },
+        {
+          "properties": {
+            "model": {
+              "not": { "type": "array", "contains": { "type": "object", "required": ["connection"] } }
+            }
+          }
+        }
+      ],
+      "description": "LLM configuration of an action other than chat.completion, which offers no skills and takes no connection."
+    },
+    "toolParams": {
+      "type": "object",
+      "propertyNames": { "pattern": "\\S" },
+      "additionalProperties": {
+        "if": { "type": "object", "required": ["from_ai"] },
+        "then": {
+          "maxProperties": 1,
+          "properties": {
+            "from_ai": {
+              "oneOf": [
+                { "const": true },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": { "description": { "type": "string", "pattern": "\\S" } }
+                }
+              ]
+            }
+          }
+        }
+      },
+      "description": "Inputs of the tool. A value is fixed and hidden from the model, unless it is an object with the key from_ai, which takes no other key. { from_ai: true } or { from_ai: { description } } leaves the input to the model."
+    },
+    "toolDAGEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^\\s*\\S([\\s\\S]{0,62}\\S)?\\s*$", "description": "Name of a DAG of the DAGs directory or of the same file. The tool name is this name, with each character outside [A-Za-z0-9_-] replaced by an underscore. It has 64 characters at most, not counting spaces around it." },
+        "params": { "$ref": "#/definitions/toolParams" }
+      },
+      "description": "A DAG offered as a tool. The tool description is the description of the DAG."
+    },
+    "skillEntry": {
+      "type": "string",
+      "maxLength": 64,
+      "pattern": "^[\\p{Ll}\\p{Nd}]+(-[\\p{Ll}\\p{Nd}]+)*$",
+      "description": "Name of a skill folder in the skills directory (skills/<name>/SKILL.md)."
+    },
+    "toolList": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^\\s*\\S([\\s\\S]{0,62}\\S)?\\s*$" },
+      "deprecated": true,
+      "description": "The list form of tools: a list of DAG names. It is deprecated. Use the key dags. Each name is an entry of dags."
     },
     "webSearchConfig": {
       "type": "object",
@@ -7312,6 +7890,7 @@
           "enum": [
             "a2a.get_task",
             "a2a.send",
+            "agent.run",
             "archive.create",
             "archive.extract",
             "archive.list",
@@ -7633,14 +8212,25 @@
     "harnessRunActionConfig": {
       "allOf": [
         { "$ref": "#/definitions/harnessExecutorConfig" },
+        { "$ref": "#/definitions/harnessRunArgsRules" },
+        { "$ref": "#/definitions/harnessRunReservedKeys" },
         {
           "type": "object",
-          "required": ["prompt"],
+          "oneOf": [
+            { "required": ["prompt"] },
+            { "required": ["prompt_files"] }
+          ],
           "properties": {
             "prompt": {
               "type": "string",
               "minLength": 1,
               "description": "Task prompt passed to the harness CLI."
+            },
+            "prompt_files": {
+              "type": "array",
+              "minItems": 1,
+              "items": { "type": "string", "minLength": 1 },
+              "description": "Ordered literal paths relative to the authored DAG directory; file contents are joined by two newlines."
             },
             "stdin": {
               "type": "string",
@@ -7650,6 +8240,15 @@
         }
       ],
       "description": "Configuration for action: harness.run."
+    },
+    "harnessRunReservedKeys": {
+      "not": {
+        "required": ["fallback"],
+        "properties": {
+          "fallback": { "type": "array", "contains": { "type": "object", "required": ["mcp_servers"] } }
+        }
+      },
+      "description": "A fallback entry of a harness.run step does not take mcp_servers. dagu validate also refuses it when inherited from harness defaults."
     },
     "humanTaskActionConfig": {
       "type": "object",
@@ -7934,14 +8533,13 @@
           "description": "Name of the MCP tool to call."
         },
         "connection": {
-          "type": "string",
-          "minLength": 1,
-          "description": "Experimental: needs experimental_connections: true in the Dagu configuration; otherwise the run fails before its first step. Name of the connection whose token the call sends, in place of url and an Authorization header. A literal name."
+          "$ref": "#/definitions/connectionName",
+          "description": "Name of the connection whose token the call sends, in place of url and an Authorization header. A literal name."
         },
         "server": {
           "type": "string",
           "minLength": 1,
-          "description": "Experimental: needs experimental_connections: true in the Dagu configuration. The connection's service to call, such as gmail, whose MCP server the call uses unless url is set. A literal name. Requires connection."
+          "description": "The connection's service to call, such as gmail, whose MCP server the call uses unless url is set. A literal name. Requires connection."
         },
         "arguments": {
           "oneOf": [
@@ -8337,6 +8935,7 @@
         { "required": ["prompt"] },
         { "required": ["messages"] }
       ],
+      "not": { "required": ["dags", "tools"] },
       "additionalProperties": true,
       "properties": {
         "prompt": {
@@ -8352,20 +8951,139 @@
           },
           "description": "Explicit chat messages."
         },
+        "system": {
+          "$ref": "#/definitions/llmConfig/properties/system"
+        },
+        "dags": {
+          "$ref": "#/definitions/llmConfig/properties/dags"
+        },
+        "tools": {
+          "$ref": "#/definitions/llmConfig/properties/tools"
+        },
+        "skills": {
+          "type": "array",
+          "items": { "$ref": "#/definitions/skillEntry" },
+          "description": "Names of the skills offered to the model (skills/<name>/SKILL.md). The system message lists the skills, and the model reads one with the tool load_skill."
+        },
+        "max_tools": {
+          "$ref": "#/definitions/llmConfig/properties/max_tools"
+        },
+        "tool_result_max_bytes": {
+          "$ref": "#/definitions/llmConfig/properties/tool_result_max_bytes"
+        },
+        "max_tool_iterations": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Maximum tool-calling rounds of the step, 10 by default."
+        },
+        "temperature": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 2,
+          "description": "Controls randomness in responses (0.0-2.0). Lower values are more deterministic."
+        },
+        "top_p": {
+          "type": ["number", "null"],
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Nucleus sampling parameter (0.0-1.0). Alternative to temperature for controlling randomness."
+        },
+        "max_tokens": {
+          "type": ["integer", "null"],
+          "minimum": 1,
+          "description": "Maximum number of tokens to generate in the response."
+        },
         "files": {
           "$ref": "#/definitions/modelFiles"
         },
         "max_file_chars": {
           "$ref": "#/definitions/llmConfig/properties/max_file_chars"
         },
+        "mcp_servers": {
+          "$ref": "#/definitions/mcpServers"
+        },
+        "chat": {
+          "type": "boolean",
+          "description": "Makes the step a chat step: after each turn it waits for a person's message, and it succeeds with the outputs of its last turn when a person ends the chat. Not valid with output_schema or in a DAG-level llm block."
+        },
         "provider": {
           "$ref": "#/definitions/llmConfig/properties/provider"
         },
         "model": {
           "$ref": "#/definitions/llmConfig/properties/model"
+        },
+        "connection": {
+          "$ref": "#/definitions/llmConfig/properties/connection"
         }
       },
+      "allOf": [{ "$ref": "#/definitions/chatConnectionRules" }],
       "description": "Configuration for action: chat.completion."
+    },
+    "mcpServers": {
+      "type": "array",
+      "items": {
+        "oneOf": [
+          {
+            "$ref": "#/definitions/connectionName",
+            "description": "The name of an mcp connection of the run's project."
+          },
+          {
+            "type": "object",
+            "required": ["connection"],
+            "additionalProperties": false,
+            "properties": {
+              "connection": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The name of an mcp connection of the run's project."
+              },
+              "tools": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "\\S" },
+                "description": "The tools that the step offers. Left out, every tool of the server; empty, none."
+              },
+              "unattended": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "\\S" },
+                "description": "The offered tools that the step may call without a person."
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["name", "url"],
+            "additionalProperties": false,
+            "properties": {
+              "name": {
+                "allOf": [{ "$ref": "#/definitions/connectionName" }, { "not": { "const": "dagu" } }],
+                "description": "The name of the server, which starts the name of each of its tools. Not dagu, which the tool bridge uses, and not the connection of another entry."
+              },
+              "url": {
+                "type": "string",
+                "minLength": 1,
+                "description": "The http or https URL of the MCP server. It can hold a reference, such as a secret, resolved when the step starts."
+              },
+              "headers": {
+                "type": "object",
+                "maxProperties": 16,
+                "additionalProperties": { "type": "string", "minLength": 1 },
+                "description": "Headers that the MCP gateway sends to the server, and to no other URL. A literal value is stored as written; give a credential as a reference to a secret, which only a chat.completion step may do."
+              },
+              "tools": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "\\S" },
+                "description": "The tools that the step offers. Left out, every tool of the server; empty, none."
+              },
+              "unattended": {
+                "type": "array",
+                "items": { "type": "string", "pattern": "\\S" },
+                "description": "The offered tools that the step may call without a person."
+              }
+            }
+          }
+        ]
+      },
+      "description": "MCP servers that the step reaches through the MCP gateway: an mcp connection, or an inline entry that names the server by its url."
     },
     "modelFiles": {
       "oneOf": [
@@ -8397,7 +9115,7 @@
           "description": "Maximum time for the extraction, such as 90s. Defaults to 2m."
         },
         "llm": {
-          "$ref": "#/definitions/standardLLMConfig",
+          "$ref": "#/definitions/actionLLMConfig",
           "description": "Model for this step. Replaces the DAG-level llm block entirely."
         },
         "browser": { "$ref": "#/definitions/browserOptions" },
@@ -8428,7 +9146,7 @@
           "description": "Set false to ask the model every run, the same as ai: every_run. Set ai or cache, not both."
         },
         "llm": {
-          "$ref": "#/definitions/standardLLMConfig",
+          "$ref": "#/definitions/actionLLMConfig",
           "description": "Model for this step. Replaces the DAG-level llm block entirely."
         },
         "browser": { "$ref": "#/definitions/browserOptions" },
@@ -8797,7 +9515,7 @@
           "description": "Maximum time for the extraction, such as 90s. Defaults to 5m."
         },
         "llm": {
-          "$ref": "#/definitions/standardLLMConfig",
+          "$ref": "#/definitions/actionLLMConfig",
           "description": "Model for this step. Replaces the DAG-level llm block entirely."
         },
         "mode": { "$ref": "#/definitions/computerMode" },
@@ -8846,6 +9564,12 @@
           "enum": ["fail", "allow"],
           "default": "fail",
           "description": "What to do when the model provider asks a person to confirm actions: fail the step, or allow them."
+        },
+        "screen": {
+          "type": "string",
+          "enum": ["when_away", "ask"],
+          "default": "when_away",
+          "description": "How the step comes to take the pointer, the keyboard, and the window in front: once the desktop has been idle (when_away), or only once a person allows it (ask)."
         },
         "idle": {
           "type": "string",
@@ -8911,7 +9635,7 @@
           }
         },
         "llm": {
-          "$ref": "#/definitions/standardLLMConfig",
+          "$ref": "#/definitions/actionLLMConfig",
           "description": "Model for this step. Replaces the DAG-level llm block entirely."
         }
       },
@@ -9647,7 +10371,7 @@
           "description": "xlsx.extract: keep the cells the model named by sheet layout, so a repeated layout needs no model call (default true)."
         },
         "llm": {
-          "$ref": "#/definitions/standardLLMConfig",
+          "$ref": "#/definitions/actionLLMConfig",
           "description": "xlsx.extract: the model to ask, replacing the DAG-level llm block; the same fields as that block."
         }
       },
@@ -9780,11 +10504,11 @@
         },
         "ssh_key_path": {
           "type": "string",
-          "description": "Path to an SSH private key for repository authentication."
+          "description": "Path to an SSH private key for repository authentication, or to the public key (.pub) of a key that ssh-agent holds."
         },
         "ssh_passphrase": {
           "type": "string",
-          "description": "Passphrase for ssh_key_path."
+          "description": "Passphrase of an encrypted ssh_key_path. Without it, ssh-agent signs a key in OpenSSH format that it holds; for an encrypted PEM key, set ssh_key_path to its .pub file."
         }
       },
       "description": "Configuration for action: git.checkout."
@@ -10113,6 +10837,13 @@
         { "required": ["path"] },
         { "not": { "anyOf": [{ "required": ["type"] }, { "required": ["path"] }] } }
       ],
+      "if": { "required": ["display"] },
+      "then": {
+        "properties": {
+          "type": { "const": "string" }
+        },
+        "not": { "required": ["path"] }
+      },
       "properties": {
         "name": {
           "type": "string",
@@ -10124,6 +10855,11 @@
           "enum": ["string", "json"],
           "default": "string",
           "description": "Output value type. JSON outputs must contain valid JSON text."
+        },
+        "display": {
+          "type": "string",
+          "enum": ["link"],
+          "description": "Optional presentation hint for string value outputs. A complete, unmasked HTTP(S) URL can be displayed as a link."
         },
         "path": {
           "type": "string",
@@ -10317,6 +11053,13 @@
           "type": "object",
           "additionalProperties": true
         }
+      },
+      "if": {
+        "properties": { "action": { "const": "harness.run" } },
+        "required": ["action"]
+      },
+      "then": {
+        "properties": { "with": { "$ref": "#/definitions/harnessRunReservedKeys" } }
       }
     },
     "legacyExecutionDefinitions": {
@@ -10574,7 +11317,7 @@
           "if": { "properties": { "type": { "const": "harness" } }, "required": ["type"] },
           "then": {
             "properties": {
-              "config": { "$ref": "#/definitions/harnessExecutorConfig" }
+              "config": { "$ref": "#/definitions/harnessOptionsConfig" }
             }
           }
         },

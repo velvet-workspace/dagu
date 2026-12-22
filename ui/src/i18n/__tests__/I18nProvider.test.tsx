@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -14,6 +14,9 @@ import { I18nProps } from '../I18nProps';
 import { I18nProvider } from '../I18nProvider';
 import { I18nTemplate } from '../I18nTemplate';
 import { I18nText } from '../I18nText';
+import { preloadStaticCatalogs } from '@/test/catalogs';
+
+preloadStaticCatalogs();
 
 function ButtonLabel({ buttonText }: { buttonText: string }) {
   return <span>{buttonText}</span>;
@@ -179,7 +182,7 @@ describe('I18nProvider', () => {
       <UserPreferencesProvider>
         <I18nProvider>
           <I18nProps>
-            <input aria-label="Search" placeholder="Search items..." />
+            <input aria-label="Search" placeholder="Search DAGs" />
           </I18nProps>
           <span>
             <I18nText text="Actions" />
@@ -190,7 +193,7 @@ describe('I18nProvider', () => {
 
     expect(screen.getByRole('textbox', { name: '検索' })).toHaveAttribute(
       'placeholder',
-      '項目を検索...'
+      'DAG を検索'
     );
     expect(screen.getByText('アクション')).toBeVisible();
   });

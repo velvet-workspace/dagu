@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -21,6 +21,7 @@ import (
 )
 
 func TestGetWorkspaceDeprecation(t *testing.T) {
+	t.Parallel()
 	dagsDir := t.TempDir()
 	baseConfig := filepath.Join(dagsDir, "workspaces", "billing", "base.yaml")
 	require.NoError(t, os.MkdirAll(filepath.Dir(baseConfig), 0o750))

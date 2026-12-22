@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package test
@@ -19,8 +19,10 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/persis/file"
 	filebackfill "github.com/dagucloud/dagu/v2/internal/persis/file/backfill"
+	"github.com/dagucloud/dagu/v2/internal/persis/file/projectregistry"
 	"github.com/dagucloud/dagu/v2/internal/persis/store"
 	"github.com/dagucloud/dagu/v2/internal/project"
+	"github.com/dagucloud/dagu/v2/internal/runtime"
 	"github.com/dagucloud/dagu/v2/internal/service/coordinator"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend/api/pathutil"
@@ -33,6 +35,10 @@ import (
 // Server represents a test HTTP server instance
 type Server struct {
 	Helper
+
+	// transport carries the requests of all clients of the server, so they
+	// reuse connections instead of opening one per request.
+	transport *http.Transport
 }
 
 // runStopTimeout bounds how long a test's cleanup waits for its runs to stop.
@@ -92,6 +98,9 @@ func SetupServer(t *testing.T, opts ...HelperOption) Server {
 	))
 
 	helper := Setup(t, opts...)
+	for _, setup := range helper.beforeServe {
+		setup(helper)
+	}
 
 	// Run processes outlive the server that starts them. A test's runs end
 	// before its home is removed, so none of them runs on into a later test.
@@ -99,9 +108,11 @@ func SetupServer(t *testing.T, opts ...HelperOption) Server {
 	helper.Context = launcher.ContextWithProcessRegistry(helper.Context, runs)
 	t.Cleanup(func() { stopRuns(t, helper.Context, runs) })
 
-	srv := Server{Helper: helper}
+	transport := &http.Transport{}
+	t.Cleanup(transport.CloseIdleConnections)
+	srv := Server{Helper: helper, transport: transport}
 
-	server, err := srv.newFrontendServer(listener)
+	server, err := srv.newFrontendServer(t, listener)
 	if err != nil {
 		_ = listener.Close()
 		t.Fatalf("server failed to initialize: %v", err)
@@ -118,16 +129,28 @@ func SetupServer(t *testing.T, opts ...HelperOption) Server {
 }
 
 // newFrontendServer constructs the HTTP server with the provided listener.
-func (srv *Server) newFrontendServer(listener net.Listener) (*frontend.Server, error) {
+func (srv *Server) newFrontendServer(t *testing.T, listener net.Listener) (*frontend.Server, error) {
 	cc := coordinator.New(srv.ServiceRegistry, CoordinatorClientConfig(srv.Config.Paths.DataDir))
 
+	serverStores := file.NewServerStores(srv.Config)
+	projects, err := srv.followProjects(t, serverStores)
+	if err != nil {
+		return nil, err
+	}
 	// Pass the pre-bound listener to the server to avoid port race conditions
-	serverOpts := append([]frontend.ServerOption{
+	serverOpts := []frontend.ServerOption{
 		frontend.WithListener(listener),
 		frontend.WithAPIOption(apiv1.WithDAGRunLeaseStore(srv.DAGRunLeaseStore)),
 		frontend.WithAPIOption(apiv1.WithWorkerHeartbeatStore(srv.WorkerHeartbeatStore)),
-	}, srv.ServerOptions...)
-	serverStores := file.NewServerStores(srv.Config)
+	}
+	if projects != nil {
+		webhooks := frontendfile.NewWebhookProjects(srv.Config, serverStores, projectregistry.New(srv.Config.Paths.DataDir), projects)
+		serverOpts = append(serverOpts, frontend.WithAPIOption(apiv1.WithWebhookProjects(webhooks)))
+		if serverStores.QueueStore != nil {
+			serverOpts = append(serverOpts, frontend.WithAPIOption(apiv1.WithSharedQueues(serverStores.QueueStore)))
+		}
+	}
+	serverOpts = append(serverOpts, srv.ServerOptions...)
 	settings, err := file.NewProjectSettings(srv.Config, serverStores, project.DefaultName)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open the default project's settings: %w", err)
@@ -142,6 +165,12 @@ func (srv *Server) newFrontendServer(listener net.Listener) (*frontend.Server, e
 		srv.Backend.Collection(persis.CollectionSchedulerProcess),
 		pauses,
 	)
+	// While projects are on, the server's manager serves the default
+	// project, as the one of dagu server does.
+	manager := srv.DAGRunMgr
+	if srv.Config.ProjectsEnabled {
+		manager = runtime.NewManager(srv.DAGRunRepository, srv.ProcRepository, srv.Config, runtime.WithManagerProject(project.DefaultName))
+	}
 	server, err := frontend.NewServer(frontend.ServerConfig{
 		Context:              srv.Context,
 		Config:               srv.Config,
@@ -150,21 +179,51 @@ func (srv *Server) newFrontendServer(listener net.Listener) (*frontend.Server, e
 		ArtifactRepository:   srv.ArtifactRepository,
 		ProcRepository:       srv.ProcRepository,
 		QueueStore:           srv.QueueStore,
-		DAGRunManager:        srv.DAGRunMgr,
+		DAGRunManager:        manager,
 		CoordinatorClient:    cc,
 		ServiceRegistry:      srv.ServiceRegistry,
 		DAGRunLeaseStore:     srv.DAGRunLeaseStore,
 		WorkerHeartbeatStore: srv.WorkerHeartbeatStore,
 		SchedulerPauseStore:  pauses,
+		RestartBackoffStore:  serverStores.RestartBackoffStore,
 		BackfillStore:        filebackfill.New(filebackfill.Dir(srv.Config.Paths.DataDir)),
 		PeriodStore:          periods,
 		Stores:               stores,
+		ProjectStores:        projects,
 	}, serverOpts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create server: %w", err)
 	}
 
 	return server, nil
+}
+
+// followProjects keeps the stores of every registered project open while
+// projects are on, and returns them. It returns nil while projects are off.
+// The cache stops before the test's directories are removed.
+func (srv *Server) followProjects(t *testing.T, server *file.ServerStores) (*file.ProjectStoreCache, error) {
+	if !srv.Config.ProjectsEnabled {
+		return nil, nil
+	}
+	open := func(ctx context.Context, p project.Project) (*file.ProjectStores, error) {
+		return file.NewProjectStores(ctx, srv.Config, server, p, file.ProjectStoreOptions{})
+	}
+	defaults, err := open(srv.Context, project.Project{Name: project.DefaultName})
+	if err != nil {
+		return nil, fmt.Errorf("failed to open the default project's stores: %w", err)
+	}
+	cache := file.NewProjectStoreCache(projectregistry.New(srv.Config.Paths.DataDir), defaults, open, server.ProjectReleases)
+	ctx, cancel := context.WithCancel(srv.Context)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		cache.Run(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	return cache, nil
 }
 
 func (srv *Server) healthURL() string {
@@ -176,11 +235,16 @@ func (srv *Server) healthURL() string {
 	return fmt.Sprintf("http://%s:%d%s", srv.Config.Server.Host, srv.Config.Server.Port, healthPath)
 }
 
-// Client returns an HTTP client for the server
+// Client returns an HTTP client for the server. Each client keeps its own
+// cookies; all clients of a server share its connections.
 func (srv *Server) Client() *APIClient {
+	client := resty.New()
+	if srv.transport != nil {
+		client.SetTransport(srv.transport)
+	}
 	return &APIClient{
 		server: srv,
-		client: resty.New(),
+		client: client,
 	}
 }
 
@@ -344,7 +408,7 @@ func (r *Request) Send(t *testing.T) *Response {
 
 	if r.expectedStatus != 0 {
 		t.Logf("expected status code: %d, actual status code: %d", r.expectedStatus, res.StatusCode())
-		require.Equal(t, r.expectedStatus, res.StatusCode(), "unexpected status code")
+		require.Equal(t, r.expectedStatus, res.StatusCode(), "unexpected status code; body: %s", res.Body())
 	}
 
 	return &Response{
@@ -367,13 +431,20 @@ func (r *Response) Unmarshal(t *testing.T, v any) {
 }
 
 // waitForServerStart polls the health endpoint until the server is ready.
+// serverStartTimeout bounds the wait for a test server to answer its health
+// check, which only catches a server that hangs: one that fails reports it
+// at once. The first server of a test process parses the API specification,
+// and a CI runner busy with race-enabled test binaries has stretched that
+// past 30 seconds.
+const serverStartTimeout = 2 * time.Minute
+
 func waitForServerStart(t *testing.T, url string, serveErr <-chan error) {
 	t.Helper()
 
 	const retryDelay = 100 * time.Millisecond
 
 	client := &http.Client{Timeout: 500 * time.Millisecond}
-	deadline := time.Now().Add(10 * time.Second)
+	deadline := time.Now().Add(serverStartTimeout)
 	var lastErr error
 
 	for time.Now().Before(deadline) {
@@ -401,5 +472,5 @@ func waitForServerStart(t *testing.T, url string, serveErr <-chan error) {
 		time.Sleep(retryDelay)
 	}
 
-	t.Fatalf("server health endpoint did not become ready within 10s: %v", lastErr)
+	t.Fatalf("server health endpoint did not become ready within %s: %v", serverStartTimeout, lastErr)
 }

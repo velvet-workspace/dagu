@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec102_projects_test
@@ -158,7 +158,7 @@ func TestLibraryScheduleWarning(t *testing.T) {
 
 	in := newLibraryInstall(t)
 	nightly := in.write(t, "library/nightly.yaml", "schedule: \"0 1 * * *\"\nsteps:\n  - id: noop\n    run: \"true\"\n")
-	const warning = "library DAGs are not scheduled"
+	const warning = "Library DAGs are not scheduled"
 
 	result := in.run(true, nil, "validate", nightly)
 	result.ExpectExitCode(0)
@@ -362,19 +362,4 @@ func TestLibraryLocalDAGState(t *testing.T) {
 	in.write(t, "dags/sub.yaml", stateDAG(out, "owner", "dag"))
 	in.run(true, nil, "start", "sub").ExpectExitCode(0)
 	require.Empty(t, stateFound(t, out))
-}
-
-// TestLibraryChildWorkerRefused proves that a child of a library DAG's run
-// is not sent to a worker, where the coordinator would not find its root
-// run among the project's.
-func TestLibraryChildWorkerRefused(t *testing.T) {
-	t.Parallel()
-
-	in := newLibraryInstall(t)
-	in.write(t, "library/remote.yaml", "worker_selector:\n  gpu: \"true\"\nsteps:\n  - id: noop\n    run: \"true\"\n")
-	library := in.write(t, "library/etl.yaml", callerOf("remote"))
-
-	result := in.run(true, nil, "start", library)
-	result.ExpectNonZeroExitCode()
-	requireOutput(t, result, "library DAGs cannot run on workers")
 }

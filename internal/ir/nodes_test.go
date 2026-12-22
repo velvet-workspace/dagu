@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package ir_test
@@ -61,4 +61,29 @@ func TestNodeStepChild(t *testing.T) {
 	require.ErrorContains(t, err, `step "build" is not a command step with nodes`)
 	_, err = parent.NodeStepChild("missing")
 	require.ErrorContains(t, err, `step "missing" not found`)
+}
+
+// A handler with nodes narrows as a step does, even when a step without nodes
+// has its name.
+func TestNodeStepChild_Handler(t *testing.T) {
+	t.Parallel()
+
+	handler := &ir.Step{
+		Name:     "onSuccess",
+		Commands: []ir.CommandEntry{{CmdWithArgs: "echo handled"}},
+		Nodes:    &ir.NodeTargets{Selector: "web", MaxConcurrent: 1},
+	}
+	parent := &ir.DAG{
+		Name:      "deploy",
+		Steps:     []ir.Step{{Name: "onSuccess"}},
+		HandlerOn: ir.HandlerOn{Success: handler},
+	}
+
+	child, err := parent.NodeStepChild("onSuccess")
+	require.NoError(t, err)
+	require.Len(t, child.Steps, 1)
+	require.Equal(t, handler.Commands, child.Steps[0].Commands)
+	require.Nil(t, child.Steps[0].Nodes)
+	require.Nil(t, child.HandlerOn.Success)
+	require.NotNil(t, parent.HandlerOn.Success.Nodes, "the parent keeps its handler")
 }

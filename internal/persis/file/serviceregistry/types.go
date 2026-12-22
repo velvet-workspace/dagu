@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package serviceregistry
@@ -22,8 +22,8 @@ type instanceInfo struct {
 	PID       int                           `json:"pid"`
 	Status    serviceregistry.ServiceStatus `json:"status"`
 	StartedAt time.Time                     `json:"startedAt"`
-	// ReleasedProjects lists the projects whose stores the instance has
-	// released.
+	// ReleasedProjects lists the delete marks of the projects whose stores
+	// the instance has released.
 	ReleasedProjects []string `json:"releasedProjects,omitempty"`
 	// TLS is "builtin" for a coordinator that serves built-in TLS.
 	TLS string `json:"tls,omitempty"`

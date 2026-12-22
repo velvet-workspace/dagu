@@ -41,6 +41,7 @@ goal progress intact.
 
 - `002-yaml-schema.md` — root fields
 - `031-human-task.md` — the waiting checkpoint an action may open
+- `103-step-secrets.md` — the step key `secrets` and step scope
 
 ## DAG shape
 
@@ -162,7 +163,11 @@ Each declared step is advertised to the model as one function-calling tool.
 The parameters a child DAG run receives are the ones the step supplies, plus an
 argument for each parameter the step left open. An argument naming a parameter
 the step supplies MUST be discarded rather than override it: the model was never
-offered that choice.
+offered that choice. An argument that names neither an offered parameter nor one
+the step supplies MUST be reported back as a tool error, and no child run
+starts. Each argument value MUST reach the child run as the literal value of its
+own parameter: it cannot add or change another parameter, and the parent run
+expands no variable or secret in it.
 
 Two additional tools are always offered.
 
@@ -177,7 +182,9 @@ composition. Instead the agent declines to ask when it is not the root run.
 
 A question already answered MUST NOT be put to a person again: the answers so
 far are restated to the agent each turn, an exact repeat is refused with the
-prior answer, and a run may ask at most 5 questions.
+prior answer, and a run may ask at most 5 questions. A question that holds the
+value of a secret is shown masked and is the exception: it is always put to a
+person, and its answer is neither restated nor reused. It counts toward the 5.
 
 `set_task_status` is always offered. It takes a `task`
 name, a `status`, and a `reason`. It is reserved: no step tool may take that
@@ -342,6 +349,36 @@ step list.
 An agent DAG has no dependency edges. Every action that has already
 finished is treated as upstream of the action starting now, so its outputs are
 in scope.
+
+## Secrets
+
+A step of an agent DAG MAY have the key `secrets` of
+[Spec 103](103-step-secrets.md). Such a key gives the DAG step
+scope:
+
+- Each action gets only the secrets that its list names, as variables of its
+  process and as values for `${NAME}` in its fields.
+- The agent gets no secret. `llm.system`, the task descriptions and the
+  questions of `ask_user` resolve without secrets.
+- The model key is the variable that `api_key_name` names, or else the default
+  variable of the provider. Only the code of Dagu that calls the model reads it.
+  An action gets it only when its own list names it. A registry secret that
+  holds it resolves when the run starts, also on a worker. When the provider is
+  a reference and `api_key_name` is not set, the default variable of each
+  provider is a model key.
+- Dagu masks the values of all secrets of the run, as in Spec 103.
+
+Without step scope, the agent and each action get every secret of the run.
+
+In an agent DAG with step scope, `dagu validate` rejects a reference to a
+secret, or to the process variable that a secret with provider `env` reads, in
+`llm` or in the `description` of a task. The model reads `llm.system` and the
+descriptions, so it would see the value. The other fields of `llm` resolve
+without secrets. The error names the field and the secret:
+
+```text
+field 'llm.system': the model reads this text, so in an agent DAG with step scope it cannot refer to the secret "GIT_TOKEN"; refer to the secret in an action that lists it
+```
 
 ## Terminal status
 

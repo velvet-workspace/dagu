@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package action
@@ -53,16 +53,13 @@ func validateManifestKeys(data []byte) error {
 	if err := yaml.Unmarshal(data, &raw); err != nil {
 		return fmt.Errorf("parse action manifest: %w", err)
 	}
-	if err := validateMapKeys("action manifest", raw, map[string]struct{}{
+	return validateMapKeys("action manifest", raw, map[string]struct{}{
 		"apiVersion": {},
 		"name":       {},
 		"dag":        {},
 		"inputs":     {},
 		"outputs":    {},
-	}); err != nil {
-		return err
-	}
-	return nil
+	})
 }
 
 func validateMapKeys(section string, raw map[string]any, allowed map[string]struct{}) error {

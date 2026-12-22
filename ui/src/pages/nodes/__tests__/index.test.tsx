@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { components } from '@/api/v1/schema';
@@ -235,20 +235,22 @@ describe('NodesPage', () => {
     });
     fireEvent.change(labels, { target: { value: 'role=web' } });
     fireEvent.keyDown(labels, { key: 'Enter' });
+    // The name is asked for once it rests for 300 ms.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     fireEvent.change(
       screen.getByRole('textbox', { name: 'Search by name...' }),
       {
         target: { value: ' web ' },
       }
     );
+    act(() => vi.advanceTimersByTime(300));
+    vi.useRealTimers();
 
-    await waitFor(() =>
-      expect(lastNodesQuery()).toMatchObject({
-        labels: 'role=web',
-        name: 'web',
-        page: 1,
-      })
-    );
+    expect(lastNodesQuery()).toMatchObject({
+      labels: 'role=web',
+      name: 'web',
+      page: 1,
+    });
   });
 
   it('shows the error that names an invalid selector term', () => {
@@ -295,6 +297,21 @@ describe('NodesPage', () => {
     expect(drawer).toHaveTextContent('/etc/dagu/keys/db');
     expect(drawer).toHaveTextContent('ssh/db');
     expect(drawer).toHaveTextContent('Off: any key is accepted');
+  });
+
+  it('says how a node without a key or password signs in', () => {
+    respond({
+      nodes: {
+        data: { nodes: [node({ auth: {} })], pagination: pages(1, 1) },
+      },
+    });
+    renderPage();
+
+    fireEvent.click(screen.getByText('web01'));
+
+    expect(screen.getByRole('dialog')).toHaveTextContent(
+      'Default keys in ~/.ssh, then the keys in ssh-agent, of the host that connects'
+    );
   });
 
   it('tells a user without inventories how to import one, or create one', () => {

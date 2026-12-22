@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { JSONSchema } from '@/lib/schema-utils';
@@ -202,9 +202,7 @@ describe('forMonacoYaml', () => {
       const converted = forMonacoYaml(realSchema!);
       const original = realSchema!.definitions!;
       const result = converted.definitions!;
-      expect(result.httpRequestActionConfig).toBe(
-        original.httpRequestActionConfig
-      );
+      expect(result.execActionConfig).toBe(original.execActionConfig);
     }
   );
 });

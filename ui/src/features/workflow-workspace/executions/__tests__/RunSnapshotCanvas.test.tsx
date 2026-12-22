@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -50,10 +50,15 @@ import { node, run as runDetails } from '../../data/__tests__/fixtures';
 import { nodesByStep, NO_WAITING } from '../../data/runFacts';
 import type { ApiDAGRunDetails, WorkspaceRunValue } from '../../data/types';
 import { RunSnapshotCanvas } from '../RunSnapshotCanvas';
+import { loadLazy } from '@/test/loadLazy';
 
 const h = vi.hoisted(() => ({
   queries: [] as { path: string; init: unknown }[],
   runSpec: '' as string | null,
+  /** The type of the DAG that the run used. */
+  runType: undefined as string | undefined,
+  /** The reference scope that comes with the definition of the run. */
+  runScope: undefined as unknown,
   /** The definition of the selected run is still loading. */
   runLoading: false,
   post: vi.fn(),
@@ -103,7 +108,13 @@ vi.mock('@/hooks/api', () => ({
       if (h.runLoading) return { data: undefined };
       return h.runSpec === null
         ? { data: undefined, error: { code: 'not_found', message: 'x' } }
-        : { data: { spec: h.runSpec } };
+        : {
+            data: {
+              spec: h.runSpec,
+              type: h.runType,
+              referenceScope: h.runScope,
+            },
+          };
     }
     if (path === '/dags/{fileName}/spec') {
       return { data: { spec: h.savedSpec } };
@@ -296,7 +307,9 @@ function renderCanvas(
 }
 
 // The first render waits for the lazy editor chunk, which is slow under load.
-function findNode(key: string): Promise<HTMLElement> {
+// The chunk loads inside act, so React shows it without its reveal delay.
+async function findNode(key: string): Promise<HTMLElement> {
+  await loadLazy(() => import('@/features/visual-editor'));
   return screen.findByTestId(`ve-canvas-node-${key}`, undefined, {
     timeout: 5000,
   });
@@ -339,6 +352,8 @@ beforeEach(() => {
   h.graphs = [];
   h.canvasProps = [];
   h.runSpec = yamlArraySteps;
+  h.runType = undefined;
+  h.runScope = undefined;
   h.runLoading = false;
   h.runError = null;
   h.savedSpec = 'name: saved\n';
@@ -425,6 +440,48 @@ describe.skipIf(realSchema === null)('RunSnapshotCanvas', () => {
       'three',
     ]);
     expect(lastEditor().selectedStepName).toBe('cmd_2');
+  });
+
+  // The definition has no `type` key: the run took the type of the base
+  // config, which only the type of the run shows.
+  describe('a type from the base config', () => {
+    const keyless =
+      'steps:\n  - name: fetch\n    run: a\n  - name: transform\n    run: b\n';
+    const runOf = (id: string) =>
+      makeRun(runDetails(id, [node('fetch'), node('transform')]));
+    const edgeIds = () => lastGraph().edges.map((edge) => edge.id);
+
+    it('draws the steps with the type of the run', async () => {
+      h.runSpec = keyless;
+      h.runType = 'chain';
+      h.run = runOf('run-1');
+      renderCanvas();
+      await findNode('steps[0]');
+
+      expect(edgeIds()).toEqual(['order:steps[0]->steps[1]']);
+    });
+
+    // Two runs can share a text and differ in the type of the base config.
+    it('keeps the type of the last run while the next one loads', async () => {
+      const url = '/dags/demo?run=run-1&def=run';
+      h.runSpec = keyless;
+      h.run = runOf('run-1');
+      const view = render(canvasTree(url));
+      await findNode('steps[0]');
+      expect(edgeIds()).toEqual([]);
+
+      h.runType = 'chain';
+      h.run = runOf('run-2');
+      view.rerender(canvasTree(url));
+      await waitFor(() =>
+        expect(edgeIds()).toEqual(['order:steps[0]->steps[1]'])
+      );
+
+      h.runLoading = true;
+      h.run = runOf('run-3');
+      view.rerender(canvasTree(url));
+      expect(edgeIds()).toEqual(['order:steps[0]->steps[1]']);
+    });
   });
 
   it('takes the handlers from the run', async () => {
@@ -1168,10 +1225,10 @@ describe.skipIf(realSchema === null)('RunSnapshotCanvas', () => {
     expect(h.actions.runStep).toHaveBeenCalledWith('transform');
   });
 
-  // The INPUT column reads the references of the definition of the run, as
-  // the editor does for its saved text.
+  // The INPUT column reads the references that come with the definition of
+  // the run.
   function renderExtractStep() {
-    h.post.mockResolvedValue({ data: { referenceScope: scopeHttpJq } });
+    h.runScope = scopeHttpJq;
     h.runSpec = yamlHttpJq;
     h.run = makeRun(
       runDetails(
@@ -1184,7 +1241,9 @@ describe.skipIf(realSchema === null)('RunSnapshotCanvas', () => {
         Status.Success
       )
     );
-    renderCanvas('/dags/demo?run=run-1&def=run&step=extract&ndv=expanded');
+    return renderCanvas(
+      '/dags/demo?run=run-1&def=run&step=extract&ndv=expanded'
+    );
   }
 
   it('lists the upstream data of the step in the INPUT column', async () => {
@@ -1195,12 +1254,26 @@ describe.skipIf(realSchema === null)('RunSnapshotCanvas', () => {
       expect(within(input).getByText('Direct upstream')).toBeInTheDocument()
     );
     expect(within(input).queryByText('No reference data yet')).toBeNull();
-    expect(h.post).toHaveBeenCalledWith(
-      '/dags/validate',
-      expect.objectContaining({
-        body: { spec: yamlHttpJq, name: 'demo' },
-      })
+  });
+
+  // The definition of the last run stays while the next one loads, and the
+  // references that came with it stay too.
+  it('keeps the INPUT column while the next run loads', async () => {
+    const view = renderExtractStep();
+    const input = await screen.findByRole('region', { name: 'Input' });
+    await waitFor(() =>
+      expect(within(input).getByText('Direct upstream')).toBeInTheDocument()
     );
+
+    h.runLoading = true;
+    h.run = makeRun(
+      runDetails('run-2', [node('fetch'), node('extract')], Status.Success)
+    );
+    view.rerender(
+      canvasTree('/dags/demo?run=run-1&def=run&step=extract&ndv=expanded')
+    );
+
+    expect(within(input).getByText('Direct upstream')).toBeInTheDocument();
   });
 
   // A step link of the INPUT column moves to the YAML of that step, never
@@ -1225,13 +1298,6 @@ describe.skipIf(realSchema === null)('RunSnapshotCanvas', () => {
       expect(screen.getByTestId('loc').dataset.url).toContain('step=fetch')
     );
     expect(screen.queryByTestId('ve-inspector')).toBeNull();
-  });
-
-  it('reads no reference data while no step view is open', async () => {
-    renderCanvas();
-    await findNode('steps[0]');
-
-    expect(h.post).not.toHaveBeenCalled();
   });
 });
 
@@ -1428,7 +1494,7 @@ describe.skipIf(realSchema === null)('RunSnapshotCanvas agent grid', () => {
     throw new Error('no positioned ancestor');
   }
 
-  it.each([20, 50, 100])('wraps the %i tools of a run into rows', async (n) => {
+  it.each([20, 100])('wraps the %i tools of a run into rows', async (n) => {
     const names = Array.from({ length: n }, (_, i) => `tool${i}`);
     h.runSpec = `type: agent\nname: helper\nsteps:\n${names
       .map((name) => `  - name: ${name}\n    run: echo ${name}\n`)

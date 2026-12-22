@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package scheduler_test
@@ -23,6 +23,8 @@ import (
 )
 
 func TestDAGExecutor(t *testing.T) {
+	t.Parallel()
+
 	th := test.Setup(t, test.WithBuiltExecutable())
 
 	testDAG := th.DAG(t, `
@@ -228,6 +230,8 @@ func TestDAGExecutorBaseConfig(t *testing.T) {
 }
 
 func TestDAGExecutor_DistributedRetryUsesPreviousStatusParamsList(t *testing.T) {
+	t.Parallel()
+
 	dispatcher := &capturingDispatcher{}
 	dagExecutor := scheduler.NewDAGExecutor(dispatcher, nil, config.ExecutionModeDistributed, "")
 
@@ -258,7 +262,31 @@ func TestDAGExecutor_DistributedRetryUsesPreviousStatusParamsList(t *testing.T) 
 	require.Equal(t, previousStatus.ParamsList, dispatcher.req.Task.PreviousStatus.ParamsList)
 }
 
+// A run that the scheduler dispatches carries the skills of the DAG it
+// stored for the run: a queued run (an enqueue, a schedule, a catchup) and a
+// retry.
+func TestDAGExecutorDispatchesTheSkillsOfTheRun(t *testing.T) {
+	t.Parallel()
+
+	skills := []ir.SkillEntry{{Name: "tone", Description: "Voice", Hash: "h1"}}
+	dag := &ir.DAG{
+		Name:     "ask",
+		YamlData: []byte("name: ask\n"),
+		Steps:    []ir.Step{{LLM: &ir.LLMConfig{Skills: skills}}},
+	}
+	for _, status := range []ir.Status{ir.Queued, ir.Failed} {
+		dispatcher := &capturingDispatcher{}
+		executor := scheduler.NewDAGExecutor(dispatcher, nil, config.ExecutionModeDistributed, "")
+		require.NoError(t, executor.ExecuteDAG(t.Context(), dag, dispatch.DispatchOperationRetry,
+			"run-1", &ir.DAGRunStatus{Status: status}, ir.TriggerTypeManual, ""))
+		require.NotNil(t, dispatcher.req.Task)
+		require.Equal(t, skills, dispatcher.req.Task.Skills, status.String())
+	}
+}
+
 func TestDAGExecutor_DistributedRetryTargetsManagedAgentOwner(t *testing.T) {
+	t.Parallel()
+
 	dispatcher := &capturingDispatcher{}
 	dagExecutor := scheduler.NewDAGExecutor(dispatcher, nil, config.ExecutionModeDistributed, "")
 	dag := &ir.DAG{Name: "agent-dag", YamlData: []byte("name: agent-dag\n")}
@@ -283,6 +311,8 @@ func TestDAGExecutor_DistributedRetryTargetsManagedAgentOwner(t *testing.T) {
 }
 
 func TestDAGExecutor_DistributedRetryPassesLegacyQueuedParams(t *testing.T) {
+	t.Parallel()
+
 	dispatcher := &capturingDispatcher{}
 	dagExecutor := scheduler.NewDAGExecutor(dispatcher, nil, config.ExecutionModeDistributed, "")
 
@@ -312,6 +342,8 @@ func TestDAGExecutor_DistributedRetryPassesLegacyQueuedParams(t *testing.T) {
 }
 
 func TestDAGExecutor_DistributedRetryCarriesAdmissionReservationToken(t *testing.T) {
+	t.Parallel()
+
 	dispatcher := &capturingDispatcher{}
 	dagExecutor := scheduler.NewDAGExecutor(dispatcher, nil, config.ExecutionModeDistributed, "")
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -33,6 +33,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/proc"
 	"github.com/dagucloud/dagu/v2/internal/queue"
 	runtimepkg "github.com/dagucloud/dagu/v2/internal/runtime"
+	"github.com/dagucloud/dagu/v2/internal/test/nettest"
 	"github.com/dagucloud/dagu/v2/internal/testutil"
 	"github.com/goccy/go-yaml"
 	"github.com/stretchr/testify/assert"
@@ -137,6 +138,10 @@ func (stopDAGRunProcRepository) IsRunAlive(context.Context, string, ir.DAGRunRef
 }
 
 func (stopDAGRunProcRepository) ListAlive(context.Context, string) ([]ir.DAGRunRef, error) {
+	return nil, nil
+}
+
+func (stopDAGRunProcRepository) ListAllAlive(context.Context) (map[string][]ir.DAGRunRef, error) {
 	return nil, nil
 }
 
@@ -481,6 +486,7 @@ func TestRollbackPushBackIgnoresCancellationAndPreservesConcurrentUnrelatedNodeC
 // A manual resume must not replace state recorded after the approval, even
 // when the replacement is a new attempt that is also waiting.
 func TestResumeWaitingDAGRun(t *testing.T) {
+	t.Parallel()
 	const attemptID = "attempt-1"
 	for _, humanTask := range []bool{false, true} {
 		name := "ApprovalOnly"
@@ -569,6 +575,7 @@ func TestResumeWaitingDAGRun(t *testing.T) {
 
 // Failed queue admission must leave the approved checkpoint available to retry.
 func TestApprovalResumeFailure(t *testing.T) {
+	t.Parallel()
 	for _, humanTask := range []bool{false, true} {
 		t.Run(fmt.Sprintf("HumanTask=%t", humanTask), func(t *testing.T) {
 			status := &ir.DAGRunStatus{
@@ -635,7 +642,195 @@ func TestApprovalResumeFailure(t *testing.T) {
 	}
 }
 
+type failingQueueIndexCollection struct {
+	persis.Collection
+	fail bool
+}
+
+func (c *failingQueueIndexCollection) CompareAndSwap(ctx context.Context, id string, expected, next []byte) error {
+	if c.fail && strings.HasSuffix(id, "/.queue-index") {
+		return errors.New("queue index unavailable")
+	}
+	return c.Collection.CompareAndSwap(ctx, id, expected, next)
+}
+
+func (c *failingQueueIndexCollection) CompareAndDelete(ctx context.Context, record *persis.Record) error {
+	if c.fail && strings.HasSuffix(record.ID, "/.queue-index") {
+		return errors.New("queue index unavailable")
+	}
+	return c.Collection.CompareAndDelete(ctx, record)
+}
+
+// A post-Create queue-index failure on a configured-queue approval resume must
+// report 503 (not 409), keep the status Queued without rewriting status.jsonl,
+// and let ResumeDAGRun reconcile the missing index entry instead of stranding.
+func TestApprovalResumePostCreateIndexFailure(t *testing.T) {
+	t.Parallel()
+	status := &ir.DAGRunStatus{
+		Name: "manual-dag", DAGRunID: "run-1", AttemptID: "attempt-1", Status: ir.Waiting,
+		FinishedAt: time.Now().Format(time.RFC3339),
+		Nodes: []*ir.Node{
+			{Step: ir.Step{Name: "gate", Approval: &ir.ApprovalConfig{}}, Status: ir.NodeWaiting},
+			{Step: ir.Step{Name: "after", Depends: []string{"gate"}}, Status: ir.NodeNotStarted},
+		},
+	}
+	backend := &manualCASStore{status: status, attempt: &manualStepAttempt{
+		dag: &ir.DAG{Name: status.Name}, statuses: []*ir.DAGRunStatus{status},
+	}}
+	repository := persis.NewDAGRunRepository(backend, nil, persis.DAGRunRepositoryOptions{})
+	cfg := &config.Config{Queues: config.Queues{Enabled: true, Config: []config.QueueConfig{{Name: status.Name, MaxActiveRuns: 1}}}}
+	cfg.Server.Permissions = map[config.Permission]bool{config.PermissionRunDAGs: true}
+	col := &failingQueueIndexCollection{Collection: file.NewCollection(t.TempDir()), fail: true}
+	queueStore := store.NewQueueStore(col)
+	// Seed an existing queue index so a failed update leaves the new item hidden from ListCursor.
+	require.NoError(t, store.NewQueueStore(col.Collection).Enqueue(t.Context(), status.Name, queue.QueuePriorityLow, ir.NewDAGRunRef(status.Name, "other-run")))
+	a := &API{config: cfg, dagRunRepository: repository, procRepository: &manualStepProcRepository{},
+		dagRunMgr: runtimepkg.NewManager(repository, nil, cfg), queueStore: queueStore}
+	ctx := auth.WithUser(t.Context(), &auth.User{ID: "reviewer-id", Username: "reviewer"})
+
+	response, err := a.ApproveDAGRunStep(ctx, openapiv1.ApproveDAGRunStepRequestObject{
+		Name: status.Name, DagRunId: status.DAGRunID, StepName: "gate",
+	})
+	require.NoError(t, err)
+	require.IsType(t, &openapiv1.ApproveDAGRunStep503JSONResponse{}, response)
+	assert.Equal(t, ir.Queued, status.Status)
+	require.NotNil(t, status.ResumeAdmission)
+	assert.False(t, status.ResumeAdmission.Admitted)
+	unpublished, err := queue.ResumeAdmissionUnpublished(ctx, queueStore, nil, status)
+	require.NoError(t, err)
+	assert.True(t, unpublished)
+
+	details := ToDAGRunDetails(*status)
+	a.resolveHumanTaskResumePending(ctx, nil, nil, status, &details)
+	assert.Equal(t, ptrOf(true), details.ApprovalResumePending)
+
+	// While index writes still fail, ResumeDAGRun must return 503 rather than falsely reporting 200 OK.
+	resumeReq := openapiv1.ResumeDAGRunRequestObject{Name: status.Name, DagRunId: status.DAGRunID}
+	failedResume, err := a.ResumeDAGRun(ctx, resumeReq)
+	require.NoError(t, err)
+	require.IsType(t, &openapiv1.ResumeDAGRun503JSONResponse{}, failedResume)
+
+	// Once index writes recover, ResumeDAGRun reconciles the index and reports 200 OK.
+	col.fail = false
+	resumed, err := a.ResumeDAGRun(ctx, resumeReq)
+	require.NoError(t, err)
+	require.IsType(t, &openapiv1.ResumeDAGRun200JSONResponse{}, resumed)
+	assert.True(t, resumed.(*openapiv1.ResumeDAGRun200JSONResponse).Resumed)
+	unpublished, err = queue.ResumeAdmissionUnpublished(ctx, queueStore, nil, status)
+	require.NoError(t, err)
+	assert.False(t, unpublished)
+
+	detailsAfter := ToDAGRunDetails(*status)
+	a.resolveHumanTaskResumePending(ctx, nil, nil, status, &detailsAfter)
+	assert.Nil(t, detailsAfter.ApprovalResumePending)
+
+	// Repeated ResumeDAGRun is idempotent once indexed.
+	repeated, err := a.ResumeDAGRun(ctx, resumeReq)
+	require.NoError(t, err)
+	require.IsType(t, &openapiv1.ResumeDAGRun200JSONResponse{}, repeated)
+	assert.True(t, repeated.(*openapiv1.ResumeDAGRun200JSONResponse).Resumed)
+}
+
+func TestGetSubDAGRunDetailsResolvesQueuedHumanTaskResumePending(t *testing.T) {
+	t.Parallel()
+	repository := testutil.NewFileDAGRunRepository(t.TempDir(), persis.DAGRunRepositoryOptions{})
+	queueStore := store.NewQueueStore(file.NewCollection(t.TempDir()))
+	parentDAG := &ir.DAG{Name: "parent", BaseConfigWorkspace: new("")}
+	childDAG := &ir.DAG{Name: "child", BaseConfigWorkspace: new("")}
+	parentAttempt, err := repository.CreateAttempt(t.Context(), parentDAG, time.Now(), "parent-run", persis.DAGRunCreateAttemptOptions{})
+	require.NoError(t, err)
+	require.NoError(t, parentAttempt.Open(t.Context()))
+	require.NoError(t, parentAttempt.Write(t.Context(), ir.DAGRunStatus{
+		Name: parentDAG.Name, DAGRunID: "parent-run", AttemptID: parentAttempt.ID(), Status: ir.Running,
+		Nodes: []*ir.Node{{
+			Step:    ir.Step{Name: "enqueue-child"},
+			Status:  ir.NodeSucceeded,
+			SubRuns: []ir.SubDAGRun{{DAGName: childDAG.Name, DAGRunID: "child-run"}},
+		}},
+	}))
+	require.NoError(t, parentAttempt.Close(t.Context()))
+
+	childAttempt, err := repository.CreateAttempt(t.Context(), childDAG, time.Now(), "child-run", persis.DAGRunCreateAttemptOptions{})
+	require.NoError(t, err)
+	childStatus := ir.DAGRunStatus{
+		Name: childDAG.Name, DAGRunID: "child-run", AttemptID: childAttempt.ID(), Status: ir.Queued,
+		Resume: true, QueuedAt: "2026-10-22T01:02:03Z", ResumeAdmission: &ir.ResumeAdmission{ID: "child-adm-1"},
+		Nodes: []*ir.Node{
+			{Step: ir.Step{ID: "review", Name: "review", HumanTask: &ir.HumanTaskConfig{Prompt: "Review"}}, Status: ir.NodeSucceeded, HumanTaskInput: json.RawMessage(`{"approved":true}`)},
+			{Step: ir.Step{Name: "after", Depends: []string{"review"}}, Status: ir.NodeNotStarted},
+		},
+	}
+	require.NoError(t, childAttempt.Open(t.Context()))
+	require.NoError(t, childAttempt.Write(t.Context(), childStatus))
+	require.NoError(t, childAttempt.Close(t.Context()))
+
+	cfg := &config.Config{}
+	a := &API{config: cfg, dagRunRepository: repository, dagRunMgr: runtimepkg.NewManager(repository, nil, cfg), queueStore: queueStore}
+
+	// Before the queue item is indexed, both HTTP and internal/SSE/MCP sub-run reads report HumanTaskResumePending=true.
+	resp, err := a.GetSubDAGRunDetails(t.Context(), openapiv1.GetSubDAGRunDetailsRequestObject{
+		Name: parentDAG.Name, DagRunId: "parent-run", SubDAGRunId: "child-run",
+	})
+	require.NoError(t, err)
+	assert.Equal(t, ptrOf(true), resp.(*openapiv1.GetSubDAGRunDetails200JSONResponse).DagRunDetails.HumanTaskResumePending)
+	withOutputs, err := a.getSubDAGRunDetails(t.Context(), parentDAG.Name, "parent-run", "child-run", false)
+	require.NoError(t, err)
+	assert.Equal(t, ptrOf(true), withOutputs.Details.(openapiv1.GetSubDAGRunDetails200JSONResponse).DagRunDetails.HumanTaskResumePending)
+
+	// Once the queue item is indexed, both paths clear HumanTaskResumePending.
+	_, err = queueStore.EnsureRetryAdmission(t.Context(), childDAG.Name, queue.PriorityOf(&childStatus), childStatus.DAGRun(), queue.RetryAdmissionIdentity{
+		ID: childStatus.ResumeAdmission.ID, AttemptID: childStatus.AttemptID, AttemptKey: childStatus.AttemptKey, QueuedAt: childStatus.QueuedAt,
+	})
+	require.NoError(t, err)
+
+	resp, err = a.GetSubDAGRunDetails(t.Context(), openapiv1.GetSubDAGRunDetailsRequestObject{
+		Name: parentDAG.Name, DagRunId: "parent-run", SubDAGRunId: "child-run",
+	})
+	require.NoError(t, err)
+	assert.Nil(t, resp.(*openapiv1.GetSubDAGRunDetails200JSONResponse).DagRunDetails.HumanTaskResumePending)
+	withOutputs, err = a.getSubDAGRunDetails(t.Context(), parentDAG.Name, "parent-run", "child-run", false)
+	require.NoError(t, err)
+	assert.Nil(t, withOutputs.Details.(openapiv1.GetSubDAGRunDetails200JSONResponse).DagRunDetails.HumanTaskResumePending)
+}
+
+// When status.ProcGroup is empty and the DAG's queue changed after an
+// admission was published, resolveHumanTaskResumePending must check the
+// attempt's saved DAG queue rather than the edited current DAG.
+func TestResolveHumanTaskResumePendingUsesSavedAttemptDAG(t *testing.T) {
+	t.Parallel()
+	repository := testutil.NewFileDAGRunRepository(t.TempDir(), persis.DAGRunRepositoryOptions{})
+	queueStore := store.NewQueueStore(file.NewCollection(t.TempDir()))
+	savedDAG := &ir.DAG{Name: "deploy", Queue: "old-queue", BaseConfigWorkspace: new("")}
+	editedDAG := &ir.DAG{Name: "deploy", Queue: "new-queue", BaseConfigWorkspace: new("")}
+
+	attempt, err := repository.CreateAttempt(t.Context(), savedDAG, time.Now(), "run-1", persis.DAGRunCreateAttemptOptions{})
+	require.NoError(t, err)
+	status := ir.DAGRunStatus{
+		Name: savedDAG.Name, DAGRunID: "run-1", AttemptID: attempt.ID(), Status: ir.Queued,
+		Resume: true, QueuedAt: "2026-10-22T01:02:03Z", ResumeAdmission: &ir.ResumeAdmission{ID: "adm-saved"},
+		Nodes: []*ir.Node{
+			{Step: ir.Step{ID: "review", Name: "review", HumanTask: &ir.HumanTaskConfig{Prompt: "Review"}}, Status: ir.NodeSucceeded, HumanTaskInput: json.RawMessage(`{"approved":true}`)},
+			{Step: ir.Step{Name: "after", Depends: []string{"review"}}, Status: ir.NodeNotStarted},
+		},
+	}
+	require.NoError(t, attempt.Open(t.Context()))
+	require.NoError(t, attempt.Write(t.Context(), status))
+	require.NoError(t, attempt.Close(t.Context()))
+
+	_, err = queueStore.EnsureRetryAdmission(t.Context(), savedDAG.ProcGroup(), queue.PriorityOf(&status), status.DAGRun(), queue.RetryAdmissionIdentity{
+		ID: status.ResumeAdmission.ID, AttemptID: status.AttemptID, AttemptKey: status.AttemptKey, QueuedAt: status.QueuedAt,
+	})
+	require.NoError(t, err)
+
+	a := &API{dagRunRepository: repository, queueStore: queueStore}
+	details := ToDAGRunDetails(status)
+	require.Equal(t, ptrOf(true), details.HumanTaskResumePending)
+	a.resolveHumanTaskResumePending(t.Context(), editedDAG, nil, &status, &details)
+	assert.Nil(t, details.HumanTaskResumePending)
+}
+
 func TestResumeApprovalStates(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name            string
 		change          func(*ir.DAGRunStatus)
@@ -694,6 +889,7 @@ func TestResumeApprovalStates(t *testing.T) {
 }
 
 func TestManualResumeLaunchFailure(t *testing.T) {
+	t.Parallel()
 	goExecutable, err := exec.LookPath("go")
 	require.NoError(t, err)
 	for _, earlyExit := range []bool{false, true} {
@@ -714,12 +910,18 @@ func TestManualResumeLaunchFailure(t *testing.T) {
 				cfg.Paths.Executable = goExecutable
 			}
 			a := &API{config: cfg, dagRunRepository: repository, subCmdBuilder: launcher.NewSubCmdBuilder(cfg)}
-			err = a.resumeWaitingDAGRun(t.Context(), status.DAGRun(), &status)
+			// The registry reports when the launched process exits. Process start
+			// and exit can take several seconds on Windows, so only the rollback
+			// that follows the exit is bounded below.
+			processes := launcher.NewProcessRegistry()
+			ctx := launcher.ContextWithProcessRegistry(t.Context(), processes)
+			err = a.resumeWaitingDAGRun(ctx, status.DAGRun(), &status)
 			if earlyExit {
 				require.NoError(t, err)
 			} else {
 				require.Error(t, err)
 			}
+			<-processes.Idle()
 			require.Eventually(t, func() bool {
 				latest, readErr := attempt.ReadStatusUncached(t.Context())
 				return readErr == nil && latest.Status == ir.Waiting && approvalResumePending(latest)
@@ -738,6 +940,7 @@ func TestManualResumeLaunchFailure(t *testing.T) {
 }
 
 func TestManualResumeDispatch(t *testing.T) {
+	t.Parallel()
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprintf("Failure=%t", fail), func(t *testing.T) {
 			status := &ir.DAGRunStatus{Name: "manual", DAGRunID: "run", AttemptID: "attempt", Status: ir.Waiting,
@@ -777,6 +980,7 @@ func TestManualResumeDispatch(t *testing.T) {
 }
 
 func TestResumeQueueFailure(t *testing.T) {
+	t.Parallel()
 	queueErr := errors.New("queue unavailable")
 	for _, missing := range []bool{false, true} {
 		name := "Unavailable"
@@ -915,6 +1119,7 @@ func (s *manualCASStore) CompareAndSwapLatestAttemptStatus(
 }
 
 func TestWaitForManualStepMutationReadyFailsClosedOnLivenessError(t *testing.T) {
+	t.Parallel()
 	status := &ir.DAGRunStatus{
 		Name:      "manual-dag",
 		DAGRunID:  "run-1",
@@ -933,6 +1138,7 @@ func TestWaitForManualStepMutationReadyFailsClosedOnLivenessError(t *testing.T) 
 }
 
 func TestWaitForManualStepMutationReadyHonorsCancellation(t *testing.T) {
+	t.Parallel()
 	status := &ir.DAGRunStatus{
 		Name:      "manual-dag",
 		DAGRunID:  "run-1",
@@ -952,6 +1158,7 @@ func TestWaitForManualStepMutationReadyHonorsCancellation(t *testing.T) {
 }
 
 func TestWaitForManualStepMutationReadyWaitsForRemotePersistence(t *testing.T) {
+	t.Parallel()
 	status := &ir.DAGRunStatus{
 		Name:      "manual-dag",
 		DAGRunID:  "run-1",
@@ -971,6 +1178,7 @@ func TestWaitForManualStepMutationReadyWaitsForRemotePersistence(t *testing.T) {
 }
 
 func TestWaitForManualStepMutationReadyWaitsForLocalPersistence(t *testing.T) {
+	t.Parallel()
 	status := &ir.DAGRunStatus{
 		Name:      "manual-dag",
 		DAGRunID:  "run-1",
@@ -994,6 +1202,7 @@ func TestWaitForManualStepMutationReadyWaitsForLocalPersistence(t *testing.T) {
 }
 
 func TestApproveDAGRunStepReturnsInternalErrorWhenStatusWriteFails(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	persistedRepository := testutil.NewFileDAGRunRepository(t.TempDir(), persis.DAGRunRepositoryOptions{LatestStatusToday: true})
 	dag := &ir.DAG{
@@ -1587,6 +1796,48 @@ func TestDAGRunListOptionsFromQueryStringIncludesWorkspaceFilter(t *testing.T) {
 	})
 }
 
+// A retry becomes current between resolving "latest" and reading the result.
+type retriedRunStore struct {
+	detachedAttemptStore
+	selected dagrun.Attempt
+}
+
+func (s *retriedRunStore) LatestAttempt(context.Context, persis.DAGRunLatestAttemptQuery) (dagrun.Attempt, error) {
+	return s.selected, nil
+}
+
+func TestLatestRunOutputsDuringRetry(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	repo := testutil.NewFileDAGRunRepository(t.TempDir(), persis.DAGRunRepositoryOptions{})
+	dag := &ir.DAG{Name: "report"}
+	save := func(retry bool) dagrun.Attempt {
+		t.Helper()
+		attempt, err := repo.CreateAttempt(ctx, dag, time.Now(), "run", persis.DAGRunCreateAttemptOptions{Retry: retry})
+		require.NoError(t, err)
+		require.NoError(t, attempt.Open(ctx))
+		require.NoError(t, attempt.WriteOutputs(ctx, &ir.DAGRunOutputs{
+			Metadata: ir.OutputsMetadata{DAGName: dag.Name, DAGRunID: "run", AttemptID: attempt.ID()},
+			Outputs:  map[string]string{"result": attempt.ID()},
+		}))
+		require.NoError(t, attempt.Write(ctx, ir.DAGRunStatus{Name: dag.Name, DAGRunID: "run", AttemptID: attempt.ID(), Status: ir.Failed}))
+		require.NoError(t, attempt.Close(ctx))
+		return attempt
+	}
+	store := &retriedRunStore{selected: save(false)}
+	store.attempt = save(true)
+	repo = persis.NewDAGRunRepository(store, nil, persis.DAGRunRepositoryOptions{})
+	cfg := &config.Config{}
+	a := &API{config: cfg, dagRunRepository: repo, dagRunMgr: runtimepkg.NewManager(repo, nil, cfg)}
+	result, err := a.GetDAGRunDetailsWithOutputsData(ctx, dag.Name, "latest", "")
+	require.NoError(t, err)
+	require.NoError(t, result.OutputsErr)
+	details := result.Details.(openapiv1.GetDAGRunDetails200JSONResponse).DagRunDetails
+	require.NotNil(t, result.Outputs)
+	require.Equal(t, store.selected.ID(), *details.AttemptId)
+	require.Equal(t, *details.AttemptId, result.Outputs.Outputs["result"])
+}
+
 type blockingLatestAttemptStore struct {
 	testutil.DAGRunStoreStub
 }
@@ -1636,6 +1887,7 @@ func TestGetDAGRunDetailsReturnsClientClosedRequestWhenReadCanceled(t *testing.T
 }
 
 func TestSubDAGRunDataRequiresRootAndChildWorkspaceAccess(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	repository := testutil.NewFileDAGRunRepository(t.TempDir(), persis.DAGRunRepositoryOptions{})
 	rootDAG := &ir.DAG{Name: "root", Labels: ir.NewLabels([]string{"workspace=ops"})}
@@ -1646,6 +1898,9 @@ func TestSubDAGRunDataRequiresRootAndChildWorkspaceAccess(t *testing.T) {
 	rootStatus := ir.InitialStatus(rootDAG)
 	rootStatus.DAGRunID = rootRef.ID
 	rootStatus.AttemptID = rootAttempt.ID()
+	rootStatus.Status = ir.Failed
+	rootStatus.Nodes = []*ir.Node{{Step: ir.Step{Name: "call"}, Status: ir.NodeFailed,
+		SubRuns: []ir.SubDAGRun{{DAGRunID: "child-run"}}}}
 	require.NoError(t, rootAttempt.Write(ctx, rootStatus))
 	require.NoError(t, rootAttempt.Close(ctx))
 
@@ -1659,7 +1914,8 @@ func TestSubDAGRunDataRequiresRootAndChildWorkspaceAccess(t *testing.T) {
 	childStatus.Root = rootRef
 	childStatus.DAGRunID = "child-run"
 	childStatus.AttemptID = childAttempt.ID()
-	childStatus.Nodes = []*ir.Node{{Step: ir.Step{Name: "main"}}}
+	childStatus.Status = ir.Failed
+	childStatus.Nodes = []*ir.Node{{Step: ir.Step{Name: "main"}, Status: ir.NodeFailed, Error: "secret failure"}}
 	require.NoError(t, childAttempt.Write(ctx, childStatus))
 	require.NoError(t, childAttempt.Close(ctx))
 
@@ -1683,6 +1939,12 @@ func TestSubDAGRunDataRequiresRootAndChildWorkspaceAccess(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	require.Equal(t, http.StatusNotFound, apiErr.HTTPStatus)
 
+	// Diagnosis reports the hidden child as a gap and leaves its failure out.
+	diagnosis, err := a.DiagnoseDAGRun(ctx, rootRef.Name, rootRef.ID)
+	require.NoError(t, err)
+	require.Equal(t, []DiagnosisGap{{Path: []DiagnosisHop{{Run: rootRef, Step: "call"}}, SubRunID: "child-run"}}, diagnosis.Gaps)
+	require.NotContains(t, fmt.Sprint(diagnosis), "secret failure")
+
 	ctx = auth.WithUser(t.Context(), &auth.User{
 		Role: auth.RoleViewer,
 		WorkspaceAccess: &auth.WorkspaceAccess{Grants: []auth.WorkspaceGrant{
@@ -1700,6 +1962,7 @@ func TestSubDAGRunDataRequiresRootAndChildWorkspaceAccess(t *testing.T) {
 // The live step log stream feeds a stdout-only viewer, so reading stderr on
 // every refresh is wasted I/O.
 func TestStepLogStreamReadsOnlyStdout(t *testing.T) {
+	t.Parallel()
 	ctx := t.Context()
 	dir := t.TempDir()
 	stdoutPath := filepath.Join(dir, "stdout.log")
@@ -1736,6 +1999,7 @@ func TestStepLogStreamReadsOnlyStdout(t *testing.T) {
 }
 
 func TestStepLogLimitWithoutOffsetReadsFromBeginning(t *testing.T) {
+	t.Parallel()
 	stdoutPath := filepath.Join(t.TempDir(), "stdout.log")
 	require.NoError(t, os.WriteFile(stdoutPath, []byte("one\ntwo\nthree\n"), 0o600))
 	status := &ir.DAGRunStatus{
@@ -1808,6 +2072,7 @@ func newAgentResumeFixture(t *testing.T, child, queued bool) *agentResumeFixture
 // Root interaction responses and restarts resume their saved session state;
 // child responses keep waiting while an independent approval is unresolved.
 func TestAgentResumeQueue(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name    string
 		child   bool
@@ -1866,6 +2131,7 @@ func TestAgentResumeQueue(t *testing.T) {
 // A failed agent step in a finished child run offers a clean restart, which
 // must start a new attempt rather than require the child to be waiting.
 func TestAgentRestartFinishedChild(t *testing.T) {
+	t.Parallel()
 	f := newAgentResumeFixture(t, true, false)
 	f.status.Status = ir.Failed
 	f.status.Nodes = f.status.Nodes[:1]
@@ -1884,6 +2150,7 @@ func TestAgentRestartFinishedChild(t *testing.T) {
 // Agent actions on a run that is still executing must leave it untouched: a
 // resume would start a second execution beside the running sibling step.
 func TestAgentActionWhileRunning(t *testing.T) {
+	t.Parallel()
 	for _, tt := range []struct {
 		name    string
 		child   bool
@@ -1920,6 +2187,7 @@ func TestAgentActionWhileRunning(t *testing.T) {
 // state and can queue execution, so a viewer who can read the run is refused
 // while an operator succeeds.
 func TestAgentActionRequiresExecute(t *testing.T) {
+	t.Parallel()
 	answers := [][]string{{"yes"}}
 	body := &openapiv1.AgentInteractionResponseRequest{Answers: &answers}
 	actions := []struct {
@@ -2022,6 +2290,8 @@ func TestApplyAgentSessionRestart(t *testing.T) {
 
 	node := &ir.Node{
 		Status:       ir.NodeWaiting,
+		Error:        "unconfirmed action",
+		Unsettled:    true,
 		ChatMessages: []ir.LLMMessage{{Role: ir.LLMRoleAssistant, Content: "old"}},
 		AgentSession: &ir.AgentSession{
 			Provider: "opencode", SessionID: "session-old", Generation: 2,
@@ -2036,6 +2306,8 @@ func TestApplyAgentSessionRestart(t *testing.T) {
 
 	require.NoError(t, err)
 	assert.Equal(t, ir.NodeNotStarted, node.Status)
+	assert.Empty(t, node.Error)
+	assert.False(t, node.Unsettled)
 	assert.Equal(t, 3, node.AgentSession.Generation)
 	assert.Empty(t, node.AgentSession.SessionID)
 	assert.Equal(t, "session-old", node.AgentSession.DiscardedSessionID)
@@ -2190,9 +2462,7 @@ func TestBrowserSessionWaiting(t *testing.T) {
 		w.WriteHeader(http.StatusServiceUnavailable)
 	}))
 	t.Cleanup(failing.Close)
-	// Nothing can listen on port 0. A port freed by a closed server is not
-	// used, since a concurrent test may bind it again.
-	const unreachable = "http://127.0.0.1:0"
+	const unreachable = "http://" + nettest.RefusedAddr
 
 	now := time.Now()
 	for _, test := range []struct {

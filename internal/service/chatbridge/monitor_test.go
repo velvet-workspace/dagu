@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package chatbridge
@@ -23,6 +23,11 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// monitorWaitTimeout bounds a wait for the monitor goroutine's progress. A
+// loaded CI runner can delay that goroutine for seconds; a wait that passes
+// ends as soon as its condition holds.
+const monitorWaitTimeout = 10 * time.Second
 
 type fakeNotificationTransport struct {
 	destinations []string
@@ -111,23 +116,32 @@ func (f *partialProgressTransport) flushedBatches() [][]string {
 	return slices.Clone(f.batches)
 }
 
-// notifyTwoFailedRuns queues failures for run-1 and run-2, which land in one
-// urgent batch.
+// notifyTwoFailedRuns queues failures for run-1 and run-2 and releases them
+// as one urgent batch.
 func notifyTwoFailedRuns(t *testing.T, monitor *NotificationMonitor) (*ir.DAGRunStatus, *ir.DAGRunStatus) {
 	t.Helper()
 	first := &ir.DAGRunStatus{Name: "briefing", Status: ir.Failed, DAGRunID: "run-1", AttemptID: "attempt-1"}
 	second := &ir.DAGRunStatus{Name: "briefing", Status: ir.Failed, DAGRunID: "run-2", AttemptID: "attempt-2"}
 	require.True(t, monitor.NotifyCompletion(first))
 	require.True(t, monitor.NotifyCompletion(second))
+	releaseUrgentBatches(monitor)
 	return first, second
+}
+
+// releaseUrgentBatches makes the monitor's buffered urgent events ready for
+// delivery, ending their batch window.
+func releaseUrgentBatches(monitor *NotificationMonitor) {
+	monitor.currentBatcher().flushBucketsLocked(NotificationClassUrgent)
 }
 
 // startPartialProgressMonitor runs a monitor over transport and waits until it
 // has loaded its state, which would otherwise replace events queued earlier.
+// Its urgent window never ends on its own, so a batch holds every event queued
+// before releaseUrgentBatches however slowly the test runs.
 func startPartialProgressMonitor(t *testing.T, transport *partialProgressTransport) (*NotificationMonitor, func()) {
 	t.Helper()
 	cfg := DefaultNotificationMonitorConfig()
-	cfg.UrgentWindow = 50 * time.Millisecond
+	cfg.UrgentWindow = time.Hour
 	cfg.PollInterval = 20 * time.Millisecond
 	cfg.SeenEvictInterval = time.Hour
 	monitor := NewNotificationMonitor(nil, nil, nil, transport, slog.New(slog.NewTextHandler(io.Discard, nil)), cfg)
@@ -136,7 +150,7 @@ func startPartialProgressMonitor(t *testing.T, transport *partialProgressTranspo
 		monitor.stateMu.Lock()
 		defer monitor.stateMu.Unlock()
 		return monitor.state.Bootstrapped
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 	return monitor, stop
 }
 
@@ -392,7 +406,7 @@ func TestNotificationMonitor_PollSourceRoutesEventsPerDestination(t *testing.T) 
 	require.Eventually(t, func() bool {
 		headCalls, _ := store.stats()
 		return headCalls > 0
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	for _, status := range []*ir.DAGRunStatus{
 		{Name: "dag-a", Status: ir.Failed, DAGRunID: "run-a", AttemptID: "attempt-a"},
@@ -410,7 +424,7 @@ func TestNotificationMonitor_PollSourceRoutesEventsPerDestination(t *testing.T) 
 		mu.Lock()
 		defer mu.Unlock()
 		return len(calls) == 2
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -503,7 +517,7 @@ func TestNotificationMonitor_PollSourceDeliversDistinctWaitingStates(t *testing.
 	require.Eventually(t, func() bool {
 		headCalls, _ := store.stats()
 		return headCalls > 0
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	status := &ir.DAGRunStatus{
 		Name:      "briefing",
@@ -525,7 +539,7 @@ func TestNotificationMonitor_PollSourceDeliversDistinctWaitingStates(t *testing.
 		mu.Lock()
 		defer mu.Unlock()
 		return len(delivered) == 1
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	status.Nodes[0].ApprovalIteration = 1
 	require.NoError(t, service.Emit(context.Background(), eventstore.NewDAGRunEvent(
@@ -538,7 +552,7 @@ func TestNotificationMonitor_PollSourceDeliversDistinctWaitingStates(t *testing.
 		mu.Lock()
 		defer mu.Unlock()
 		return len(delivered) == 2
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	status.Nodes = []*ir.Node{{
 		Step:   ir.Step{Name: "approve-deploy"},
@@ -554,7 +568,7 @@ func TestNotificationMonitor_PollSourceDeliversDistinctWaitingStates(t *testing.
 		mu.Lock()
 		defer mu.Unlock()
 		return len(delivered) == 3
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	status.Nodes[0].Status = ir.NodeSucceeded
 	require.NoError(t, service.Emit(context.Background(), eventstore.NewDAGRunEvent(
@@ -694,7 +708,7 @@ func TestNotificationMonitor_PollSourceSkipsFailedRunWithAutoRetryRemaining(t *t
 	require.Eventually(t, func() bool {
 		headCalls, _ := store.stats()
 		return headCalls > 0
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	status := &ir.DAGRunStatus{
 		Name:           "briefing",
@@ -715,7 +729,7 @@ func TestNotificationMonitor_PollSourceSkipsFailedRunWithAutoRetryRemaining(t *t
 	require.Eventually(t, func() bool {
 		_, readCalls := store.stats()
 		return readCalls > 1
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 	require.Never(t, func() bool {
 		mu.Lock()
 		defer mu.Unlock()
@@ -846,9 +860,13 @@ func TestNotificationMonitor_RequeuePendingDropsFailedRunWithAutoRetryRemaining(
 	monitor.stateMu.Lock()
 	assert.Empty(t, monitor.state.Destinations["dest-1"].Pending)
 	monitor.stateMu.Unlock()
-	require.Never(t, func() bool {
-		return len(monitor.currentBatcher().TakeReady()) > 0
-	}, 50*time.Millisecond, 5*time.Millisecond)
+	// requeuePending enqueues synchronously, so a requeued event would already
+	// be buffered or ready.
+	batcher := monitor.currentBatcher()
+	batcher.mu.Lock()
+	assert.Empty(t, batcher.buckets)
+	assert.Empty(t, batcher.ready)
+	batcher.mu.Unlock()
 
 	status.AutoRetryCount = status.AutoRetryLimit
 	require.True(t, monitor.NotifyCompletion(status))
@@ -919,7 +937,7 @@ func TestNotificationMonitor_BootstrapFailureDoesNotReplayFromZeroCursor(t *test
 	require.Eventually(t, func() bool {
 		headCalls, readCalls := store.stats()
 		return headCalls > 0 && readCalls == 0
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	mu.Lock()
 	assert.Empty(t, delivered)
@@ -930,7 +948,7 @@ func TestNotificationMonitor_BootstrapFailureDoesNotReplayFromZeroCursor(t *test
 		monitor.stateMu.Lock()
 		defer monitor.stateMu.Unlock()
 		return monitor.state.Bootstrapped
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	mu.Lock()
 	assert.Empty(t, delivered)
@@ -955,7 +973,7 @@ func TestNotificationMonitor_BootstrapFailureDoesNotReplayFromZeroCursor(t *test
 		mu.Lock()
 		defer mu.Unlock()
 		return len(delivered) == 1 && delivered[0] == "run-new"
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 }
 
 func TestNotificationMonitor_ShutdownDrainFlushesPendingBatchWithoutLLM(t *testing.T) {
@@ -1062,7 +1080,7 @@ func TestNotificationMonitor_SuccessEventsAreAcknowledgedWithoutDelivery(t *test
 
 	require.Eventually(t, func() bool {
 		return monitor.IsDelivered("dest-1", first) && monitor.IsDelivered("dest-1", second)
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	mu.Lock()
 	defer mu.Unlock()
@@ -1079,9 +1097,11 @@ func TestNotificationMonitor_RetrySkipsAcknowledgedEvents(t *testing.T) {
 	defer stopMonitor()
 	first, second := notifyTwoFailedRuns(t, monitor)
 
+	// Polling requeues run-2 after the failed flush; each release sends it.
 	require.Eventually(t, func() bool {
+		releaseUrgentBatches(monitor)
 		return monitor.IsDelivered("dest-1", first) && monitor.IsDelivered("dest-1", second)
-	}, 2*time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	batches := transport.flushedBatches()
 	require.Len(t, batches, 2)
@@ -1161,7 +1181,7 @@ func TestNotificationMonitor_PartiallySucceededEventsCanBeDeliveredByOptInTransp
 		mu.Lock()
 		defer mu.Unlock()
 		return len(calls) == 1 && monitor.IsDelivered("dest-1", status)
-	}, time.Second, 10*time.Millisecond)
+	}, monitorWaitTimeout, 10*time.Millisecond)
 
 	mu.Lock()
 	defer mu.Unlock()

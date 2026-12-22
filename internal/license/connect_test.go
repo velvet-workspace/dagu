@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package license
@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/test/nettest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -73,6 +74,19 @@ func waitConnectState(t *testing.T, m *Manager, want ConnectState) ConnectStatus
 	require.Eventually(t, func() bool { return m.ConnectStatus().State == want }, 5*time.Second, 5*time.Millisecond,
 		"connection request never reached %q (last %+v)", want, m.ConnectStatus())
 	return m.ConnectStatus()
+}
+
+// waitCheckIn waits until the store holds the first check-in of the
+// activation it saved at install. A test that ends while that check-in is
+// still on the wire leaves Stop to tear down a live request, which can
+// outlast the Stop timeout on a loaded CI host.
+func waitCheckIn(t *testing.T, store *mockActivationStore) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		return store.saveCalls >= 2
+	}, 5*time.Second, 5*time.Millisecond, "the installed license never checked in")
 }
 
 func TestConnectionCode(t *testing.T) {
@@ -138,6 +152,7 @@ func TestManager_Connect(t *testing.T) {
 
 		_, err = m.Connect()
 		assert.ErrorIs(t, err, ErrAlreadyLicensed)
+		waitCheckIn(t, store)
 	})
 
 	// A free license unlocks no paid features, yet the server is connected:
@@ -146,7 +161,7 @@ func TestManager_Connect(t *testing.T) {
 		clearLicenseEnv(t)
 		grant := make(chan struct{})
 		var token string
-		m, _, priv := newConnectManager(t, mockCloudServerConfig{
+		m, store, priv := newConnectManager(t, mockCloudServerConfig{
 			connectHandler:   connectAnswers(new(atomic.Int32), grant, func(w http.ResponseWriter, r *http.Request) { grantWith(token)(w, r) }),
 			heartbeatHandler: func(w http.ResponseWriter, r *http.Request) { heartbeatHandlerFn(token)(w, r) },
 		}, nil)
@@ -156,6 +171,7 @@ func TestManager_Connect(t *testing.T) {
 		require.NoError(t, err)
 		close(grant)
 		waitConnectState(t, m, ConnectGranted)
+		waitCheckIn(t, store)
 
 		assert.False(t, HasActiveLicense(m.Checker()))
 		assert.True(t, HasLicense(m.Checker()))
@@ -195,7 +211,7 @@ func TestManager_Connect(t *testing.T) {
 		clearLicenseEnv(t)
 		var polls atomic.Int32
 		var token string
-		m, _, priv := newConnectManager(t, mockCloudServerConfig{
+		m, store, priv := newConnectManager(t, mockCloudServerConfig{
 			connectHandler: func(w http.ResponseWriter, r *http.Request) {
 				if polls.Add(1) < 3 {
 					w.WriteHeader(http.StatusBadGateway)
@@ -212,6 +228,7 @@ func TestManager_Connect(t *testing.T) {
 
 		waitConnectState(t, m, ConnectGranted)
 		assert.GreaterOrEqual(t, polls.Load(), int32(3))
+		waitCheckIn(t, store)
 	})
 
 	t.Run("a license that does not verify is not installed", func(t *testing.T) {
@@ -292,7 +309,7 @@ func TestManager_Connect(t *testing.T) {
 	t.Run("key activation cancels a pending request", func(t *testing.T) {
 		clearLicenseEnv(t)
 		var token string
-		m, _, priv := newConnectManager(t, mockCloudServerConfig{
+		m, store, priv := newConnectManager(t, mockCloudServerConfig{
 			connectHandler:   connectAnswers(new(atomic.Int32), make(chan struct{}), nil),
 			activateHandler:  func(w http.ResponseWriter, r *http.Request) { activateHandlerFn(token, "hb")(w, r) },
 			heartbeatHandler: func(w http.ResponseWriter, r *http.Request) { heartbeatHandlerFn(token)(w, r) },
@@ -306,6 +323,7 @@ func TestManager_Connect(t *testing.T) {
 
 		assert.Equal(t, ConnectIdle, m.ConnectStatus().State)
 		assert.Equal(t, ConnectedViaKey, m.Status().ConnectedVia)
+		waitCheckIn(t, store)
 	})
 
 	// A license can arrive another way after the request started, for example
@@ -365,6 +383,7 @@ func TestManager_Connect(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, saved)
 		assert.Equal(t, "hb", saved.HeartbeatSecret)
+		waitCheckIn(t, store)
 	})
 
 	t.Run("licenses set outside Dagu cannot be replaced", func(t *testing.T) {
@@ -424,7 +443,7 @@ func TestManager_Refresh(t *testing.T) {
 		t.Parallel()
 
 		pub, _ := testKeyPair(t)
-		m := NewManager(ManagerConfig{LicenseDir: t.TempDir(), CloudURL: "http://127.0.0.1:0"}, pub, nil, nil)
+		m := NewManager(ManagerConfig{LicenseDir: t.TempDir(), CloudURL: "http://" + nettest.RefusedAddr}, pub, nil, nil)
 		m.state.Update(validClaims(), "token")
 		m.setSource(SourceActivationFile)
 		m.setActivation(makeAD("srv"))

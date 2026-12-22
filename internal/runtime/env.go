@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime
@@ -44,6 +44,10 @@ type Env struct {
 	// like ${stepID.stdout} or ${stepID.exitCode} in their configurations.
 	// Step references are resolved separately from environment variables.
 	StepMap map[string]cmnvalue.StepInfo
+
+	// promptProducerSteps holds declarations in the visible plan scopes,
+	// including producers that have not yet become upstream of this step.
+	promptProducerSteps map[string]ir.Step
 
 	// Foreach contains the current item scope for foreach body evaluation.
 	Foreach cmnvalue.Values
@@ -92,6 +96,55 @@ func (e Env) UserEnvsMap() map[string]string {
 	return e.Scope.AllUserEnvs()
 }
 
+// withInferredSkillToolEnvs prepends the Aqua bin directory without
+// replacing a DAG-defined (possibly secret) PATH with the worker's base PATH.
+func withInferredSkillToolEnvs(scope *cmnvalue.EnvScope, toolEnvs map[string]string) *cmnvalue.EnvScope {
+	entries := maps.Clone(toolEnvs)
+	workerPath := entries["PATH"]
+	delete(entries, "PATH")
+	scope = scope.WithEntries(entries, cmnvalue.EnvSourceDAGEnv)
+	if workerPath == "" {
+		return scope
+	}
+	bin, _, _ := strings.Cut(workerPath, string(os.PathListSeparator))
+	var path cmnvalue.EnvEntry
+	var ok bool
+	if os.PathSeparator == '\\' {
+		// Select the winning spelling first: an exact-key lookup could
+		// otherwise return a lower-precedence uppercase PATH.
+		for key := range scope.ToMap() {
+			if strings.EqualFold(key, "PATH") {
+				path, ok = scope.GetEntry(key)
+				break
+			}
+		}
+	} else {
+		path, ok = scope.GetEntry("PATH")
+	}
+	if !ok {
+		return scope.WithEntry("PATH", workerPath, cmnvalue.EnvSourceDAGEnv)
+	}
+	if path.Source == cmnvalue.EnvSourceSecret && path.Value != "" {
+		// Keep the original value masked as well as the augmented PATH.
+		label := "inferred_skill_original_path"
+		secrets := scope.AllSecrets()
+		for {
+			if _, exists := secrets[label]; !exists {
+				break
+			}
+			label += "_"
+		}
+		scope = scope.WithMaskedSecrets(map[string]string{label: path.Value})
+	}
+	path.Key = "PATH"
+	if path.Value == "" {
+		path.Value = bin
+	} else {
+		path.Value = bin + string(os.PathListSeparator) + path.Value
+	}
+	return scope.WithEnvEntries([]cmnvalue.EnvEntry{path})
+}
+
 // NewEnv creates a new Env configured for executing the provided step.
 // It resolves the step's working directory and sets initial per-step environment
 // variables: PWD to the resolved working directory and the DAG run step name.
@@ -102,7 +155,7 @@ func NewEnv(ctx context.Context, step ir.Step) Env {
 // newEnvWithSteps is NewEnv with working_dir resolved against the outputs of
 // steps, which also seed the env's StepMap.
 func newEnvWithSteps(ctx context.Context, step ir.Step, steps map[string]cmnvalue.StepInfo) Env {
-	rCtx := GetDAGContext(ctx)
+	rCtx := stepDAGContext(ctx, step)
 	workingDir := resolveWorkingDir(ctx, step, rCtx, steps)
 	return newEnv(ctx, step, rCtx, workingDir, steps)
 }
@@ -114,7 +167,7 @@ func NewEnvWithError(ctx context.Context, step ir.Step) (Env, error) {
 
 // newEnvWithStepsStrict is newEnvWithSteps with strict working_dir resolution.
 func newEnvWithStepsStrict(ctx context.Context, step ir.Step, steps map[string]cmnvalue.StepInfo) (Env, error) {
-	rCtx := GetDAGContext(ctx)
+	rCtx := stepDAGContext(ctx, step)
 	workingDir, err := resolveWorkingDirStrict(ctx, step, rCtx, steps)
 	if err != nil {
 		return Env{}, err
@@ -143,6 +196,14 @@ func newEnv(ctx context.Context, step ir.Step, rCtx Context, workingDir string, 
 	}
 	if scope == nil {
 		scope = cmnvalue.NewEnvScope(nil, true) // Fallback: OS layer only
+	}
+	// Only the trusted host-local harness step that declared skills gets
+	// the inferred tool environment. Other steps keep their original PATH.
+	if len(rCtx.HarnessSkillToolEnvs) > 0 && step.ExecutorConfig.Type == "harness" &&
+		step.Container == nil && step.Nodes == nil {
+		if skills, err := ir.ParseHarnessSkills(step.ExecutorConfig.Config["skills"]); err == nil && len(skills) > 0 {
+			scope = withInferredSkillToolEnvs(scope, rCtx.HarnessSkillToolEnvs)
+		}
 	}
 	scope = scope.WithEnvEntries(foreachParentEntries)
 	scope = scope.WithEntries(stepEnvs, cmnvalue.EnvSourceStepEnv)
@@ -593,7 +654,7 @@ func (e Env) MailerConfig(ctx context.Context) (mailer.Config, error) {
 	if e.DAG.SMTP == nil {
 		return mailer.Config{}, nil
 	}
-	resolver := resolverFromEnv(ctx, e)
+	resolver := resolverFromEnv(ctx, e.dagOnlyEnv())
 	got, err := resolver.Object(ctx, *e.DAG.SMTP, cmnvalue.HostConfigObjectField("smtp"))
 	if err != nil {
 		return mailer.Config{}, err
@@ -613,7 +674,7 @@ func (e Env) MailAccount(ctx context.Context, address string) (*ir.MailAccount, 
 	if account == nil {
 		return nil, fmt.Errorf("mail account %q is not configured", address)
 	}
-	resolver := resolverFromEnv(ctx, e)
+	resolver := resolverFromEnv(ctx, e.dagOnlyEnv())
 	got, err := resolver.Object(ctx, *account, cmnvalue.HostConfigObjectField("mail_accounts."+key))
 	if err != nil {
 		return nil, fmt.Errorf("mail account %q: %w", key, err)

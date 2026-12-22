@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { useMemo } from 'react';
@@ -48,7 +48,8 @@ export function useWorkspaceNotices(): WorkspaceNotice[] {
   const { notFound, hasRun, waiting, select } = run;
   const status = run.details?.status;
   const resumePending =
-    status === Status.Waiting && !!run.details?.approvalResumePending;
+    (status === Status.Waiting || status === Status.Queued) &&
+    !!run.details?.approvalResumePending;
   const taskResumePending =
     status === Status.Waiting && !!run.details?.humanTaskResumePending;
   const actionCount = waiting.approvals + waiting.humanTasks;
@@ -61,7 +62,11 @@ export function useWorkspaceNotices(): WorkspaceNotice[] {
   const { setTab } = dock;
   const { dismiss: dismissOffer } = offer;
   const waitingSubRun = useWaitingSubRun();
-  const backfillNotice = useBackfillNotice(dagData.latestBackfill, remoteNode);
+  const backfillNotice = useBackfillNotice(
+    dagData.latestBackfill,
+    remoteNode,
+    canBackfill
+  );
   const missedSlotsNotice = useMissedSlotsNotice(
     fileName,
     remoteNode,

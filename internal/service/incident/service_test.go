@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package incident
@@ -141,6 +141,14 @@ func TestServiceSuppressesFailureIncidentUntilAutoRetriesAreExhausted(t *testing
 
 	assert.Empty(t, svc.NotificationDestinationsForEvent(event))
 
+	unsettled := failedEvent("daily", "run-2")
+	unsettled.Status.AutoRetryCount = 1
+	unsettled.Status.AutoRetryLimit = 3
+	unsettled.Status.Nodes = []*ir.Node{
+		{Step: ir.Step{Name: "act"}, Status: ir.NodeFailed, Unsettled: true},
+	}
+	assert.NotEmpty(t, svc.NotificationDestinationsForEvent(unsettled))
+
 	event.Status.AutoRetryCount = 3
 	assert.NotEmpty(t, svc.NotificationDestinationsForEvent(event))
 }
@@ -200,7 +208,7 @@ func TestServicePagerDutyTriggerAndResolvePayloads(t *testing.T) {
 	require.True(t, ok)
 
 	require.Len(t, requests, 2)
-	expectedDedupKey := systemDedupKey(provider.ID, failure)
+	expectedDedupKey := svc.dedupKey(provider.ID, failure)
 	assert.Equal(t, provider.PagerDuty.RoutingKey, requests[0]["routing_key"])
 	assert.Equal(t, "trigger", requests[0]["event_action"])
 	assert.Equal(t, expectedDedupKey, requests[0]["dedup_key"])
@@ -408,7 +416,9 @@ func TestMonitorKeepsIncidentRecoveryWithinWorkspace(t *testing.T) {
 	success.DAGFile = "daily-file"
 	require.Equal(t, []string{stateDestinationID(provider.ID, engineeringDedupKey)}, svc.NotificationDestinationsForEvent(success))
 
-	eventStore := &monitorEventStore{}
+	eventStore := newMonitorEventStore()
+	saved := make(chan incidentmodel.IncidentState, 8)
+	store.watchSaves(saved)
 	eventService := eventstore.New(eventStore)
 	cfg := chatbridge.DefaultNotificationMonitorConfig()
 	cfg.PollInterval = 5 * time.Millisecond
@@ -425,7 +435,9 @@ func TestMonitorKeepsIncidentRecoveryWithinWorkspace(t *testing.T) {
 	)
 	stopMonitor := testutil.StartContextRunner(t, monitor)
 	defer stopMonitor()
-	require.Eventually(t, eventStore.bootstrapped, time.Second, 10*time.Millisecond)
+	// Events emitted before the monitor captures its starting cursor are
+	// skipped, so the event waits for that.
+	receive(t, eventStore.started, "the monitor to start")
 
 	require.NoError(t, eventService.Emit(context.Background(), eventstore.NewDAGRunEvent(
 		eventstore.Source{Service: eventstore.SourceServiceServer, Instance: "test"},
@@ -434,12 +446,11 @@ func TestMonitorKeepsIncidentRecoveryWithinWorkspace(t *testing.T) {
 		map[string]any{eventstore.DAGFileNameDataKey: "daily-file"},
 	)))
 
-	var engineeringState *incidentmodel.IncidentState
-	require.Eventually(t, func() bool {
-		var err error
-		engineeringState, err = store.GetState(context.Background(), provider.ID, engineeringDedupKey)
-		return err == nil && engineeringState.Status == incidentmodel.IncidentStatusResolved
-	}, time.Second, 10*time.Millisecond)
+	var engineeringState incidentmodel.IncidentState
+	for engineeringState.DedupKey != engineeringDedupKey || engineeringState.Status != incidentmodel.IncidentStatusResolved {
+		engineeringState = receive(t, saved, "the resolved engineering incident")
+	}
+	store.watchSaves(nil)
 	assert.Equal(t, "engineering-policy", engineeringState.PolicyID)
 	opsState, err := store.GetState(context.Background(), provider.ID, opsDedupKey)
 	require.NoError(t, err)
@@ -490,7 +501,7 @@ func TestServiceReopenedIncidentUsesFreshOpenedAt(t *testing.T) {
 	require.True(t, svc.FlushNotificationBatch(context.Background(), destinations[0], chatbridge.NotificationBatch{
 		Events: []chatbridge.NotificationEvent{failure},
 	}, false))
-	dedupKey := systemDedupKey(provider.ID, failure)
+	dedupKey := svc.dedupKey(provider.ID, failure)
 	state, err := store.GetState(context.Background(), provider.ID, dedupKey)
 	require.NoError(t, err)
 	firstOpenedAt := state.OpenedAt
@@ -577,7 +588,7 @@ func TestServiceSolarWindsTriggerAndResolvePayloads(t *testing.T) {
 	require.True(t, ok)
 
 	require.Len(t, requests, 2)
-	expectedDedupKey := systemDedupKey(provider.ID, failure)
+	expectedDedupKey := svc.dedupKey(provider.ID, failure)
 	assert.Equal(t, "trigger", requests[0]["status"])
 	assert.Equal(t, expectedDedupKey, requests[0]["event_id"])
 	assert.Equal(t, "Dagu daily failed", requests[0]["message"])
@@ -587,6 +598,66 @@ func TestServiceSolarWindsTriggerAndResolvePayloads(t *testing.T) {
 	assert.Equal(t, expectedDedupKey, requests[1]["event_id"])
 	assert.NotContains(t, requests[1], "message")
 	assert.NotContains(t, requests[1], "description")
+}
+
+// Run links name the run's project only while projects are on, so links
+// stay as they were while projects are off.
+func TestIncidentRunLinksProject(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name    string
+		opts    []Option
+		wantURL string
+	}{
+		{
+			name:    "ProjectsOff",
+			opts:    []Option{WithProject("p-1", "ops team")},
+			wantURL: "https://dagu.example.com/dag-runs/daily/run-1",
+		},
+		{
+			name:    "ProjectsOnWithoutProject",
+			opts:    []Option{WithProjectsEnabled(true)},
+			wantURL: "https://dagu.example.com/dag-runs/daily/run-1",
+		},
+		{
+			name:    "ProjectsOn",
+			opts:    []Option{WithProjectsEnabled(true), WithProject("p-1", "ops team")},
+			wantURL: "https://dagu.example.com/dag-runs/daily/run-1?project=ops+team",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			svc := New(nil, append([]Option{WithPublicURL("https://dagu.example.com")}, tt.opts...)...)
+			event := failedEvent("daily", "run-1")
+			assert.Equal(t, tt.wantURL, incidentCustomDetails(event, svc.runLinks())["runUrl"])
+			assert.Equal(t, tt.wantURL, renderIncidentTemplate("{{run.url}}", event, svc.runLinks()))
+		})
+	}
+}
+
+// A DAG name can repeat across projects, so while projects are on, the
+// dedup key of an incident in a project other than the default one names
+// the project's ID, which a rename keeps. The default project's keys, and
+// every key while projects are off, stay those that v2 sent.
+func TestIncidentDedupKeyProject(t *testing.T) {
+	t.Parallel()
+
+	const v2Key = "dagu:v1:44bc243c79d93e2b0c71757a91a31449"
+	key := func(opts ...Option) string {
+		event := failedEvent("daily", "run-1")
+		event.Status.Labels = []string{"workspace=ops"}
+		return New(nil, opts...).dedupKey("pd-1", event)
+	}
+
+	assert.Equal(t, v2Key, key(WithProject("p-1", "payments")))
+	assert.Equal(t, v2Key, key(WithProjectsEnabled(true), WithProject("p-0", "default")))
+	payments := key(WithProjectsEnabled(true), WithProject("p-1", "payments"))
+	assert.NotEqual(t, v2Key, payments)
+	assert.NotEqual(t, payments, key(WithProjectsEnabled(true), WithProject("p-2", "infra")))
+	assert.Equal(t, payments, key(WithProjectsEnabled(true), WithProject("p-1", "billing")))
 }
 
 // A step failure leaves the run-level error empty; incident text and details
@@ -602,9 +673,9 @@ func TestIncidentRunErrorFromFailedStep(t *testing.T) {
 		Error:  "exit status 11",
 	}}
 
-	description := renderIncidentTemplate(incidentmodel.DefaultDescriptionTemplate, event, "")
+	description := renderIncidentTemplate(incidentmodel.DefaultDescriptionTemplate, event, runLinks{})
 	assert.Equal(t, "Run run-1 finished with status failed.\n\nfetch: exit status 11", description)
-	assert.Equal(t, "fetch: exit status 11", incidentCustomDetails(event, "")["error"])
+	assert.Equal(t, "fetch: exit status 11", incidentCustomDetails(event, runLinks{})["error"])
 }
 
 // A message template that renders step errors can exceed the Events API v2
@@ -684,9 +755,40 @@ func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 type monitorEventStore struct {
-	mu        sync.Mutex
-	events    []*eventstore.Event
-	headCalls int
+	mu     sync.Mutex
+	events []*eventstore.Event
+	// started is closed when the monitor first reads the head cursor, which
+	// it does once it starts.
+	started   chan struct{}
+	startOnce sync.Once
+}
+
+// receive returns the next value of ch. A stall fails the test, naming what
+// it waited for, after 30 seconds, or sooner to stay inside the test
+// deadline, so the report and deferred cleanup still run. The limit only
+// bounds a stall: the value normally arrives at once.
+func receive[T any](t *testing.T, ch <-chan T, what string) T {
+	t.Helper()
+	limit := 30 * time.Second
+	if deadline, ok := t.Deadline(); ok {
+		if remaining := time.Until(deadline) - 15*time.Second; remaining > 0 && remaining < limit {
+			limit = remaining
+		}
+	}
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case v := <-ch:
+		return v
+	case <-timer.C:
+		t.Fatalf("timed out waiting for %s", what)
+		var zero T
+		return zero
+	}
+}
+
+func newMonitorEventStore() *monitorEventStore {
+	return &monitorEventStore{started: make(chan struct{})}
 }
 
 var _ eventstore.Store = (*monitorEventStore)(nil)
@@ -706,7 +808,7 @@ func (s *monitorEventStore) Query(context.Context, eventstore.QueryFilter) (*eve
 func (s *monitorEventStore) NotificationHeadCursor(context.Context) (eventstore.DAGRunCursor, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.headCalls++
+	s.startOnce.Do(func() { close(s.started) })
 	return s.cursor(), nil
 }
 
@@ -715,12 +817,6 @@ func (s *monitorEventStore) ReadNotificationEvents(_ context.Context, cursor eve
 	defer s.mu.Unlock()
 	index := int(cursor.Normalize().CommittedOffsets["events"])
 	return append([]*eventstore.Event(nil), s.events[index:]...), s.cursor(), nil
-}
-
-func (s *monitorEventStore) bootstrapped() bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.headCalls > 0
 }
 
 func (s *monitorEventStore) cursor() eventstore.DAGRunCursor {

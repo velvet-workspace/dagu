@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package coordinator
@@ -59,7 +59,7 @@ func (w *artifactWriter) write(data []byte) (int, error) {
 }
 
 func (w *artifactWriter) close() error {
-	return errors.Join(w.buffer.Flush(), w.file.Sync(), w.file.Close())
+	return errors.Join(w.buffer.Flush(), fileutil.Sync(w.file), w.file.Close())
 }
 
 func (h *artifactHandler) handleStream(stream coordinatorv1.CoordinatorService_StreamArtifactsServer) error {

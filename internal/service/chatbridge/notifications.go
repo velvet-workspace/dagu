@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package chatbridge
@@ -70,7 +70,7 @@ func (e NotificationEvent) runKey() string {
 	case c.AppID != "":
 		return appRunKeyPrefix + c.AppID
 	case len(c.Connections) == 1:
-		return connectionRunKeyPrefix + c.Connections[0].Workspace + "/" + c.Connections[0].Name
+		return connectionRunKeyPrefix + c.Connections[0].Key()
 	default:
 		return connectionRunKeyPrefix + e.Key
 	}

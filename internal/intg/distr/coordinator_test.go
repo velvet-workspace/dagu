@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package distr_test
@@ -16,6 +16,8 @@ import (
 )
 
 func TestCoordinator_GetWorkers(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("returnsRegisteredWorkers", func(t *testing.T) {
 		coord := test.SetupCoordinator(t, test.WithStatusPersistence())
 
@@ -94,6 +96,8 @@ func TestCoordinator_GetWorkers(t *testing.T) {
 }
 
 func TestCoordinator_Heartbeat(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("updatesWorkerStats", func(t *testing.T) {
 		coord := test.SetupCoordinator(t, test.WithStatusPersistence())
 

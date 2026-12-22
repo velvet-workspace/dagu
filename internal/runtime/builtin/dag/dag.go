@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package dag
@@ -16,6 +16,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/executor/registry"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/runctx"
@@ -85,6 +86,7 @@ func (e *dagExecutor) GetOutputs() map[string]any {
 var (
 	ErrWorkingDirNotExist      = fmt.Errorf("working directory does not exist")
 	ErrApprovalStepsWithWorker = fmt.Errorf("sub-DAG with approval steps cannot be dispatched to workers")
+	errChatStepsWithWorker     = fmt.Errorf("sub-DAG with chat steps cannot be dispatched to workers")
 	ErrHumanTaskStepsInSubDAG  = fmt.Errorf("human task steps are not allowed in sub-DAGs")
 )
 
@@ -98,8 +100,23 @@ func validateSubDAG(childDAG *ir.DAG, name string, workerSelector map[string]str
 	if len(workerSelector) > 0 && childDAG.HasApprovalSteps() {
 		return fmt.Errorf("%w: %s", ErrApprovalStepsWithWorker, name)
 	}
+	if len(workerSelector) > 0 && childDAG.HasChatSteps() {
+		return fmt.Errorf("%w: %s", errChatStepsWithWorker, name)
+	}
 	if childDAG.HasHumanTaskSteps() {
 		return fmt.Errorf("%w: %s", ErrHumanTaskStepsInSubDAG, name)
+	}
+	return nil
+}
+
+// validateChatHost refuses a sub-DAG with chat steps that would run on a
+// worker: the one it is bound to, or the one that runs its parent.
+func validateChatHost(ctx context.Context, childDAG *ir.DAG, name string, runParams executor.RunParams) error {
+	if !childDAG.HasChatSteps() {
+		return nil
+	}
+	if runParams.TargetWorkerID != "" || dispatch.IsRemoteWorkerID(runctx.GetContext(ctx).WorkerID) {
+		return fmt.Errorf("%w: %s", errChatStepsWithWorker, name)
 	}
 	return nil
 }
@@ -152,6 +169,9 @@ func (e *dagExecutor) Run(ctx context.Context) error {
 	if err := validateSubDAG(e.child.DAG, e.child.DAG.Name, runParams.WorkerSelector); err != nil {
 		return err
 	}
+	if err := validateChatHost(ctx, e.child.DAG, e.child.DAG.Name, runParams); err != nil {
+		return err
+	}
 	e.runParams = runParams
 	e.child.SetWorkerSelector(runParams.WorkerSelector)
 
@@ -196,7 +216,21 @@ func (e *dagExecutor) Run(ctx context.Context) error {
 		}
 	}
 
-	return execErr
+	return unsettledFailure(execErr, result)
+}
+
+// unsettledFailure marks err as unsettled when one of the child runs has an
+// unsettled failure: running the step again would run that child again.
+func unsettledFailure(err error, results ...*ir.RunStatus) error {
+	if err == nil || executor.IsUnsettled(err) {
+		return err
+	}
+	for _, result := range results {
+		if result != nil && result.Unsettled {
+			return executor.Unsettled(err)
+		}
+	}
+	return err
 }
 
 // ConnectionCause implements executor.ConnectionCauseProvider.
@@ -227,12 +261,12 @@ func (e *dagExecutor) DetermineNodeStatus() (ir.NodeStatus, error) {
 		if e.result.PreconditionNotMet {
 			return ir.NodeSkipped, nil
 		}
-		return ir.NodeFailed, fmt.Errorf("sub DAG run %s failed with status: %s", e.result.DAGRunID, e.result.Status)
+		return ir.NodeFailed, unsettledFailure(fmt.Errorf("sub DAG run %s failed with status: %s", e.result.DAGRunID, e.result.Status), e.result)
 	case ir.NotStarted, ir.Running, ir.Failed, ir.Queued, ir.Rejected:
-		return ir.NodeFailed, fmt.Errorf("sub DAG run %s failed with status: %s", e.result.DAGRunID, e.result.Status)
+		return ir.NodeFailed, unsettledFailure(fmt.Errorf("sub DAG run %s failed with status: %s", e.result.DAGRunID, e.result.Status), e.result)
 	default:
 		// This should never happen, but satisfies the exhaustive check
-		return ir.NodeFailed, fmt.Errorf("sub DAG run %s failed with unknown status: %s", e.result.DAGRunID, e.result.Status)
+		return ir.NodeFailed, unsettledFailure(fmt.Errorf("sub DAG run %s failed with unknown status: %s", e.result.DAGRunID, e.result.Status), e.result)
 	}
 }
 

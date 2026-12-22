@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package store_test
@@ -156,4 +156,168 @@ func TestDispatchTaskStore_HoldSurvivesIndexRebuild(t *testing.T) {
 	require.Len(t, expired, 1)
 	assert.Equal(t, "kept", expired[0].DAGRunID)
 	assert.WithinDuration(t, now.Add(-time.Minute), expired[0].HoldUntil, time.Second)
+}
+
+func boundTask(runID string) *dispatch.DispatchTask {
+	task := heldTask(runID, time.Time{})
+	task.WorkerSelector = nil
+	task.TargetWorkerID, task.BoundNode = "node-a", "node-a"
+	return task
+}
+
+// ListBoundPending lists the unheld bound tasks enqueued before the cutoff.
+func TestDispatchTaskStore_ListBoundPending(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := heldStore(t, time.Hour)
+
+	require.NoError(t, s.Enqueue(ctx, heldTask("unbound", time.Time{})))
+	require.NoError(t, s.Enqueue(ctx, boundTask("old")))
+	time.Sleep(10 * time.Millisecond)
+	cutoff := time.Now()
+	time.Sleep(10 * time.Millisecond)
+	require.NoError(t, s.Enqueue(ctx, boundTask("new")))
+
+	bound, err := s.ListBoundPending(ctx, cutoff)
+	require.NoError(t, err)
+	require.Len(t, bound, 1)
+	assert.Equal(t, "old", bound[0].DAGRunID)
+}
+
+// An expired pending task is no longer claimable, is listed with its reason,
+// and stays until deleted; expiring it again changes nothing.
+func TestDispatchTaskStore_ExpirePending(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := heldStore(t, time.Hour)
+
+	require.NoError(t, s.Enqueue(ctx, boundTask("gone")))
+	// The store keeps enqueue times in milliseconds, and expires only tasks
+	// enqueued before the cutoff, so the cutoff is a millisecond later.
+	now := time.Now().Add(time.Millisecond)
+	expired, err := s.ExpirePending(ctx, "key-gone", "worker node is offline", now, now)
+	require.NoError(t, err)
+	assert.True(t, expired)
+
+	claimed, err := s.ClaimNext(ctx, dispatch.DispatchTaskClaim{WorkerID: "node-a", PollerID: "p"})
+	require.NoError(t, err)
+	assert.Nil(t, claimed, "an expired task is not claimable")
+
+	listed, err := s.ListExpiredHeld(ctx, now)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, "worker node is offline", listed[0].ExpiredReason)
+
+	bound, err := s.ListBoundPending(ctx, now.Add(time.Hour))
+	require.NoError(t, err)
+	assert.Empty(t, bound, "an expired task is no longer a bound wait")
+
+	expired, err = s.ExpirePending(ctx, "key-gone", "again", now, now)
+	require.NoError(t, err)
+	assert.True(t, expired)
+	listed, err = s.ListExpiredHeld(ctx, now)
+	require.NoError(t, err)
+	require.Len(t, listed, 1)
+	assert.Equal(t, "worker node is offline", listed[0].ExpiredReason, "the first reason stays")
+
+	require.NoError(t, s.DeletePending(ctx, "key-gone"))
+	listed, err = s.ListExpiredHeld(ctx, now)
+	require.NoError(t, err)
+	assert.Empty(t, listed)
+}
+
+// A task a worker claimed first cannot be expired.
+func TestDispatchTaskStore_ExpirePendingLosesToClaim(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := heldStore(t, time.Hour)
+
+	require.NoError(t, s.Enqueue(ctx, boundTask("taken")))
+	claimed, err := s.ClaimNext(ctx, dispatch.DispatchTaskClaim{WorkerID: "node-a", PollerID: "p"})
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+
+	expired, err := s.ExpirePending(ctx, "key-taken", "gone", time.Now(), time.Now())
+	require.NoError(t, err)
+	assert.False(t, expired)
+}
+
+// A task enqueued at or after the cutoff, as one requeued after a lapsed
+// claim, has not waited the grace and is not expired; an empty reason is
+// refused.
+func TestDispatchTaskStore_ExpirePendingAfterCutoff(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := heldStore(t, time.Hour)
+	cutoff := time.Now().Add(-time.Minute)
+
+	require.NoError(t, s.Enqueue(ctx, boundTask("fresh")))
+	expired, err := s.ExpirePending(ctx, "key-fresh", "gone", cutoff, time.Now())
+	require.NoError(t, err)
+	assert.False(t, expired)
+
+	_, err = s.ExpirePending(ctx, "key-fresh", "", time.Now().Add(time.Minute), time.Now())
+	require.Error(t, err)
+
+	claimed, err := s.ClaimNext(ctx, dispatch.DispatchTaskClaim{WorkerID: "node-a", PollerID: "p"})
+	require.NoError(t, err)
+	assert.NotNil(t, claimed, "a task left alone stays claimable")
+}
+
+// An expired task is refused by a claim whose clock is behind the expiry,
+// since the expiry does not depend on clocks.
+func TestDispatchTaskStore_ExpiredRefusedOnEarlierClock(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	s := heldStore(t, time.Hour)
+	now := time.Now()
+
+	require.NoError(t, s.Enqueue(ctx, boundTask("skew")))
+	expired, err := s.ExpirePending(ctx, "key-skew", "gone", now.Add(time.Minute), now.Add(time.Minute))
+	require.NoError(t, err)
+	require.True(t, expired)
+
+	claimed, err := s.ClaimNext(ctx, dispatch.DispatchTaskClaim{WorkerID: "node-a", PollerID: "p"})
+	require.NoError(t, err)
+	assert.Nil(t, claimed)
+
+	listed, err := s.ListExpiredHeld(ctx, now)
+	require.NoError(t, err)
+	require.Len(t, listed, 1, "an expired task is listed before its HoldUntil")
+}
+
+// ProjectTask finds a project's pending, held, and claimed tasks, its
+// library runs' included, also those another coordinator queued, and names
+// the run each starts.
+func TestDispatchTaskStore_ProjectTask(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	col := testutil.NewMemoryBackend().Collection("dispatch_tasks")
+	s := store.NewDispatchTaskStore(col, store.WithDispatchReservationTTL(time.Hour))
+	other := store.NewDispatchTaskStore(col, store.WithDispatchReservationTTL(time.Hour))
+	has := func(projectID string) bool {
+		t.Helper()
+		found, err := s.ProjectTask(ctx, projectID)
+		require.NoError(t, err)
+		return found != nil
+	}
+	require.False(t, has("ops"))
+
+	held := heldTask("held", time.Now().Add(time.Hour))
+	held.Project = dispatch.ProjectScope{ID: "ops", Library: true}
+	require.NoError(t, other.Enqueue(ctx, held))
+	assert.True(t, has("ops"), "a held task of the project's library")
+	assert.False(t, has("billing"))
+	found, err := s.ProjectTask(ctx, "ops")
+	require.NoError(t, err)
+	assert.Equal(t, held.DAGRunID, found.DAGRunID)
+	assert.Equal(t, held.Target, found.Target)
+
+	claimed, err := s.ClaimNext(ctx, dispatch.DispatchTaskClaim{WorkerID: "w", PollerID: "p", Labels: map[string]string{"type": "cpu"}, Projects: true})
+	require.NoError(t, err)
+	require.NotNil(t, claimed)
+	assert.True(t, has("ops"), "a claimed task")
+
+	require.NoError(t, s.DeleteClaim(ctx, claimed.ClaimToken))
+	assert.False(t, has("ops"))
 }

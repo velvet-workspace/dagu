@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -7,6 +7,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/dagucloud/dagu/v2/api/v1"
@@ -42,13 +43,12 @@ func (a *API) apiKeyManager(ctx context.Context) (*apiKeyManager, error) {
 	}
 
 	manager := &apiKeyManager{projectsOn: true}
-	checkedUser := &auth.User{Role: auth.RoleAdmin}
+	checkedUser, err := a.projectCaller(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if a.rolesApply(ctx) {
-		user, ok := auth.UserFromContext(ctx)
-		if !ok {
-			return nil, errAuthRequired
-		}
-		manager.user, checkedUser = user, user
+		manager.user = checkedUser
 	}
 	manager.admin = checkedUser.Role.IsAdmin()
 
@@ -89,6 +89,45 @@ func (m *apiKeyManager) manages(key *auth.APIKey) bool {
 	return true
 }
 
+// managesAccount reports whether the caller may create, see, change, or
+// delete a service account with the access of account. It applies the rule
+// of a service-account key.
+func (m *apiKeyManager) managesAccount(account *auth.ServiceAccount) bool {
+	return m.manages(&auth.APIKey{
+		AttributionClass: auth.APIKeyAttributionServiceAccount,
+		WorkspaceAccess:  account.WorkspaceAccess,
+		ProjectGrants:    account.ProjectGrants,
+	})
+}
+
+// accountChange is an account as stored before a change and as the change
+// stores it, as the last run of a check saw them.
+type accountChange struct {
+	before, after auth.ServiceAccount
+	seen          bool
+}
+
+// checkAccountChange returns the check of a change to a service account,
+// which applies the manage rule to the account as stored when the change is
+// written, since another process may have changed it after the caller read
+// it. The stored account must be one the caller manages, else notFound, and
+// so must the result, else needsAdmin. Each run records what it saw in
+// change.
+func (m *apiKeyManager) checkAccountChange(
+	change *accountChange, notFound, needsAdmin error,
+) func(before, after *auth.ServiceAccount) error {
+	return func(before, after *auth.ServiceAccount) error {
+		change.before, change.after, change.seen = *before, *after, true
+		if !m.managesAccount(before) {
+			return notFound
+		}
+		if !m.managesAccount(after) {
+			return needsAdmin
+		}
+		return nil
+	}
+}
+
 // projectGrants resolves the project names of grants. A project the caller
 // cannot see is reported as one that does not exist.
 func (m *apiKeyManager) projectGrants(grants []api.ProjectGrant) ([]auth.ProjectGrant, error) {
@@ -111,21 +150,71 @@ func (m *apiKeyManager) projectGrants(grants []api.ProjectGrant) ([]auth.Project
 	return resolved, nil
 }
 
+// keepFallback marks each of grants that current holds unchanged as a
+// Fallback grant as one still, since the API shows no such mark and an
+// update resends the grants it leaves as they are.
+func keepFallback(grants, current []auth.ProjectGrant) {
+	for i, grant := range grants {
+		if slices.Contains(current, auth.ProjectGrant{ProjectID: grant.ProjectID, Role: grant.Role, Fallback: true}) {
+			grants[i].Fallback = true
+		}
+	}
+}
+
+// refuseGrantsOnDeleting refuses grants on a project that is marked
+// deleting or no longer registered. Call it holding apiKeyWriteMu, which a
+// project delete holds while it removes the project's grants, so a grant
+// written after that removal cannot outlive the project.
+func (a *API) refuseGrantsOnDeleting(ctx context.Context, grants []auth.ProjectGrant) error {
+	if len(grants) == 0 || a.projectAccess == nil {
+		return nil
+	}
+	registered, err := a.projectAccess.List(ctx, &auth.User{Role: auth.RoleAdmin})
+	if err != nil {
+		return fmt.Errorf("list projects for API key grants: %w", err)
+	}
+	for _, grant := range grants {
+		i := slices.IndexFunc(registered, func(access projectaccess.Access) bool {
+			return access.Project.ID == grant.ProjectID
+		})
+		if i < 0 {
+			return badProjectGrantError("Project not found")
+		}
+		if registered[i].Project.Deleting {
+			return badProjectGrantError(fmt.Sprintf("Project %q is being deleted", registered[i].Project.Name))
+		}
+	}
+	return nil
+}
+
 // toAPIKey converts key, naming each project of its grants that the caller
 // can see. Grants are left out while projects are off.
 func (m *apiKeyManager) toAPIKey(key *auth.APIKey) api.APIKey {
 	apiKey := toAPIKey(key)
-	if !m.projectsOn || len(key.ProjectGrants) == 0 {
-		return apiKey
+	apiKey.ProjectGrants = m.namedGrants(key.ProjectGrants)
+	if access := key.EffectiveAccess; access != nil {
+		apiKey.EffectiveAccess = &api.APIKeyAccess{
+			Role:            api.UserRole(access.Role),
+			WorkspaceAccess: toAPIWorkspaceAccess(access.WorkspaceAccess),
+			ProjectGrants:   m.namedGrants(access.ProjectGrants),
+		}
 	}
-	grants := make(api.ProjectGrants, 0, len(key.ProjectGrants))
-	for _, grant := range key.ProjectGrants {
+	return apiKey
+}
+
+// namedGrants names the project of each of grants that the caller can see.
+// It returns nil while projects are off or when there are no grants.
+func (m *apiKeyManager) namedGrants(projectGrants []auth.ProjectGrant) *api.ProjectGrants {
+	if m == nil || !m.projectsOn || len(projectGrants) == 0 {
+		return nil
+	}
+	grants := make(api.ProjectGrants, 0, len(projectGrants))
+	for _, grant := range projectGrants {
 		if access, ok := m.projects[grant.ProjectID]; ok {
 			grants = append(grants, api.ProjectGrant{Project: access.Project.Name, Role: api.UserRole(grant.Role)})
 		}
 	}
-	apiKey.ProjectGrants = &grants
-	return apiKey
+	return &grants
 }
 
 // parseAPIKeyWorkspaceAccess parses the workspace access of a key. A key

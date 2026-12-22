@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package mcp
@@ -29,8 +29,12 @@ const (
 )
 
 // confirmationWays names how a person lets an action through that the
-// server asks to confirm (Spec 107 §Confirmation Requests).
-const confirmationWays = "To let the action through, ask the Workspace admin to change the confirmation rules, " +
+// server asks to confirm (Spec 107 §Confirmation Requests). %q is the
+// connection's name.
+const confirmationWays = "To let the action through, approve it once with Try it on the page of connection %q " +
+	"or with 'dagu connection call', which call the tool anew and do not resume this step, so check " +
+	"that call's result before retrying the run, and save the approval where the provider's form offers that, " +
+	"ask the provider's admin to change the confirmation rules, " +
 	"or call the provider's API with http.request and a token from a secret with provider: connection"
 
 // stepConnection returns the connection that an mcp.call step names, or "".
@@ -60,7 +64,10 @@ type connectionCall struct {
 func (c *caller) connect(ctx context.Context, base http.RoundTripper) (*connectionCall, *callError) {
 	name := c.cfg.Connection
 	cc := &connectionCall{name: name}
-	conns := runtime.GetDAGContext(ctx).Connections
+	conns := c.conns
+	if conns == nil {
+		conns = runtime.GetDAGContext(ctx).Connections
+	}
 	if conns == nil {
 		return cc, authError(name, errors.New("connections are not available to this run"))
 	}
@@ -82,8 +89,8 @@ func (c *caller) connect(ctx context.Context, base http.RoundTripper) (*connecti
 // the MCP server of its server's preset, or the resource of an mcp
 // connection. The token goes to it only over HTTPS on a bound host.
 func endpoint(conn *connection.Connection, cfg config) (string, error) {
-	if conn.Provider == connection.ProviderMCP && cfg.Server != "" {
-		return "", errors.New("with.server is not allowed with an mcp connection, which has one MCP server")
+	if conn.Provider.ResourceBound() && cfg.Server != "" {
+		return "", fmt.Errorf("with.server is not allowed with an %s connection, which has one MCP server", conn.Provider)
 	}
 	target := cfg.URL
 	switch {
@@ -94,7 +101,7 @@ func endpoint(conn *connection.Connection, cfg config) (string, error) {
 			return "", fmt.Errorf("service %q has no MCP server", cfg.Server)
 		}
 		target = p.MCPURL
-	case conn.Provider == connection.ProviderMCP:
+	case conn.Provider.ResourceBound():
 		target = conn.Resource
 	default:
 		return "", errors.New("with.server or with.url is required with this connection")
@@ -125,12 +132,27 @@ func (cc *connectionCall) seen() []string {
 	return cc.tokens
 }
 
-func (cc *connectionCall) elicited(req *sdk.ElicitRequest) {
+// decline declines a confirmation request, recording the first one.
+func (cc *connectionCall) decline(_ context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
 	cc.mu.Lock()
 	defer cc.mu.Unlock()
 	if !cc.asked {
 		cc.asked = true
 		cc.confirmation = req.Params.Message
+	}
+	return &sdk.ElicitResult{Action: "decline"}, nil
+}
+
+// redacted returns answer, given each confirmation request with the
+// call's secrets, and each token the call took, redacted from its text.
+func (cc *connectionCall) redacted(answer mcpclient.Answer, redact redactor) mcpclient.Answer {
+	return func(ctx context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+		r := redact.with(cc.seen()...)
+		params := *req.Params
+		params.Message = r.apply(params.Message)
+		params.URL = r.apply(params.URL)
+		params.RequestedSchema = r.walk(params.RequestedSchema)
+		return answer(ctx, &sdk.ElicitRequest{Session: req.Session, Params: &params})
 	}
 }
 
@@ -146,7 +168,7 @@ func (cc *connectionCall) confirmationError(redact redactor) *callError {
 	if cc.confirmation != "" {
 		msg = fmt.Sprintf("the server asked to confirm the action (%s), which mcp.call declines", redact.apply(cc.confirmation))
 	}
-	return &callError{kind: kindConfirmationRequired, message: msg + ". " + confirmationWays, connection: cc.name}
+	return &callError{kind: kindConfirmationRequired, message: msg + ". " + fmt.Sprintf(confirmationWays, cc.name), connection: cc.name}
 }
 
 // refusal returns the auth error of a call whose token the server refused,

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd_test
@@ -22,6 +22,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/cmd"
 	"github.com/dagucloud/dagu/v2/internal/cmn/buildenv"
+	"github.com/dagucloud/dagu/v2/internal/cmn/runenv"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
@@ -152,6 +153,8 @@ steps:
 }
 
 func TestCmdStart_BackwardCompatibility(t *testing.T) {
+	t.Parallel()
+
 	t.Run("ShouldRejectParametersAfterWithoutSeparator", func(t *testing.T) {
 		t.Parallel()
 
@@ -239,21 +242,21 @@ steps:
 
 	t.Run("AllowsNamedOnlyWithPositionalDefaults", func(t *testing.T) {
 		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params", "KEY1=value1 KEY2=value2", dagFile},
+			Args: []string{"start", "--params", "p1=value1 p2=value2", dagFile},
 		})
 		require.NoError(t, err)
 	})
 
 	t.Run("AllowsJSONParamsWithoutPositionalValidation", func(t *testing.T) {
 		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params", `{"KEY":"value"}`, dagFile},
+			Args: []string{"start", "--params", `{"p1":"value"}`, dagFile},
 		})
 		require.NoError(t, err)
 	})
 
 	t.Run("AllowsJSONAfterDashWithoutPositionalValidation", func(t *testing.T) {
 		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", dagFile, "--", `{"KEY":"value"}`},
+			Args: []string{"start", dagFile, "--", `{"p1":"value"}`},
 		})
 		require.NoError(t, err)
 
@@ -263,14 +266,7 @@ steps:
 		status, err := th.DAGRunMgr.GetLatestStatus(th.Context, dag)
 		require.NoError(t, err)
 		require.Equal(t, ir.Succeeded, status.Status)
-		require.Contains(t, status.Params, "KEY=value")
-	})
-
-	t.Run("AllowsNamedPairsWhenNoParamsDeclared", func(t *testing.T) {
-		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", dagNoParamsFile, "--", "key1=value1", "key2=value2"},
-		})
-		require.NoError(t, err)
+		require.Contains(t, status.Params, "p1=value")
 	})
 
 	t.Run("AllowsPositionalWhenNoParamsDeclared", func(t *testing.T) {
@@ -365,9 +361,11 @@ func TestRunClosedStdin(t *testing.T) {
 	}
 }
 
-// TestCmdStart_StdinParams replaces the process-global os.Stdin, so the test
-// and its subtests must stay sequential to avoid feeding other commands.
+// The cases run the dagu binary with the params on its own stdin, so they
+// leave the stdin of the test process alone and run in parallel.
 func TestCmdStart_StdinParams(t *testing.T) {
+	t.Parallel()
+
 	positionalDAG := `params: "p1 p2"
 steps:
   - name: "1"
@@ -380,14 +378,13 @@ steps:
 `
 
 	t.Run("PipedPositionalParams", func(t *testing.T) {
-		th := test.SetupCommand(t)
-		dag := th.DAG(t, positionalDAG)
-		pipeCommandStdin(t, "s1 s2\n")
+		t.Parallel()
 
-		th.RunCommand(t, cmd.Start(), test.CmdTest{
-			Args:        []string{"start", "--params-stdin", dag.Location},
-			ExpectedOut: []string{`params="[1=s1 2=s2]`},
-		})
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
+		dag := th.DAG(t, positionalDAG)
+		output, err := runWithStdin(th, "s1 s2\n", "start", "--params-stdin", dag.Location)
+		require.NoError(t, err, "output: %s", output)
+		require.Contains(t, output, `params="[1=s1 2=s2]`)
 		assertLatestParams(t, th, dag.Location, "1=s1 2=s2")
 	})
 
@@ -401,97 +398,99 @@ steps:
 		{name: "QuotedSpaces", input: `" hello world "`, want: "1= hello world "},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			th := test.SetupCommand(t)
+			t.Parallel()
+
+			th := test.SetupCommand(t, test.WithBuiltExecutable())
 			dag := th.DAG(t, "params: default\nsteps:\n  - name: print\n    run: echo ok\n")
-			pipeCommandStdin(t, tt.input)
-			th.RunCommand(t, cmd.Start(), test.CmdTest{
-				Args: []string{"start", "--params-stdin", dag.Location},
-			})
+			output, err := runWithStdin(th, tt.input, "start", "--params-stdin", dag.Location)
+			require.NoError(t, err, "output: %s", output)
 			assertLatestParams(t, th, dag.Location, tt.want)
 		})
 	}
 
 	t.Run("PipedNamedParamsAcrossLines", func(t *testing.T) {
-		th := test.SetupCommand(t)
-		dag := th.DAG(t, namedDAG)
-		pipeCommandStdin(t, "KEY1=\"hello world\"\nKEY2=\"\"\n")
+		t.Parallel()
 
-		th.RunCommand(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params-stdin", dag.Location},
-		})
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
+		dag := th.DAG(t, namedDAG)
+		output, err := runWithStdin(th, "KEY1=\"hello world\"\nKEY2=\"\"\n", "start", "--params-stdin", dag.Location)
+		require.NoError(t, err, "output: %s", output)
 		assertLatestParams(t, th, dag.Location, "KEY1=hello world KEY2=")
 	})
 
 	t.Run("PipedJSONParams", func(t *testing.T) {
-		th := test.SetupCommand(t)
+		t.Parallel()
+
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
 		dag := th.DAG(t, `params: KEY=default
 steps:
   - name: "1"
     run: "echo $KEY"
 `)
-		pipeCommandStdin(t, `{"KEY":"v1"}`)
-
-		th.RunCommand(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params-stdin", dag.Location},
-		})
+		output, err := runWithStdin(th, `{"KEY":"v1"}`, "start", "--params-stdin", dag.Location)
+		require.NoError(t, err, "output: %s", output)
 		assertLatestParams(t, th, dag.Location, "KEY=v1")
 	})
 
 	t.Run("EmptyStdinBehavesLikeNoParams", func(t *testing.T) {
-		th := test.SetupCommand(t)
-		dag := th.DAG(t, namedDAG)
-		pipeCommandStdin(t, "")
+		t.Parallel()
 
-		th.RunCommand(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params-stdin", dag.Location},
-		})
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
+		dag := th.DAG(t, namedDAG)
+		output, err := runWithStdin(th, "", "start", "--params-stdin", dag.Location)
+		require.NoError(t, err, "output: %s", output)
 		assertLatestParams(t, th, dag.Location, "KEY1=default1 KEY2=default2")
 	})
 
 	t.Run("WhitespaceStdinBehavesLikeNoParams", func(t *testing.T) {
-		th := test.SetupCommand(t)
-		dag := th.DAG(t, namedDAG)
-		pipeCommandStdin(t, "  \n\t\n")
+		t.Parallel()
 
-		th.RunCommand(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params-stdin", dag.Location},
-		})
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
+		dag := th.DAG(t, namedDAG)
+		output, err := runWithStdin(th, "  \n\t\n", "start", "--params-stdin", dag.Location)
+		require.NoError(t, err, "output: %s", output)
 		assertLatestParams(t, th, dag.Location, "KEY1=default1 KEY2=default2")
 	})
 
 	t.Run("ParamsFlagTakesPrecedenceOverStdin", func(t *testing.T) {
-		th := test.SetupCommand(t)
-		dag := th.DAG(t, positionalDAG)
-		pipeCommandStdin(t, "s1 s2\n")
+		t.Parallel()
 
-		th.RunCommand(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params-stdin", `--params="c1 c2"`, dag.Location},
-		})
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
+		dag := th.DAG(t, positionalDAG)
+		output, err := runWithStdin(th, "s1 s2\n", "start", "--params-stdin", `--params="c1 c2"`, dag.Location)
+		require.NoError(t, err, "output: %s", output)
 		assertLatestParams(t, th, dag.Location, "1=c1 2=c2")
 	})
 
 	t.Run("DashArgsTakePrecedenceOverStdin", func(t *testing.T) {
-		th := test.SetupCommand(t)
-		dag := th.DAG(t, positionalDAG)
-		pipeCommandStdin(t, "s1 s2\n")
+		t.Parallel()
 
-		th.RunCommand(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params-stdin", dag.Location, "--", "d1", "d2"},
-		})
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
+		dag := th.DAG(t, positionalDAG)
+		output, err := runWithStdin(th, "s1 s2\n", "start", "--params-stdin", dag.Location, "--", "d1", "d2")
+		require.NoError(t, err, "output: %s", output)
 		assertLatestParams(t, th, dag.Location, "1=d1 2=d2")
 	})
 
 	t.Run("RejectsTooManyPositionalFromStdin", func(t *testing.T) {
-		th := test.SetupCommand(t)
-		dag := th.DAG(t, positionalDAG)
-		pipeCommandStdin(t, "one two three\n")
+		t.Parallel()
 
-		err := th.RunCommandWithError(t, cmd.Start(), test.CmdTest{
-			Args: []string{"start", "--params-stdin", dag.Location},
-		})
+		th := test.SetupCommand(t, test.WithBuiltExecutable())
+		dag := th.DAG(t, positionalDAG)
+		output, err := runWithStdin(th, "one two three\n", "start", "--params-stdin", dag.Location)
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "too many positional params: expected at most 2, got 3")
+		require.Contains(t, output, "too many positional params: expected at most 2, got 3")
 	})
+}
+
+// runWithStdin runs the dagu binary with args and input on its stdin, and
+// returns its output.
+func runWithStdin(th test.Command, input string, args ...string) (string, error) {
+	command := exec.Command(th.Config.Paths.Executable, test.WithConfigFlag(args, th.Config)...) //nolint:gosec // Test executes the repository binary.
+	command.Env = th.ChildEnv
+	command.Stdin = strings.NewReader(input)
+	output, err := command.CombinedOutput()
+	return string(output), err
 }
 
 // pipeCommandStdin replaces process stdin with a pipe holding input until the
@@ -524,6 +523,8 @@ func assertLatestParams(t *testing.T, th test.Command, dagPath, want string) {
 }
 
 func TestCmdStart_FromRunID(t *testing.T) {
+	t.Parallel()
+
 	t.Run("RejectsStdinParams", func(t *testing.T) {
 		t.Parallel()
 		th := test.SetupCommand(t)
@@ -579,6 +580,8 @@ steps:
 }
 
 func TestCmdStart_Only(t *testing.T) {
+	t.Parallel()
+
 	const chainDAG = `steps:
   - id: first
     run: echo first
@@ -1095,6 +1098,8 @@ func outputVariable(t *testing.T, node *ir.Node, key string) string {
 }
 
 func TestCmdStart_DuplicateRunIDDoesNotOverwriteExistingAttempt(t *testing.T) {
+	t.Parallel()
+
 	th := test.SetupCommand(t)
 
 	dag := th.DAG(t, `name: duplicate-start-dag
@@ -1129,6 +1134,8 @@ steps:
 }
 
 func TestCmdStart_AcceptsLegacyProcArtifactsDuringContextInit(t *testing.T) {
+	t.Parallel()
+
 	th := test.SetupCommand(t)
 
 	dag := th.DAG(t, `name: start-after-legacy-proc
@@ -1245,9 +1252,41 @@ func TestStartCommand_ServiceDAGFollowsCurrentDefinition(t *testing.T) {
 	require.ErrorContains(t, err, "restart_policy")
 }
 
+// The current definition decides whether a DAG is disabled. A run's own is
+// found by the file the run came from, also for a DAG named otherwise.
+func TestStartCommand_DisabledDAGFollowsCurrentDefinition(t *testing.T) {
+	t.Parallel()
+
+	const steps = `name: renamed_dag
+steps:
+  - name: "1"
+    run: "echo ok"
+`
+	th := test.SetupCommand(t)
+	dag := th.DAG(t, steps)
+	th.RunCommand(t, cmd.Start(), test.CmdTest{Args: []string{"start", "--run-id=ended", dag.Location}})
+
+	require.NoError(t, os.WriteFile(dag.Location, []byte("disabled: true\n"+steps), 0600))
+	for _, tt := range []struct {
+		name    string
+		command *cobra.Command
+		args    []string
+	}{
+		{"Start", cmd.Start(), []string{"start", dag.Location}},
+		{"Enqueue", cmd.Enqueue(), []string{"enqueue", dag.Location}},
+		{"StartFromRun", cmd.Start(), []string{"start", "--from-run-id=ended", dag.Name}},
+		{"Retry", cmd.Retry(), []string{"retry", "--run-id=ended", dag.Name}},
+	} {
+		err := th.RunCommandWithError(t, tt.command, test.CmdTest{Args: tt.args})
+		require.ErrorIs(t, err, ir.ErrDAGDisabled, tt.name)
+	}
+}
+
 // A run removes the build env file its launcher wrote for it, so the file
 // does not outlive a launcher that ends first.
 func TestStartRemovesItsBuildEnvFile(t *testing.T) {
+	t.Parallel()
+
 	th := test.SetupCommand(t, test.WithBuiltExecutable())
 	dag := th.DAG(t, "steps:\n  - command: echo ok\n")
 	env, cleanup, err := buildenv.Prepare(buildenv.NewSnapshot([]string{"KEY=value"}, false))
@@ -1261,4 +1300,28 @@ func TestStartRemovesItsBuildEnvFile(t *testing.T) {
 
 	_, err = os.Stat(strings.TrimPrefix(env[0], buildenv.PresolvedEnvFileKey+"="))
 	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+// A Dagu process that launches a run passes the command the run's definition
+// ID, and the run is filed under it. The run's steps must not inherit it: a
+// step that enqueues another DAG would file that run under this DAG's name.
+func TestStartStepsDoNotInheritDefinitionID(t *testing.T) {
+	th := test.SetupCommand(t)
+	probe := test.ForOS(
+		`printf '%s' "${DAGU_DAG_DEFINITION_ID:-none}"`,
+		`if ($env:DAGU_DAG_DEFINITION_ID) { Write-Output $env:DAGU_DAG_DEFINITION_ID } else { Write-Output 'none' }`,
+	)
+	dag := th.DAG(t, fmt.Sprintf(`steps:
+  - name: probe
+    run: %q
+    output: INHERITED
+`, probe))
+	t.Setenv(runenv.EnvKeyDAGDefinitionID, "launched")
+
+	th.RunCommand(t, cmd.Start(), test.CmdTest{
+		Args: []string{"start", "--run-id=probe", dag.Location},
+	})
+
+	status := readRunStatus(t, th, "launched", "probe")
+	require.Equal(t, "INHERITED=none", outputVariable(t, status.Nodes[0], "INHERITED"))
 }

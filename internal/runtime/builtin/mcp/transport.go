@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package mcp
@@ -12,6 +12,10 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/dagucloud/dagu/v2/internal/connection/mcpclient/mcpprobe"
 )
 
 // maxRateLimitBody bounds the part of an HTTP 429 body read for the
@@ -29,20 +33,54 @@ const maxRateLimitMessage = 200
 type observingTransport struct {
 	base    http.RoundTripper
 	headers map[string]string
+	// limit bounds the bytes read from all response bodies; 0 sets no
+	// bound.
+	limit int64
+	read  atomic.Int64
+	// session ends every request of the session when it ends; nil leaves
+	// each request to its own context.
+	session context.Context
+	// closeWait bounds the DELETE that closes the session.
+	closeWait time.Duration
+	// requestTimeout, when set, bounds each other request, its body read
+	// included.
+	requestTimeout time.Duration
 
 	mu      sync.Mutex
+	over    bool
 	authz   int
 	redir   int
 	unavail int
 	limited *rateLimit
 	netFail error
+	// scope is the scope of a 403 with insufficient_scope, and scoped
+	// reports one.
+	scope  string
+	scoped bool
+	// status is the first other status of 400 or more.
+	status int
 }
 
 func (t *observingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	ctx := req.Context()
-	cancel := func() {}
-	if req.Method == http.MethodDelete {
-		ctx, cancel = context.WithTimeout(ctx, closeTimeout)
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	switch {
+	case req.Method == http.MethodDelete:
+		ctx, cancel = context.WithTimeout(req.Context(), t.closeWait)
+	case t.requestTimeout > 0:
+		ctx, cancel = context.WithTimeout(req.Context(), t.requestTimeout)
+	default:
+		ctx, cancel = context.WithCancel(req.Context())
+	}
+	if t.session != nil {
+		stop := context.AfterFunc(t.session, cancel)
+		release := cancel
+		cancel = func() {
+			stop()
+			release()
+		}
 	}
 	req = req.Clone(ctx)
 	for k, v := range t.headers {
@@ -68,10 +106,15 @@ func (t *observingTransport) RoundTrip(req *http.Request) (*http.Response, error
 	case err == nil && t.authz == 0 &&
 		(resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden):
 		t.authz = resp.StatusCode
+		if resp.StatusCode == http.StatusForbidden {
+			t.scope, t.scoped = mcpprobe.ChallengeScope(resp.Header)
+		}
 	case limit != nil && t.limited == nil:
 		t.limited = limit
 	case err == nil && t.unavail == 0 && isUnavailableStatus(resp.StatusCode):
 		t.unavail = resp.StatusCode
+	case err == nil && t.status == 0 && resp.StatusCode >= http.StatusBadRequest:
+		t.status = resp.StatusCode
 	}
 	return resp, err
 }
@@ -182,6 +225,21 @@ func (t *observingTransport) redirectStatus() int {
 	return t.redir
 }
 
+// insufficientScope returns the scope of a 403 with insufficient_scope.
+func (t *observingTransport) insufficientScope() (string, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.scope, t.scoped
+}
+
+// otherStatus returns the first status of 400 or more that no other
+// accessor reports.
+func (t *observingTransport) otherStatus() int {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.status
+}
+
 func (t *observingTransport) unavailableStatus() int {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -198,10 +256,28 @@ type cancelBody struct {
 
 func (b *cancelBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	if limit := b.obs.limit; limit > 0 && b.obs.read.Add(int64(n)) > limit {
+		b.obs.mu.Lock()
+		b.obs.over = true
+		b.obs.mu.Unlock()
+		// The bytes of this read are dropped, so no reader decodes past
+		// the limit.
+		return 0, errResponseTooLarge
+	}
 	if err != nil && !errors.Is(err, io.EOF) {
 		b.obs.recordNetworkError(err)
 	}
 	return n, err
+}
+
+// errResponseTooLarge stops the read of a session's responses past the
+// transport's limit.
+var errResponseTooLarge = errors.New("the server's responses passed the call's byte limit")
+
+func (t *observingTransport) overLimit() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.over
 }
 
 func (b *cancelBody) Close() error {

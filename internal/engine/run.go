@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package engine
@@ -51,6 +51,17 @@ func (e *Engine) RunYAML(ctx context.Context, data []byte, opts RunOptions) (*Ru
 		return nil, err
 	}
 	return e.runLoaded(ctx, dag, opts)
+}
+
+// runMode returns the execution mode of a run with opts.
+func (e *Engine) runMode(opts RunOptions) ExecutionMode {
+	if opts.Mode != "" {
+		return opts.Mode
+	}
+	if e.defaultMode != "" {
+		return e.defaultMode
+	}
+	return ExecutionModeLocal
 }
 
 func (e *Engine) Status(ctx context.Context, ref RunRef) (*Status, error) {
@@ -389,6 +400,9 @@ func (e *Engine) runLoaded(ctx context.Context, dag *ir.DAG, opts RunOptions) (*
 	if err := dag.Validate(); err != nil {
 		return nil, err
 	}
+	if err := dag.DisabledError(); err != nil {
+		return nil, err
+	}
 	runID := opts.RunID
 	if runID == "" {
 		id, err := ir.NewDAGRunID()
@@ -399,14 +413,7 @@ func (e *Engine) runLoaded(ctx context.Context, dag *ir.DAG, opts RunOptions) (*
 	} else if err := ir.ValidateDAGRunID(runID); err != nil {
 		return nil, err
 	}
-	mode := opts.Mode
-	if mode == "" {
-		mode = e.defaultMode
-	}
-	if mode == "" {
-		mode = ExecutionModeLocal
-	}
-	switch mode {
+	switch mode := e.runMode(opts); mode {
 	case ExecutionModeLocal:
 		return e.runLocal(ctx, dag, runID, opts)
 	case ExecutionModeDistributed:
@@ -480,6 +487,7 @@ func (e *Engine) runLocal(ctx context.Context, dag *ir.DAG, runID string, opts R
 			TriggerType:              ir.TriggerTypeManual,
 			DefaultExecMode:          configExecutionMode(e.defaultMode),
 			ArtifactDir:              artifactDir,
+			SkillsDir:                filepath.Join(e.cfg.Paths.DAGsDir, spec.SkillsDirName),
 		},
 	)
 
@@ -533,6 +541,7 @@ func (e *Engine) runDistributed(ctx context.Context, dag *ir.DAG, runID string, 
 	taskOpts := []runtimeexec.TaskOption{
 		runtimeexec.WithBaseConfig(runtimeexec.ResolveBaseConfig(dag.BaseConfigData, e.cfg.Paths.BaseConfig), dag.BaseConfigWorkspace),
 		runtimeexec.WithTriggerType(ir.TriggerTypeManual),
+		runtimeexec.WithSkills(ir.SkillEntries(dag)),
 	}
 	if len(dist.WorkerSelector) > 0 {
 		taskOpts = append(taskOpts, runtimeexec.WithWorkerSelector(dist.WorkerSelector))
@@ -729,7 +738,7 @@ func (e *Engine) runtimeStores(ctx context.Context) RuntimeStores {
 	case stores.OpenConnectionStore != nil:
 		// The embedded engine has no event store, so its status changes
 		// record no event, as its runs record none.
-		stores.connectionChecker = rtagent.NewStoreConnectionChecker(stores.OpenConnectionStore, stores.ConnectionLocks, nil)
+		stores.connectionChecker = rtagent.NewStoreConnectionChecker(stores.OpenConnectionStore, stores.ConnectionLocks, stores.ConnectionCatalogLocks, nil)
 	}
 	if e.cfg.ProjectsEnabled {
 		if stores.SecretStore != nil {

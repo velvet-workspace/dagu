@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package auth
@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -107,21 +108,23 @@ func TestLoginRateLimiter(t *testing.T) {
 
 	t.Run("old failures outside window are pruned", func(t *testing.T) {
 		t.Parallel()
-		l := newTestLimiter(2, time.Second)
-		for range 2 {
+		synctest.Test(t, func(t *testing.T) {
+			l := newTestLimiter(2, time.Second)
+			for range 2 {
+				ok, _ := l.reserve("1.2.3.4")
+				require.True(t, ok)
+				l.confirmFailure("1.2.3.4")
+			}
+			blocked, _ := l.reserve("1.2.3.4")
+			require.False(t, blocked, "should be blocked before window expires")
+			// 4th reserve was blocked, nothing to confirm/release.
+
+			time.Sleep(1100 * time.Millisecond)
+
 			ok, _ := l.reserve("1.2.3.4")
-			require.True(t, ok)
-			l.confirmFailure("1.2.3.4")
-		}
-		blocked, _ := l.reserve("1.2.3.4")
-		require.False(t, blocked, "should be blocked before window expires")
-		// 4th reserve was blocked, nothing to confirm/release.
-
-		time.Sleep(1100 * time.Millisecond)
-
-		ok, _ := l.reserve("1.2.3.4")
-		assert.True(t, ok, "should be allowed after window expires")
-		l.releaseSlot("1.2.3.4")
+			assert.True(t, ok, "should be allowed after window expires")
+			l.releaseSlot("1.2.3.4")
+		})
 	})
 
 	t.Run("retry-after points to when oldest failure expires", func(t *testing.T) {
@@ -357,6 +360,49 @@ func TestLoginRateLimitMiddleware(t *testing.T) {
 		w := httptest.NewRecorder()
 		handler.ServeHTTP(w, r)
 		assert.Equal(t, http.StatusTooManyRequests, w.Code, "rightmost XFF (proxy-added) must be used as rate-limit key")
+	})
+
+	t.Run("loopback proxy: multiple XFF headers use rightmost header", func(t *testing.T) {
+		t.Parallel()
+		mw := LoginRateLimitMiddleware(loginPath)
+		handler := mw(failHandler)
+
+		for i := range loginMaxAttempts {
+			r := httptest.NewRequest(http.MethodPost, loginPath, nil)
+			r.RemoteAddr = "127.0.0.1:1234"
+			r.Header.Add("X-Forwarded-For", fmt.Sprintf("198.51.100.%d", i+1))
+			r.Header.Add("X-Forwarded-For", "203.0.113.7")
+			handler.ServeHTTP(httptest.NewRecorder(), r)
+		}
+
+		// Even with a spoofed loopback first XFF header, the proxy-appended final header must be rate-limited.
+		r := httptest.NewRequest(http.MethodPost, loginPath, nil)
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Add("X-Forwarded-For", "127.0.0.1")
+		r.Header.Add("X-Forwarded-For", "203.0.113.7")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		assert.Equal(t, http.StatusTooManyRequests, w.Code, "rightmost XFF header (proxy-added) must be used as rate-limit key")
+	})
+
+	t.Run("loopback proxy: trailing comma in XFF uses rightmost non-empty entry", func(t *testing.T) {
+		t.Parallel()
+		mw := LoginRateLimitMiddleware(loginPath)
+		handler := mw(failHandler)
+
+		for range loginMaxAttempts {
+			r := httptest.NewRequest(http.MethodPost, loginPath, nil)
+			r.RemoteAddr = "127.0.0.1:1234"
+			r.Header.Set("X-Forwarded-For", "203.0.113.9, ")
+			handler.ServeHTTP(httptest.NewRecorder(), r)
+		}
+
+		r := httptest.NewRequest(http.MethodPost, loginPath, nil)
+		r.RemoteAddr = "127.0.0.1:1234"
+		r.Header.Set("X-Forwarded-For", "203.0.113.9, ")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		assert.Equal(t, http.StatusTooManyRequests, w.Code, "trailing comma in XFF must not fall back to loopback exemption")
 	})
 
 	t.Run("loopback proxy: True-Client-IP honored", func(t *testing.T) {

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package runtime_test
@@ -6,6 +6,7 @@ package runtime_test
 import (
 	"context"
 	"path/filepath"
+	"slices"
 	"testing"
 	"time"
 
@@ -21,24 +22,32 @@ import (
 )
 
 // freshProcesses answers that its entries, newest first, are every DAG's
-// fresh ones.
+// fresh ones, and that the processes of those runs are alive. A run listed
+// as fresh but reported dead would be repaired to failed once the startup
+// grace of a stale run ends, which a slow runner reaches.
 type freshProcesses []procctrl.ProcEntry
 
 func (freshProcesses) ListAlive(context.Context, string) ([]ir.DAGRunRef, error) { return nil, nil }
-func (freshProcesses) IsRunAlive(context.Context, string, ir.DAGRunRef) (bool, error) {
-	return false, nil
+func (freshProcesses) ListAllAlive(context.Context) (map[string][]ir.DAGRunRef, error) {
+	return nil, nil
 }
-func (freshProcesses) IsAttemptAlive(context.Context, string, ir.DAGRunRef, string) (bool, error) {
-	return false, nil
+func (p freshProcesses) IsRunAlive(_ context.Context, _ string, run ir.DAGRunRef) (bool, error) {
+	return slices.ContainsFunc(p, func(entry procctrl.ProcEntry) bool {
+		return entry.Meta.DAGRunID == run.ID
+	}), nil
+}
+func (p freshProcesses) IsAttemptAlive(_ context.Context, _ string, run ir.DAGRunRef, attemptID string) (bool, error) {
+	return slices.ContainsFunc(p, func(entry procctrl.ProcEntry) bool {
+		return entry.Meta.DAGRunID == run.ID && entry.Meta.AttemptID == attemptID
+	}), nil
 }
 func (p freshProcesses) FreshEntriesByDAGName(context.Context, string, string) ([]procctrl.ProcEntry, error) {
 	return p, nil
 }
 
-// An ephemeral run's process entry stays fresh for a moment after the run
-// ends, as any run's does. It is passed over: the DAG's latest status is the
-// next fresh run's, or else the newest run of its history, which ephemeral
-// runs never reach.
+// An ephemeral run's fresh process entry is passed over, also while the run
+// is running: the DAG's latest status is the next fresh run's, or else the
+// newest run of its history, which ephemeral runs never reach.
 func TestLatestStatusSkipsAFreshEphemeralRun(t *testing.T) {
 	t.Parallel()
 
@@ -50,11 +59,11 @@ func TestLatestStatusSkipsAFreshEphemeralRun(t *testing.T) {
 	root := t.TempDir()
 	repo := testutil.NewFileDAGRunRepositoryWithEphemeral(filepath.Join(root, "dag-runs"),
 		filepath.Join(root, "dag-runs-ephemeral"), persis.DAGRunRepositoryOptions{})
-	write := func(dag *ir.DAG, runID string, opts persis.DAGRunCreateAttemptOptions) procctrl.ProcEntry {
+	write := func(dag *ir.DAG, runID string, status ir.Status, opts persis.DAGRunCreateAttemptOptions) procctrl.ProcEntry {
 		attempt, err := repo.CreateAttempt(ctx, dag, time.Now(), runID, opts)
 		require.NoError(t, err)
 		require.NoError(t, attempt.Open(ctx))
-		require.NoError(t, attempt.Write(ctx, ir.NewStatusBuilder(dag).Create(runID, ir.Succeeded, 0, time.Now(),
+		require.NoError(t, attempt.Write(ctx, ir.NewStatusBuilder(dag).Create(runID, status, 0, time.Now(),
 			ir.WithAttemptID(attempt.ID()), ir.WithEphemeral(opts.Ephemeral))))
 		require.NoError(t, attempt.Close(ctx))
 		rootName, rootID := dag.Name, runID
@@ -65,10 +74,10 @@ func TestLatestStatusSkipsAFreshEphemeralRun(t *testing.T) {
 			Name: dag.Name, DAGRunID: runID, AttemptID: attempt.ID(), RootName: rootName, RootDAGRunID: rootID,
 		}}
 	}
-	write(dag, "normal", persis.DAGRunCreateAttemptOptions{})
-	write(parentDAG, "parent", persis.DAGRunCreateAttemptOptions{})
-	child := write(dag, "child", persis.DAGRunCreateAttemptOptions{RootDAGRun: ir.NewDAGRunRef("parent", "parent")})
-	ephemeral := write(dag, "ephemeral", persis.DAGRunCreateAttemptOptions{Ephemeral: true})
+	write(dag, "normal", ir.Succeeded, persis.DAGRunCreateAttemptOptions{})
+	write(parentDAG, "parent", ir.Succeeded, persis.DAGRunCreateAttemptOptions{})
+	child := write(dag, "child", ir.Running, persis.DAGRunCreateAttemptOptions{RootDAGRun: ir.NewDAGRunRef("parent", "parent")})
+	ephemeral := write(dag, "ephemeral", ir.Running, persis.DAGRunCreateAttemptOptions{Ephemeral: true})
 
 	for name, tc := range map[string]struct {
 		fresh freshProcesses
@@ -136,10 +145,23 @@ func TestLatestStatusSkipsARunningBackfillRun(t *testing.T) {
 	}
 }
 
+// A DAG that sets disabled: true gets no new run.
+func TestCheckNewRunRefusesADisabledDAG(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dag, err := spec.LoadYAML(ctx, []byte("name: off\ndisabled: true\nsteps:\n  - run: echo hi\n"))
+	require.NoError(t, err)
+	repo := testutil.NewFileDAGRunRepository(filepath.Join(t.TempDir(), "dag-runs"), persis.DAGRunRepositoryOptions{})
+
+	mgr := runtime.NewManager(repo, freshProcesses{}, &config.Config{})
+	require.ErrorIs(t, mgr.CheckNewRun(ctx, dag, "new-run"), ir.ErrDAGDisabled)
+}
+
 // A service DAG has one active run at a time, a backfill run included: a
 // new run is refused while a backfill run runs, though that run is not the
 // DAG's latest run.
-func TestCheckServiceRunCountsARunningBackfillRun(t *testing.T) {
+func TestCheckNewRunCountsARunningBackfillRun(t *testing.T) {
 	t.Parallel()
 
 	ctx := context.Background()
@@ -151,5 +173,5 @@ func TestCheckServiceRunCountsARunningBackfillRun(t *testing.T) {
 	running := writeBackfillTestRun(t, repo, dag, "backfill-run", ir.Running, "bf123456", now)
 
 	mgr := runtime.NewManager(repo, freshProcesses{running}, &config.Config{})
-	require.ErrorIs(t, mgr.CheckServiceRun(ctx, dag, "new-run"), runtime.ErrServiceRunActive)
+	require.ErrorIs(t, mgr.CheckNewRun(ctx, dag, "new-run"), runtime.ErrServiceRunActive)
 }

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec021_mcp_read_tool_test
@@ -41,6 +41,7 @@ func newNodesSession(t *testing.T) *mcpsdk.ClientSession {
 }
 
 func TestReadNodeTargets(t *testing.T) {
+	t.Parallel()
 	session := newNodesSession(t)
 
 	t.Run("nodes lists every node in name order", func(t *testing.T) {
@@ -96,6 +97,7 @@ func TestReadNodeTargets(t *testing.T) {
 }
 
 func TestReadNodeErrors(t *testing.T) {
+	t.Parallel()
 	session := newNodesSession(t)
 
 	for _, tc := range []struct {

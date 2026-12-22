@@ -1,20 +1,24 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package coordinator
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
-	"strings"
+	"net/url"
+	"slices"
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/connection"
 	"github.com/dagucloud/dagu/v2/internal/connection/broker"
+	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/project"
 	secretpkg "github.com/dagucloud/dagu/v2/internal/secret"
 	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
 	"github.com/dagucloud/dagu/v2/internal/spec"
@@ -27,13 +31,14 @@ import (
 
 const (
 	connectionAccessDenied = "connection access denied"
-	// connectionField is the YAML key of every field that declares a
-	// connection.
-	connectionField = "connection"
 	// connectionErrorDomain is the domain of the error details that a
 	// connection token answer carries.
 	connectionErrorDomain = "dagu.connection"
 )
+
+// legacyConnectionConsumers are the connection consumers that a worker ran
+// before workers reported them.
+var legacyConnectionConsumers = []string{spec.ConnectionConsumerMCP, spec.ConnectionConsumerSecret}
 
 // ConnectionNeedsAttentionReason is the error detail reason of a token
 // answer for a connection that needs reconnecting or whose app is invalid.
@@ -78,9 +83,10 @@ func (cli *clientImpl) ResolveConnectionToken(ctx context.Context, owner service
 	return resp, nil
 }
 
-// ResolveConnectionToken answers a connection that the DAG of an attempt the
-// worker holds declares, resolved in the DAG's workspace. The notification
-// connection, which belongs to no workspace, never resolves.
+// ResolveConnectionToken answers a connection that the DAG of an attempt
+// dispatched to the calling worker declares, resolved in the attempt's
+// project while projects are on, and otherwise in the DAG's workspace. The
+// notification connection, which belongs to neither, never resolves.
 func (h *Handler) ResolveConnectionToken(ctx context.Context, req *coordinatorv1.ResolveConnectionTokenRequest) (*coordinatorv1.ResolveConnectionTokenResponse, error) {
 	// Only the coordinator's switch counts for a run on a worker, so the
 	// refusal names the coordinator.
@@ -94,28 +100,71 @@ func (h *Handler) ResolveConnectionToken(ctx context.Context, req *coordinatorv1
 	if req.GetConnection() == "" {
 		return nil, status.Error(codes.InvalidArgument, "connection is required")
 	}
-	dag, err := h.leaseDAG(ctx, req.GetWorkerId(), req.GetAttemptKey(), req.GetAttemptId(), req.GetDagName(), connectionAccessDenied)
+	ctx, dag, err := h.connectionDAG(ctx, req)
 	if err != nil {
-		return nil, h.connectionLeaseError(ctx, req, err)
+		return nil, err
+	}
+	if req.GetInherited() {
+		return h.inheritedConnectionBinding(ctx, dag, req)
 	}
 	ref, ok := declaredConnection(dag, req.GetConnection())
-	if !ok {
+	// A connection that the DAG names only in mcp_servers serves the MCP
+	// gateway alone: a check answers it, and no token request does (Spec
+	// 107 "Workers").
+	gatewayOnly := false
+	if !ok && req.GetCheckOnly() {
+		ref, gatewayOnly = gatewayConnection(dag, req.GetConnection())
+	}
+	if !ok && !gatewayOnly {
+		if req.GetCheckOnly() && inheritsConnection(dag, req.GetConnection()) {
+			return h.inheritedConnectionBinding(ctx, dag, req)
+		}
 		return nil, status.Error(codes.PermissionDenied, connectionAccessDenied)
 	}
-	ws, state := workspace.WorkspaceLabelFromLabels(dag.Labels)
-	if state == workspace.WorkspaceLabelInvalid {
+	owner, ok := h.connectionOwner(ctx, dag)
+	if !ok {
 		return nil, status.Errorf(codes.InvalidArgument, "connection %q: the DAG's workspace labels name no single valid workspace", ref.Name)
 	}
-	key := connection.Key{Workspace: secretpkg.NormalizeWorkspace(ws), Name: ref.Name}
+	key := connection.Key{Workspace: owner, Name: ref.Name}
 
 	if req.GetCheckOnly() {
-		if err := connection.Admit(ctx, h.connectionStore, ws, ref.Name, ref.Servers); err != nil {
+		if err := h.admitConnection(ctx, owner, ref); err != nil {
 			return nil, connectionRPCError(err, codes.InvalidArgument)
 		}
 	}
 	conn, err := h.connectionStore.Get(ctx, key)
 	if err != nil {
 		return nil, connectionRPCError(fmt.Errorf("connection %q: %w", ref.Name, err), codes.Internal)
+	}
+	if gatewayOnly {
+		if err := conn.AdmitOnWorker(); err != nil {
+			return nil, connectionRPCError(err, codes.InvalidArgument)
+		}
+		return &coordinatorv1.ResolveConnectionTokenResponse{Binding: gatewayBinding(conn)}, nil
+	}
+	// A model connection's key stays with the coordinator, so no worker
+	// gets a token or a binding of one. A check that admission passed, for
+	// model steps alone, answers its provider.
+	if conn.Provider.HoldsModelKey() {
+		if !req.GetCheckOnly() {
+			return nil, status.Errorf(codes.PermissionDenied, "connection %q: %v", ref.Name, connection.ErrModelConnection)
+		}
+		if err := conn.AdmitOnWorker(); err != nil {
+			return nil, connectionRPCError(err, codes.InvalidArgument)
+		}
+		return &coordinatorv1.ResolveConnectionTokenResponse{Binding: &coordinatorv1.ConnectionBinding{
+			Provider: string(conn.Provider), ModelProtocols: modelProtocols(conn),
+		}}, nil
+	}
+	// A static mcp connection's values stay with the coordinator too, and
+	// its binding shows only the origin of its MCP server.
+	if conn.Grant == connection.GrantStatic {
+		if !req.GetCheckOnly() {
+			return nil, status.Errorf(codes.PermissionDenied, "connection %q: %v", ref.Name, connection.ErrStaticConnection)
+		}
+		if err := conn.AdmitOnWorker(); err != nil {
+			return nil, connectionRPCError(err, codes.InvalidArgument)
+		}
 	}
 	resp := &coordinatorv1.ResolveConnectionTokenResponse{Binding: connectionBinding(conn)}
 	if req.GetCheckOnly() {
@@ -140,6 +189,61 @@ func (h *Handler) ResolveConnectionToken(ctx context.Context, req *coordinatorv1
 	return resp, nil
 }
 
+// inheritedConnectionBinding answers a check of the llm.connection of dag,
+// the DAG that req acts for, that harness.run attempts naming no connection
+// can take: the provider and the protocols of a model connection, from
+// which the worker checks the attempts' CLIs under its own
+// ai.require_connections (Spec 093 "Keys"). It admits none of the DAG's
+// other uses of the connection, and answers no token.
+func (h *Handler) inheritedConnectionBinding(ctx context.Context, dag *ir.DAG, req *coordinatorv1.ResolveConnectionTokenRequest) (*coordinatorv1.ResolveConnectionTokenResponse, error) {
+	if !req.GetCheckOnly() || !inheritsConnection(dag, req.GetConnection()) {
+		return nil, status.Error(codes.PermissionDenied, connectionAccessDenied)
+	}
+	owner, ok := h.connectionOwner(ctx, dag)
+	if !ok {
+		return nil, status.Errorf(codes.InvalidArgument, "connection %q: the DAG's workspace labels name no single valid workspace", req.GetConnection())
+	}
+	conn, err := h.connectionStore.Get(ctx, connection.Key{Workspace: owner, Name: req.GetConnection()})
+	if err != nil {
+		return nil, connectionRPCError(fmt.Errorf("connection %q: %w", req.GetConnection(), err), codes.Internal)
+	}
+	binding := &coordinatorv1.ConnectionBinding{Provider: string(conn.Provider)}
+	if conn.Provider.HoldsModelKey() {
+		if err := conn.AdmitOnWorker(); err != nil {
+			return nil, connectionRPCError(err, codes.InvalidArgument)
+		}
+		binding.ModelProtocols = modelProtocols(conn)
+	}
+	return &coordinatorv1.ResolveConnectionTokenResponse{Binding: binding}, nil
+}
+
+// connectionOwner returns the owner of the connections of a run of dag in
+// the project ctx addresses: the project while projects are on, and
+// otherwise the DAG's workspace, secretpkg.GlobalWorkspace for a DAG without
+// the label. It reports false when the run has no owner, as for a DAG whose
+// workspace labels name no single valid workspace.
+func (h *Handler) connectionOwner(ctx context.Context, dag *ir.DAG) (string, bool) {
+	if h.projectsEnabled {
+		name := h.stores(ctx).Name
+		if scopeOf(ctx) == (dispatch.ProjectScope{}) {
+			name = project.DefaultName
+		}
+		return name, name != ""
+	}
+	ws, state := workspace.WorkspaceLabelFromLabels(dag.Labels)
+	return secretpkg.NormalizeWorkspace(ws), state != workspace.WorkspaceLabelInvalid
+}
+
+// admitConnection admits ref among the connections of owner, as
+// connectionOwner returns it.
+func (h *Handler) admitConnection(ctx context.Context, owner string, ref ir.ConnectionRef) error {
+	err := connection.Admit(ctx, h.connectionStore, owner, ref.Name, spec.RefConsumers(ref.Consumers), ref.Servers, ref.Origins)
+	if h.projectsEnabled && errors.Is(err, connection.ErrNotFound) {
+		return fmt.Errorf("%w: %q in project %q", connection.ErrNotFound, ref.Name, owner)
+	}
+	return err
+}
+
 // connectionAccount returns the account that conn acts as. A token state
 // that cannot be read leaves it empty, since the account is only shown.
 func (h *Handler) connectionAccount(ctx context.Context, conn *connection.Connection) string {
@@ -151,54 +255,92 @@ func (h *Handler) connectionAccount(ctx context.Context, conn *connection.Connec
 	return state.Account
 }
 
-// connectionLeaseError returns the error of a request whose lease check
-// failed. A coordinator that cannot check leases fails as Internal, since
-// FailedPrecondition tells the worker that the connection needs
-// reconnecting. A child the run reaches only by a reference is denied with
-// the reason.
-func (h *Handler) connectionLeaseError(ctx context.Context, req *coordinatorv1.ResolveConnectionTokenRequest, err error) error {
-	switch status.Code(err) { //nolint:exhaustive // Only codes that would mislead the worker are rewritten.
-	case codes.FailedPrecondition:
-		return status.Error(codes.Internal, status.Convert(err).Message())
-	case codes.PermissionDenied:
-		if req.GetDagName() == "" {
-			return err
-		}
-		if _, rootErr := h.leaseDAG(ctx, req.GetWorkerId(), req.GetAttemptKey(), req.GetAttemptId(), "", connectionAccessDenied); rootErr != nil {
-			return err
-		}
-		return status.Errorf(codes.PermissionDenied,
+// connectionDAG returns the DAG that req acts for, of an attempt whose lease
+// the calling worker holds and that was dispatched to it, with ctx
+// addressing the attempt's project. A coordinator that cannot check leases
+// fails as Internal, since FailedPrecondition tells the worker that the
+// connection needs reconnecting. A child the run reaches only by a
+// reference is denied with the reason.
+func (h *Handler) connectionDAG(ctx context.Context, req *coordinatorv1.ResolveConnectionTokenRequest) (context.Context, *ir.DAG, error) {
+	// Such a call is refused whatever the lease holds, so it is refused
+	// before the lease is read and tells nothing about the attempt.
+	if req.GetClaimToken() == "" && h.callerCertificate(ctx) == nil {
+		return ctx, nil, status.Errorf(codes.PermissionDenied,
+			"connection %q: %s: a worker on the peer token must send the attempt's claim token; upgrade the worker", req.GetConnection(), connectionAccessDenied)
+	}
+	lease, err := h.heldLease(ctx, req.GetWorkerId(), req.GetAttemptKey(), req.GetAttemptId(), connectionAccessDenied)
+	if err != nil {
+		return ctx, nil, notReconnect(err)
+	}
+	if !h.dispatchedToCaller(ctx, lease, req.GetClaimToken()) {
+		return ctx, nil, status.Error(codes.PermissionDenied, connectionAccessDenied)
+	}
+	// The request names no project: the attempt's lease tells it.
+	ctx, err = h.inProject(ctx, lease.Project)
+	if err != nil {
+		return ctx, nil, notReconnect(err)
+	}
+	attempt, err := h.authorizedAttempt(ctx, lease, connectionAccessDenied)
+	if err != nil {
+		return ctx, nil, notReconnect(err)
+	}
+	dag, err := h.authorizedDAG(ctx, attempt, req.GetDagName(), connectionAccessDenied)
+	if status.Code(err) == codes.PermissionDenied {
+		return ctx, nil, status.Errorf(codes.PermissionDenied,
 			"connection %q: %s: DAG %q is not a child the run names as written, and a child named by a reference cannot use connections on the worker that runs its parent; name the child as written or give it a worker_selector",
 			req.GetConnection(), connectionAccessDenied, req.GetDagName())
+	}
+	if err != nil {
+		return ctx, nil, notReconnect(err)
+	}
+	return ctx, dag, nil
+}
+
+// notReconnect turns FailedPrecondition, which tells a worker that the
+// connection needs reconnecting, into Internal.
+func notReconnect(err error) error {
+	if status.Code(err) == codes.FailedPrecondition {
+		return status.Error(codes.Internal, status.Convert(err).Message())
 	}
 	return err
 }
 
-// declaresConnections reports whether the definition of task, or one of
-// its local DAGs, declares connections. The load runs no eval, so it has no
-// side effect. A definition that fails to load declares none here;
-// preparing its attempt reports the failure.
-func declaresConnections(ctx context.Context, task *coordinatorv1.Task) bool {
-	// Every field that declares a connection is named connection, so a
-	// definition without the word declares none and is not loaded. A
-	// double-quoted YAML key can spell the word with escapes, which need a
-	// backslash.
-	if !mayDeclareConnections(task.Definition) && !mayDeclareConnections(task.BaseConfig) {
-		return false
+// dispatchedToCaller reports whether the call comes from the worker that
+// lease's attempt was dispatched to: one that sends the claim token issued
+// with the attempt, or that carries the worker certificate that accepted
+// it. Every worker on the peer token shares that credential, so such a
+// worker proves the dispatch only by the claim token.
+func (h *Handler) dispatchedToCaller(ctx context.Context, lease *dispatch.DAGRunLease, claimToken string) bool {
+	if lease.ClaimToken != "" && subtle.ConstantTimeCompare([]byte(lease.ClaimToken), []byte(claimToken)) == 1 {
+		return true
 	}
-	loadOpts := []spec.LoadOption{spec.WithName(task.Target), spec.WithoutEval()}
-	if task.BaseConfig != "" {
-		loadOpts = append(loadOpts, spec.WithBaseConfigContent([]byte(task.BaseConfig)))
-	}
-	dag, err := spec.LoadYAML(ctx, []byte(task.Definition), loadOpts...)
-	if err != nil {
-		return false
-	}
-	return dag.DeclaresConnections()
+	cert := h.callerCertificate(ctx)
+	return cert != nil && lease.CertificateID != "" && lease.CertificateID == cert.Subject.CommonName
 }
 
-func mayDeclareConnections(yaml string) bool {
-	return strings.Contains(yaml, connectionField) || strings.Contains(yaml, `\`)
+// workerConnectionConsumers returns the connection consumers a worker runs:
+// those it reports, or, for a worker that reports only that it asks for
+// tokens, those that workers ran before they reported them. Such a worker
+// sends no claim token, so it proves its attempts only with a worker
+// certificate, and on the peer token runs none.
+func (h *Handler) workerConnectionConsumers(ctx context.Context, reported []string, tokens bool) []string {
+	switch {
+	case len(reported) > 0:
+		return reported
+	case tokens && h.callerCertificate(ctx) != nil:
+		return legacyConnectionConsumers
+	}
+	return nil
+}
+
+// withLegacyConsumers returns record with the consumers of an older worker
+// when a coordinator that predates connection consumers wrote only the flag
+// for a worker with a certificate.
+func withLegacyConsumers(record dispatch.WorkerHeartbeatRecord) dispatch.WorkerHeartbeatRecord {
+	if len(record.ConnectionConsumers) == 0 && record.ConnectionTokens && record.CertificateID != "" {
+		record.ConnectionConsumers = legacyConnectionConsumers
+	}
+	return record
 }
 
 // declaredConnection returns the connection named name that dag declares.
@@ -209,6 +351,34 @@ func declaredConnection(dag *ir.DAG, name string) (ir.ConnectionRef, bool) {
 		}
 	}
 	return ir.ConnectionRef{}, false
+}
+
+// gatewayConnection returns the connection named name that dag declares
+// only in mcp_servers.
+func gatewayConnection(dag *ir.DAG, name string) (ir.ConnectionRef, bool) {
+	for _, ref := range dag.MCPConnections {
+		if ref.Name == name {
+			return ref, true
+		}
+	}
+	return ir.ConnectionRef{}, false
+}
+
+// inheritsConnection reports whether harness.run attempts of dag that name no
+// connection can take the connection named name as llm.connection.
+func inheritsConnection(dag *ir.DAG, name string) bool {
+	return slices.ContainsFunc(dag.InheritedConnections, func(ref ir.ConnectionRef) bool { return ref.Name == name })
+}
+
+// gatewayBinding returns the binding that a check of a connection named only
+// in mcp_servers answers: its provider, its grant, and the host of its
+// resource, since the path and query of the resource can hold a secret.
+func gatewayBinding(conn *connection.Connection) *coordinatorv1.ConnectionBinding {
+	binding := &coordinatorv1.ConnectionBinding{Provider: string(conn.Provider), Grant: string(conn.Grant)}
+	if u, err := url.Parse(conn.Resource); err == nil && u.Host != "" {
+		binding.BoundHosts = []string{u.Host}
+	}
+	return binding
 }
 
 func connectionBinding(conn *connection.Connection) *coordinatorv1.ConnectionBinding {
@@ -222,6 +392,20 @@ func connectionBinding(conn *connection.Connection) *coordinatorv1.ConnectionBin
 		binding.Services = append(binding.Services, &coordinatorv1.ConnectionService{Name: svc.Name, Access: string(svc.Access)})
 	}
 	return binding
+}
+
+// modelProtocols returns the names of the protocols that the model
+// connection conn serves, sorted.
+func modelProtocols(conn *connection.Connection) []string {
+	if conn.Model == nil {
+		return nil
+	}
+	protocols := make([]string, 0, len(conn.Model.Protocols))
+	for protocol := range conn.Model.Protocols {
+		protocols = append(protocols, string(protocol))
+	}
+	slices.Sort(protocols)
+	return protocols
 }
 
 // expiresInSeconds rounds up, and answers 1 for a token already past its

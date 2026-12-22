@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package frontend
@@ -6,6 +6,7 @@ package frontend
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -35,6 +36,8 @@ import (
 	persisfile "github.com/dagucloud/dagu/v2/internal/persis/file"
 	fileeventstore "github.com/dagucloud/dagu/v2/internal/persis/file/eventstore"
 	filemonitor "github.com/dagucloud/dagu/v2/internal/persis/file/monitor"
+	"github.com/dagucloud/dagu/v2/internal/remotenode"
+	"github.com/dagucloud/dagu/v2/internal/runtime"
 	authservice "github.com/dagucloud/dagu/v2/internal/service/auth"
 	"github.com/dagucloud/dagu/v2/internal/service/chatbridge"
 	apiv1 "github.com/dagucloud/dagu/v2/internal/service/frontend/api/v1"
@@ -151,7 +154,7 @@ func TestRegisterDedicatedSSEFetchersUsesEventStoreInvalidationForRunTopics(t *t
 				}, nil
 			})
 
-			handler := sse.NewMultiplexHandler(mux, nil)
+			handler := sse.NewMultiplexHandler(mux, nil, nil)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
@@ -173,7 +176,7 @@ func TestRegisterDedicatedSSEFetchersUsesEventStoreInvalidationForRunTopics(t *t
 				return fetches.Load() > 1
 			}, 1200*time.Millisecond, 20*time.Millisecond)
 
-			mux.WakeTopic(tt.topicType, tt.identifier)
+			mux.WakeTopic("", tt.topicType, tt.identifier)
 			require.Eventually(t, func() bool {
 				return fetches.Load() == 2
 			}, time.Second, 10*time.Millisecond)
@@ -223,11 +226,11 @@ func TestServiceDAGsStreamSendsOnlyChanges(t *testing.T) {
 			"/api/v1/events/stream?topic="+url.QueryEscape("servicedags:"),
 			nil,
 		).WithContext(ctx)
-		sse.NewMultiplexHandler(mux, nil).HandleStream(stream, req)
+		sse.NewMultiplexHandler(mux, nil, nil).HandleStream(stream, req)
 	}()
 
 	require.Eventually(t, func() bool { return stream.count("steady-list") == 1 }, time.Second, 10*time.Millisecond)
-	mux.WakeTopic(sse.TopicTypeServiceDAGs, "")
+	mux.WakeTopic("", sse.TopicTypeServiceDAGs, "")
 	require.Eventually(t, func() bool { return fetches.Load() == 2 }, 3*time.Second, 10*time.Millisecond)
 	require.Never(t, func() bool { return stream.count("steady-list") > 1 }, 200*time.Millisecond, 20*time.Millisecond)
 
@@ -255,10 +258,68 @@ func (s *lockedStream) Write(data []byte) (int, error) {
 	return s.body.Write(data)
 }
 
+func (s *lockedStream) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.body.String()
+}
+
 func (s *lockedStream) count(text string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return strings.Count(s.body.String(), text)
+}
+
+// topicEvent is how a stream's data event for topic begins. A refusal of
+// the topic names it too, but carries no payload.
+func topicEvent(topic string) string {
+	return `{"topic":"` + topic + `","payload":`
+}
+
+// firstTopicEvent subscribes to topic on srv's stream and returns what the
+// stream wrote once it either sent the topic's first event or refused the
+// topic.
+func firstTopicEvent(t *testing.T, srv *Server, topic string) string {
+	t.Helper()
+	mux := sse.NewMultiplexer(sse.StreamConfig{HeartbeatInterval: time.Hour}, nil)
+	t.Cleanup(mux.Shutdown)
+	srv.registerDedicatedSSEFetchers(mux)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	stream := &lockedStream{header: http.Header{}}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(
+			http.MethodGet,
+			"/api/v1/events/stream?topic="+url.QueryEscape(topic),
+			nil,
+		).WithContext(ctx)
+		sse.NewMultiplexHandler(mux, nil, nil).HandleStream(stream, req)
+	}()
+	defer func() {
+		cancel()
+		<-done
+	}()
+
+	require.Eventually(t, func() bool {
+		return stream.count(topicEvent(topic)) > 0 || stream.count(`"code":"unsupported_topic"`) > 0
+	}, streamWaitTimeout(t), 10*time.Millisecond, "the stream neither sent nor refused %s", topic)
+	return stream.String()
+}
+
+// streamWaitTimeout bounds a wait for a stream's first event: 30 seconds,
+// shortened when needed to stay inside the test deadline. It only bounds a
+// stall; the event normally arrives at once.
+func streamWaitTimeout(t *testing.T) time.Duration {
+	t.Helper()
+	timeout := 30 * time.Second
+	if deadline, ok := t.Deadline(); ok {
+		if remaining := time.Until(deadline) - 15*time.Second; remaining > 0 && remaining < timeout {
+			return remaining
+		}
+	}
+	return timeout
 }
 
 func TestRegisterDedicatedSSEFetchersKeepsDAGsListPollingWithoutAppStream(t *testing.T) {
@@ -281,7 +342,7 @@ func TestRegisterDedicatedSSEFetchersKeepsDAGsListPollingWithoutAppStream(t *tes
 		}, nil
 	})
 
-	handler := sse.NewMultiplexHandler(mux, nil)
+	handler := sse.NewMultiplexHandler(mux, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -336,7 +397,7 @@ func TestSSERejectsInvalidDAGRunsTopic(t *testing.T) {
 		nil,
 	).WithContext(ctx)
 	recorder := httptest.NewRecorder()
-	sse.NewMultiplexHandler(mux, nil).HandleStream(recorder, req)
+	sse.NewMultiplexHandler(mux, nil, nil).HandleStream(recorder, req)
 
 	assert.Zero(t, fetches.Load())
 	assert.Contains(t, recorder.Body.String(), `"code":"invalid_topic"`)
@@ -382,7 +443,7 @@ func TestDAGFileChangeWakesDAGsListSSETopic(t *testing.T) {
 		}, nil
 	})
 
-	handler := sse.NewMultiplexHandler(srv.sseMultiplexer, nil)
+	handler := sse.NewMultiplexHandler(srv.sseMultiplexer, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -465,7 +526,7 @@ func TestSchedulerStateWake(t *testing.T) {
 		}, nil
 	})
 
-	handler := sse.NewMultiplexHandler(srv.sseMultiplexer, nil)
+	handler := sse.NewMultiplexHandler(srv.sseMultiplexer, nil, nil)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -514,6 +575,55 @@ func TestSchedulerStateWake(t *testing.T) {
 	}, time.Second, 10*time.Millisecond)
 }
 
+// A remote node streams DAG details as its stored credential, so the caller's
+// role decides whether their env values are masked.
+func TestSetupSSERouteRedactsRemoteDAGEnv(t *testing.T) {
+	t.Parallel()
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "id: 1\nevent: message\ndata: {\"topic\":\"dag:demo\",\"payload\":{\"dag\":{\"env\":[\"TOKEN=secret\"]}}}\n\n")
+	}))
+	t.Cleanup(remote.Close)
+	for _, test := range []struct {
+		role authmodel.Role
+		want string
+	}{
+		{role: authmodel.RoleViewer, want: "TOKEN=" + config.MaskedValue},
+		{role: authmodel.RoleDeveloper, want: "TOKEN=secret"},
+	} {
+		t.Run(string(test.role), func(t *testing.T) {
+			t.Parallel()
+			cfg := &config.Config{}
+			cfg.Server.Auth.Mode = config.AuthModeBuiltin
+			authService := authservice.New(nil, authservice.Config{})
+			srv := &Server{
+				config:             cfg,
+				apiV1:              apiv1.New(nil, nil, nil, nil, runtime.Manager{}, cfg, nil, nil, nil, nil, apiv1.WithAuthService(authService)),
+				authService:        authService,
+				remoteNodeResolver: remotenode.NewResolver([]config.RemoteNode{{Name: "edge", APIBaseURL: remote.URL}}, nil),
+				socketUser: func(context.Context, string) (*authmodel.User, string, error) {
+					return &authmodel.User{ID: "u1", Role: test.role, WorkspaceAccess: authmodel.AllWorkspaceAccess()}, "generation", nil
+				},
+			}
+			router := chi.NewMux()
+			srv.setupSSERoute(testContext(t), router, "/api/v1")
+			t.Cleanup(func() {
+				if srv.appStream != nil {
+					srv.appStream.Shutdown()
+				}
+				srv.sseMultiplexer.Shutdown()
+			})
+			request := httptest.NewRequest(http.MethodGet, "/api/v1/events/stream?remoteNode=edge&topic=dag:demo", nil)
+			request = request.WithContext(context.WithValue(request.Context(), http.LocalAddrContextKey, &net.UnixAddr{Name: "dagu.sock", Net: "unix"}))
+			recorder := httptest.NewRecorder()
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusOK, recorder.Code)
+			assert.Contains(t, recorder.Body.String(), test.want)
+		})
+	}
+}
+
 func TestSetupSSERouteDoesNotExposeAppStreamEndpoint(t *testing.T) {
 	t.Parallel()
 
@@ -553,6 +663,8 @@ func TestCacheControlForAssetCachesCurrentVersionedMainBundle(t *testing.T) {
 }
 
 func TestAssetRouteCachesCurrentVersionedMainBundle(t *testing.T) {
+	t.Parallel()
+
 	router := chi.NewMux()
 	srv := &Server{}
 	srv.setupAssetRoutesWithFS(router, "", fstest.MapFS{
@@ -568,6 +680,8 @@ func TestAssetRouteCachesCurrentVersionedMainBundle(t *testing.T) {
 }
 
 func TestAssetRouteServesSchemas(t *testing.T) {
+	t.Parallel()
+
 	router := chi.NewMux()
 	srv := &Server{}
 	srv.setupAssetRoutesWithFS(router, "", fstest.MapFS{})
@@ -696,6 +810,8 @@ func TestServerAuthRoutesUseEvaluatedBasePathAndKeepProxyHeadersScoped(t *testin
 }
 
 func TestServerIPAccessProtectsAllRoutes(t *testing.T) {
+	t.Parallel()
+
 	cfg := newServeConfig()
 	cfg.Server.IPAccess = config.IPAccessConfig{AllowedIPs: []string{"192.0.2.10"}}
 	baseURL, client := startServeTestServer(t, cfg, func(srv *Server) {
@@ -716,6 +832,8 @@ func TestServerIPAccessProtectsAllRoutes(t *testing.T) {
 // A DNS-rebinding page reaches the server under the attacker's domain. Without
 // authentication, the host check must reject it before any route runs.
 func TestServerRejectsRebindingHostWithoutAuth(t *testing.T) {
+	t.Parallel()
+
 	baseURL, client := startServeTestServer(t, newServeConfig(), nil)
 
 	req, err := http.NewRequest(http.MethodGet, baseURL+"/api/v1/health", nil)
@@ -725,6 +843,15 @@ func TestServerRejectsRebindingHostWithoutAuth(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, http.StatusBadRequest, resp.StatusCode)
 	require.NoError(t, resp.Body.Close())
+}
+
+// parseSharedSpec has srv parse the OpenAPI spec that every Serve of the
+// test process shares, so a test that times Serve's start times only its
+// own. The first parse takes seconds under the race detector on a busy
+// runner, and every concurrent Serve waits for it.
+func parseSharedSpec(t *testing.T, srv *Server) {
+	t.Helper()
+	require.NoError(t, srv.apiV1.ConfigureRoutes(t.Context(), chi.NewRouter(), httpWriteTimeout))
 }
 
 // startServeTestServer serves cfg on an IPv4 loopback listener until the test
@@ -741,6 +868,7 @@ func startServeTestServer(t *testing.T, cfg *config.Config, configure func(*Serv
 	if configure != nil {
 		configure(srv)
 	}
+	parseSharedSpec(t, srv)
 	serveDone := make(chan error, 1)
 	go func() {
 		serveDone <- srv.Serve(ctx)
@@ -806,6 +934,7 @@ func serveError(t *testing.T, cfg *config.Config, opts ...ServerOption) error {
 	ctx := testContext(t)
 	srv, err := NewServer(ServerConfig{Context: ctx, Config: cfg}, opts...)
 	require.NoError(t, err)
+	parseSharedSpec(t, srv)
 	done := make(chan error, 1)
 	go func() {
 		done <- srv.Serve(ctx)
@@ -820,6 +949,8 @@ func serveError(t *testing.T, cfg *config.Config, opts ...ServerOption) error {
 }
 
 func TestServeListenFailure(t *testing.T) {
+	t.Parallel()
+
 	t.Run("PortInUse", func(t *testing.T) {
 		held, err := net.Listen("tcp", "127.0.0.1:0")
 		require.NoError(t, err)
@@ -893,6 +1024,8 @@ func newNotificationStores(t *testing.T, newLease func() chatbridge.Lease) Store
 // Start-all disables the server's monitors because its scheduler runs the
 // same ones; a monitor exists exactly when Serve requests its lease.
 func TestServeWithoutNotificationMonitors(t *testing.T) {
+	t.Parallel()
+
 	tests := []struct {
 		name       string
 		opts       []ServerOption
@@ -919,6 +1052,7 @@ func TestServeWithoutNotificationMonitors(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			srv, err := NewServer(ServerConfig{Context: ctx, Config: newServeConfig(), Stores: stores}, opts...)
 			require.NoError(t, err)
+			parseSharedSpec(t, srv)
 			serveDone := make(chan error, 1)
 			go func() {
 				serveDone <- srv.Serve(ctx)
@@ -958,7 +1092,7 @@ func TestLocalURL(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
-			assert.Equal(t, tt.want, localURL(tt.addr, tt.useTLS, tt.basePath))
+			assert.Equal(t, tt.want, LocalURL(tt.addr, tt.useTLS, tt.basePath))
 		})
 	}
 }
@@ -1039,6 +1173,8 @@ func TestEvaluateConfiguredBasePathKeepsRedirectsLocal(t *testing.T) {
 }
 
 func TestEvaluateConfiguredBasePathRejectsURLSyntax(t *testing.T) {
+	t.Parallel()
+
 	for _, basePath := range []string{"/dagu?next=//evil.example", "/dagu#fragment", `/\\evil.example`} {
 		t.Run(basePath, func(t *testing.T) {
 			_, err := evaluateConfiguredBasePath(testContext(t), basePath)
@@ -1242,25 +1378,21 @@ func TestRunShutdownSequence_WithoutHTTPStillShutsDownTerminalAndAudit(t *testin
 func TestRunChangesTopicNeedsTheEventService(t *testing.T) {
 	t.Parallel()
 	stream := func(srv *Server) string {
-		mux := sse.NewMultiplexer(sse.StreamConfig{HeartbeatInterval: time.Hour}, nil)
-		t.Cleanup(mux.Shutdown)
-		srv.registerDedicatedSSEFetchers(mux)
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		defer cancel()
-		req := httptest.NewRequest(
-			http.MethodGet,
-			"/api/v1/events/stream?topic="+url.QueryEscape("dagrunchanges:all"),
-			nil,
-		).WithContext(ctx)
-		recorder := httptest.NewRecorder()
-		sse.NewMultiplexHandler(mux, nil).HandleStream(recorder, req)
-		return recorder.Body.String()
+		return firstTopicEvent(t, srv, "dagrunchanges:all")
 	}
 
 	assert.Contains(t, stream(&Server{apiV1: &apiv1.API{}}), `"code":"unsupported_topic"`)
 	body := stream(&Server{apiV1: &apiv1.API{}, eventService: eventstore.New(nil)})
 	assert.NotContains(t, body, "unsupported_topic")
-	assert.Contains(t, body, `"topic":"dagrunchanges:all"`)
+	assert.Contains(t, body, topicEvent("dagrunchanges:all"))
+}
+
+// The run events alone fill the notices of runs, so a server without them
+// refuses the topic.
+func TestRunNoticesTopicNeedsTheEventService(t *testing.T) {
+	t.Parallel()
+	body := firstTopicEvent(t, &Server{apiV1: &apiv1.API{}}, "dagrunnotices:all")
+	assert.Contains(t, body, `"code":"unsupported_topic"`)
 }
 
 // While connections are off, the connection attention topic is refused as a
@@ -1268,31 +1400,67 @@ func TestRunChangesTopicNeedsTheEventService(t *testing.T) {
 func TestConnectionAttentionTopicNeedsConnections(t *testing.T) {
 	t.Parallel()
 	stream := func(connectionsOn bool, topic string) string {
-		mux := sse.NewMultiplexer(sse.StreamConfig{HeartbeatInterval: time.Hour}, nil)
-		t.Cleanup(mux.Shutdown)
-		srv := &Server{
+		return firstTopicEvent(t, &Server{
 			config:       &config.Config{ConnectionsEnabled: connectionsOn},
 			apiV1:        &apiv1.API{},
 			eventService: eventstore.New(nil),
-		}
-		srv.registerDedicatedSSEFetchers(mux)
-		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
-		defer cancel()
-		req := httptest.NewRequest(
-			http.MethodGet,
-			"/api/v1/events/stream?topic="+url.QueryEscape(topic),
-			nil,
-		).WithContext(ctx)
-		recorder := httptest.NewRecorder()
-		sse.NewMultiplexHandler(mux, nil).HandleStream(recorder, req)
-		return recorder.Body.String()
+		}, topic)
 	}
 
 	assert.Contains(t, stream(false, "nosuchtopic:all"), `"code":"unsupported_topic"`)
 	assert.Contains(t, stream(false, "connectionattention:all"), `"code":"unsupported_topic"`)
 	body := stream(true, "connectionattention:all")
 	assert.NotContains(t, body, "unsupported_topic")
-	assert.Contains(t, body, `"topic":"connectionattention:all"`)
+	assert.Contains(t, body, topicEvent("connectionattention:all"))
+}
+
+// A change that the server's connection store reports wakes the attention
+// topic once the SSE route is set up, so the topic reads the count again.
+func TestConnectionChangeWakesAttentionTopic(t *testing.T) {
+	t.Parallel()
+	rootDir := t.TempDir()
+	srv := &Server{
+		config: &config.Config{
+			Paths: config.PathsConfig{
+				DAGsDir:         filepath.Join(rootDir, "dags"),
+				SuspendFlagsDir: filepath.Join(rootDir, "flags"),
+				DAGRunsDir:      filepath.Join(rootDir, "dag-runs"),
+				QueueDir:        filepath.Join(rootDir, "queue"),
+			},
+			ConnectionsEnabled: true,
+		},
+		apiV1:         &apiv1.API{},
+		eventService:  eventstore.New(nil),
+		connectEvents: &ConnectEvents{},
+	}
+	srv.setupSSERoute(testContext(t), chi.NewMux(), "/api/v1")
+	t.Cleanup(func() {
+		if srv.appStream != nil {
+			srv.appStream.Shutdown()
+		}
+		srv.sseMultiplexer.Shutdown()
+	})
+	srv.sseMultiplexer.SetMinInterval(sse.TopicTypeConnectionAttention, 0)
+	var fetches atomic.Int64
+	srv.sseMultiplexer.RegisterFetcher(sse.TopicTypeConnectionAttention, func(context.Context, string) (any, error) {
+		return map[string]any{"fetches": fetches.Add(1)}, nil
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/events/stream?topic="+url.QueryEscape("connectionattention:all"), nil)
+		sse.NewMultiplexHandler(srv.sseMultiplexer, nil, nil).HandleStream(httptest.NewRecorder(), req.WithContext(ctx))
+	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+	})
+	require.Eventually(t, func() bool { return fetches.Load() == 1 }, time.Second, 10*time.Millisecond)
+
+	srv.connectEvents.Changed()
+	require.Eventually(t, func() bool { return fetches.Load() == 2 }, 3*time.Second, 10*time.Millisecond)
 }
 
 // A reset of the stream of app events tells of files, not of runs: the change
@@ -1312,6 +1480,6 @@ func TestAppStreamResetKeepsRunChanges(t *testing.T) {
 	srv.apiV1.DAGRunsChanged([]*eventstore.DAGRunStatusSnapshot{{Name: "d", DAGFile: "d"}})
 	require.Equal(t, 1, changes())
 
-	srv.wakeMultiplexedTopicsForAppEvent(sse.AppEvent{Type: sse.AppEventTypeReset})
+	srv.wakeMultiplexedTopicsForAppEvent("", sse.AppEvent{Type: sse.AppEventTypeReset})
 	assert.Equal(t, 1, changes())
 }

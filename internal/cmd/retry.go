@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/dagucloud/dagu/v2/internal/cmn/runenv"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
@@ -154,7 +153,7 @@ func runRetry(ctx *Context, args []string) error {
 	}
 
 	ref := ir.NewDAGRunRef(name, dagRunID)
-	queueDispatchRetry := queueDispatchRetryRequested()
+	queueDispatchRetry := ctx.launch.queueDispatchRetry
 	attempt, err := findRetryAttempt(ctx, ctx.Persistence.DAGRunRepository, ref, rootRun)
 	if queueDispatchRetry {
 		err = normalizeQueueDispatchRetryLookupError(err)
@@ -222,7 +221,7 @@ func runRetry(ctx *Context, args []string) error {
 	// The queue dispatches a run it holds, and a worker or a parent run retries
 	// what it was given.
 	if !queueDispatchRetry && workerID == "local" && rootRun.Zero() {
-		if err := ctx.DAGRunMgr.CheckServiceRun(ctx, serviceDefinition(ctx, dag), dagRunID); err != nil {
+		if err := ctx.DAGRunMgr.CheckNewRun(ctx, runDefinition(ctx, dag), dagRunID); err != nil {
 			return err
 		}
 	}
@@ -452,23 +451,17 @@ func storedDAGHasNonDefaultWorkingDir(dag *ir.DAG) bool {
 	return filepath.Clean(dag.WorkingDir) != filepath.Clean(filepath.Dir(dag.Location))
 }
 
-// serviceDefinition returns what decides whether the DAG of a run snapshot is a
-// service: its current definition, which the scheduler follows, or the snapshot
-// once the definition is gone.
-func serviceDefinition(ctx *Context, snapshot *ir.DAG) *ir.DAG {
-	current, err := spec.Load(ctx, snapshot.Name, append(ctx.projectLoadOptions(),
-		spec.OnlyMetadata(),
-		spec.WithoutEval(),
-		spec.SkipSchemaValidation(),
-	)...)
+// runDefinition returns what decides whether a new run that follows a run may
+// start, as a disabled DAG or a service: the current definition of the file
+// that run came from, which the scheduler follows, or snapshot, that run's
+// DAG, when the run records no file or the file cannot be read. A run of a
+// local DAG follows that DAG's own document of the file.
+func runDefinition(ctx *Context, snapshot *ir.DAG) *ir.DAG {
+	current, err := spec.LoadRunMetadata(ctx, snapshot, ctx.projectLoadOptions()...)
 	if err != nil {
 		return snapshot
 	}
 	return current
-}
-
-func queueDispatchRetryRequested() bool {
-	return os.Getenv(runenv.EnvKeyQueueDispatchRetry) != ""
 }
 
 func ensureQueueDispatchRetryTarget(
@@ -561,7 +554,7 @@ func newQueueDispatchNotQueuedError(status *ir.DAGRunStatus) *queue.DAGRunNotQue
 // Retries respect global queue capacity because the queue processor picks them up
 // when capacity is available.
 func enqueueRetry(ctx *Context, dag *ir.DAG, status *ir.DAGRunStatus, triggerActor string) error {
-	if err := ctx.checkProjectEnqueue(); err != nil {
+	if err := ctx.checkLibraryEnqueue(); err != nil {
 		return err
 	}
 	if _, err := queue.EnqueueRetry(ctx.Context, ctx.Persistence.DAGRunRepository, ctx.Persistence.QueueStore, dag, status, queue.EnqueueRetryOptions{
@@ -737,6 +730,11 @@ func withRetryAgent(ctx *Context, dag *ir.DAG, status *ir.DAGRunStatus, opts run
 	}
 	logger.Debug(ctx, "Executing dag-run retry")
 
+	// Intake records the log path of a queued or seeded run without creating
+	// its directory.
+	if err := os.MkdirAll(filepath.Dir(status.Log), 0o750); err != nil {
+		return fmt.Errorf("failed to create log directory: %w", err)
+	}
 	logFile, err := fileutil.OpenOrCreateFile(status.Log)
 	if err != nil {
 		return fmt.Errorf("failed to open log file: %w", err)
@@ -810,6 +808,7 @@ func withRetryAgent(ctx *Context, dag *ir.DAG, status *ir.DAGRunStatus, opts run
 			TriggerActor:             opts.triggerActor,
 			DefaultExecMode:          ctx.Config.DefaultExecMode,
 			ArtifactDir:              artifactDir,
+			SkillsDir:                ctx.projectSkillsDir(),
 			DAGRunLogDir:             ctx.projectPaths().LogDir,
 			DAGRunArtifactDir:        ctx.projectPaths().ArtifactDir,
 		}),

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { APIRequestContext } from '@playwright/test';
@@ -38,12 +38,7 @@ function headers(token: string): Record<string, string> {
   return { Authorization: `Bearer ${token}` };
 }
 
-test.describe('workspace continuous tab', () => {
-  test.skip(
-    ({ viewport }) => (viewport?.width ?? 0) < 1024,
-    'the dock shows every tab inline from 1024px'
-  );
-
+test.describe('workspace continuous tab', { tag: '@desktop' }, () => {
   const created: string[] = [];
   const started: Array<{ dagName: string; runId: string }> = [];
 

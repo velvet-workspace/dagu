@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Package mcpclient sets up Dagu's MCP clients that use a connection. Each
@@ -320,17 +320,52 @@ func providerMessage(resp *http.Response) string {
 	return http.StatusText(resp.StatusCode)
 }
 
+// Answer returns a person's answer to an MCP server's confirmation
+// request.
+type Answer func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error)
+
 // NewClient returns Dagu's MCP client for a session that uses a connection.
 // It advertises form elicitation, as Spec 107 requires of such a client,
-// and declines every request at once: only a person accepts one. onElicit,
-// when set, receives each request before it is declined.
-func NewClient(onElicit func(*sdk.ElicitRequest)) *sdk.Client {
-	return sdk.NewClient(&sdk.Implementation{Name: "dagu", Version: config.Version}, &sdk.ClientOptions{
-		ElicitationHandler: func(_ context.Context, req *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
-			if onElicit != nil {
-				onElicit(req)
-			}
+// and passes each confirmation request to answer. A nil answer declines
+// every request at once: only a person accepts one.
+func NewClient(answer Answer) *sdk.Client {
+	if answer == nil {
+		answer = decline
+	}
+	client := sdk.NewClient(&sdk.Implementation{Name: "dagu", Version: config.Version}, &sdk.ClientOptions{
+		ElicitationHandler: answer,
+	})
+	client.AddReceivingMiddleware(requireFormParams)
+	return client
+}
+
+// NewGatewayClient returns a client of the MCP gateway. It declines each
+// confirmation request at once, calling asked, and returns a result that
+// asks for input as the server sent it, never sending the call again.
+func NewGatewayClient(asked func()) *sdk.Client {
+	client := sdk.NewClient(&sdk.Implementation{Name: "dagu", Version: config.Version}, &sdk.ClientOptions{
+		ElicitationHandler: func(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+			asked()
 			return &sdk.ElicitResult{Action: "decline"}, nil
 		},
+		MultiRoundTrip: &sdk.MultiRoundTripOptions{Disabled: true},
 	})
+	client.AddReceivingMiddleware(requireFormParams)
+	return client
+}
+
+// requireFormParams refuses a confirmation request without params, which
+// go-sdk accepts and then reads through a nil pointer.
+func requireFormParams(next sdk.MethodHandler) sdk.MethodHandler {
+	return func(ctx context.Context, method string, req sdk.Request) (sdk.Result, error) {
+		if r, ok := req.(*sdk.ElicitRequest); ok && r.Params == nil {
+			return nil, &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: "missing params"}
+		}
+		return next(ctx, method, req)
+	}
+}
+
+// decline is the Answer that declines a confirmation request.
+func decline(context.Context, *sdk.ElicitRequest) (*sdk.ElicitResult, error) {
+	return &sdk.ElicitResult{Action: "decline"}, nil
 }

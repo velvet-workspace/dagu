@@ -14,8 +14,10 @@ with nodes through `dagu retry`, and a run started bound to a worker node
 through `dagu start-all` and a worker. Bound runs and steps with nodes on
 SSH nodes run on workers too, worker nodes match as SSH nodes do, and a
 run bound to a worker node runs on that worker, whether it is a child or
-was started bound to the node; Go integration tests cover these. Further
-sections are added as RFC 013 lands.
+was started bound to the node; Go integration tests cover these. With
+projects on, conformance covers a step of another project's DAG on a worker
+node, started through the API. Further sections are added as RFC 013
+lands.
 
 ## Scope
 
@@ -69,10 +71,9 @@ enqueued is refused, since the bound node decides where it runs.
 When a step with `nodes` starts, after its dependencies and preconditions,
 its selector is resolved and matched against the project's nodes: the nodes
 of its inventories and its worker nodes
-([Spec 088](088-node-inventory.md#worker-nodes)), alike. Worker nodes are
-nodes only for runs that can go to workers: runs of the default project,
-other than of a library DAG. Other runs match, and their node lists name,
-inventory nodes only.
+([Spec 088](088-node-inventory.md#worker-nodes)), alike. Every project
+shares the worker nodes ([Spec 088](088-node-inventory.md#projects)), so a
+run of any project, or of a library DAG, matches them.
 
 - Each part of a term that holds a reference must resolve to one label key
   or value, so a value from the run cannot add a term, negate one, or widen
@@ -87,10 +88,11 @@ Each enabled node gets its own child run, bound to that node:
 - On a `dag.run` step, the child runs the named DAG, which must declare
   `node: required`. The step fails before any child starts when it does not.
 - On a command step, the child runs that step alone, in a `node: required`
-  DAG with the parent DAG's settings. The step reads what it would read
+  DAG with the parent DAG's settings. The step may be a handler, from the
+  DAG or from the base config. The step reads what it would read
   without `nodes`: the parent run's params, its env, and the outputs of
   earlier steps.
-  `timeout_sec` and `retry_policy` apply
+  `timeout_sec`, `retry_policy`, and `fail_on` apply
   to each node's run of the step. `depends`, `preconditions`, `continue_on`,
   and `output` apply to the step with `nodes`.
 
@@ -166,8 +168,8 @@ or rescheduled run does. It never runs on the Dagu host or on another
 worker:
 
 - It goes to its worker whatever the default execution mode, through a
-  coordinator. Where `coordinator.enabled` is false
-  ([Spec 092](092-agent-workers.md)), the command or the request (503)
+  coordinator. Where `coordinator.enabled` is false, the command or the
+  request (503)
   fails it before any attempt exists, and the scheduler fails the queued
   run (`node "tokyo-gw" is a worker node: a run bound to a worker node
   reaches its worker through a coordinator, and none is configured`).
@@ -179,6 +181,16 @@ worker:
   run at once, with `worker node "tokyo-gw" is offline`, rather than
   waiting for it. A start, a retry, a restart, or a resume fails before any
   attempt exists, a request with 409, and a queued run fails.
+- A run already handed to the coordinator, which waits for its worker to
+  poll, does not wait for a worker that is gone. Once the worker has sent no
+  heartbeat, and the run's task has waited, for the coordinator's
+  `worker_wait_timeout` (the stale heartbeat threshold when that is 0), the
+  coordinator fails the run, with `worker node "tokyo-gw" is offline and did
+  not take the run within 2m0s`, or `worker node "tokyo-gw" was removed
+  before it took the run` when the worker was removed, and the run releases
+  its queue slot. A worker that polls under the same node ID before then
+  still takes the run, and a coordinator that has just started waits that
+  long before it judges any worker gone.
 - A name that no longer names the recorded worker node, because the worker
   was forgotten or an inventory node, which wins a name from a worker, took
   it, fails the run the same way (`node "tokyo-gw": the run was started
@@ -265,9 +277,12 @@ and a mistake fails the request:
 - a start of selected steps takes no list.
 
 A narrowed run is dispatched as any run is, and a run dispatched to a
-worker carries its list there. Worker nodes are nodes only for runs that
-can go to workers, so a run of another project or of a library DAG names
-no worker node (`node "tokyo-gw" is not a node of the project`).
+worker carries its list there. A run of any project may name a worker
+node, since every project shares them; it may not name another project's
+inventory node (`node "web1" is not a node of the project`). The scheduler
+does not yet send a queued run of a project other than the default one to
+a worker, so such a run bound to a worker node fails when it leaves the
+queue.
 
 The run keeps the list, spelled as the inventory spells the names, in its
 status. Queued runs, retries, edit-and-retry runs, and `dagu restart` keep
@@ -403,6 +418,11 @@ this version has no rows and no counts.
 - a DAG with a `workspace` label sets `node: required` or has a step with
   `nodes`, since inventories belong to the installation's one project until
   workspaces become projects.
+- a command step in a `foreach` body sets `nodes`, since each node's child
+  run finds its step by name among the DAG's steps and handlers; a `dag.run`
+  step there may set `nodes`;
+- a handler with `nodes` has the name of a step with `nodes`, such as a step
+  named `onSuccess` beside a `success` handler.
 
 `dagu start`, `dagu enqueue`, and the start and enqueue requests fail
 before any run exists when a node list names a name that is not a node of
@@ -423,8 +443,8 @@ A step with `nodes` fails before any node starts, with the error, when:
 
 - a reference in its selector resolves to anything but one label key or
   value;
-- its selector matches no nodes (`selector matched no nodes`), only disabled
-  nodes, or more than 1,000;
+- its selector matches no nodes (`selector matched no nodes: <selector>`),
+  only disabled nodes, or more than 1,000;
 - it is retried, and each of its recorded nodes has left the inventory or is
   disabled, with none that keeps a result;
 - the inventory cannot be read;
@@ -453,8 +473,9 @@ worker node whose worker is offline (`worker node "tokyo-gw" is offline`).
 
 ## Examples
 
-This DAG validates. Until a child run reaches its node, both of its node
-steps fail on each node before any command runs, as [Status](#status) says.
+`rollout` starts `deploy-one` once for each node that matches
+`web,env=prod`, one node at a time, and each child run is bound to its
+node. `clean` runs its command on each of those nodes.
 
 ```yaml
 steps:

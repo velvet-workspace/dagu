@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
@@ -43,6 +43,11 @@ vi.mock('@/hooks/api', () => ({
 }));
 vi.mock('@/lib/clipboard', () => ({ copyText: mocks.copyText }));
 const auth = vi.hoisted(() => ({ canWrite: true }));
+// These tests read no connections; useEditorConnections has its own suite.
+vi.mock('../useEditorConnections', async () => {
+  const { NO_CONNECTIONS } = await import('../connectionSchema');
+  return { useEditorConnections: () => NO_CONNECTIONS };
+});
 vi.mock('@/contexts/AuthContext', () => ({
   useCanWriteForWorkspace: () => auth.canWrite,
 }));
@@ -276,7 +281,9 @@ async function settle() {
     if (vi.isFakeTimers()) {
       await vi.advanceTimersByTimeAsync(40);
     } else {
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      await new Promise((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(resolve))
+      );
     }
   });
 }
@@ -299,6 +306,12 @@ async function renderWithHandle(props: Extra = {}) {
 }
 
 beforeEach(() => {
+  // jsdom runs animation frames every 16 ms, and a Save click waits for
+  // two of them. Here a frame runs on the next task.
+  vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) =>
+    setTimeout(() => cb(performance.now()), 0)
+  );
+  vi.stubGlobal('cancelAnimationFrame', clearTimeout);
   localStorage.clear();
   auth.canWrite = true;
   visual.props = null;
@@ -394,7 +407,10 @@ describe('DAGSpec host props', () => {
     });
     expect(drawer.panelId).toBeUndefined();
 
-    fireEvent.click(screen.getByRole('tab', { name: 'child' }));
+    fireEvent.keyDown(screen.getByRole('button', { name: /^DAG list:/ }), {
+      key: 'Enter',
+    });
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'child' }));
     await settle();
     expect(drawer.panelId).toBe('subdag-step');
   });
@@ -433,7 +449,10 @@ describe('a child workflow of the file', () => {
   it('edits its own document in place', async () => {
     await renderSpec({ localDags });
 
-    fireEvent.click(screen.getByRole('tab', { name: 'child' }));
+    fireEvent.keyDown(screen.getByRole('button', { name: /^DAG list:/ }), {
+      key: 'Enter',
+    });
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'child' }));
     await settle();
     expect(visual.props?.text).toBe(
       'name: child\nsteps:\n  - command: echo child\n'
@@ -455,13 +474,19 @@ describe('a child workflow of the file', () => {
     await renderSpec({ localDags });
     act(() => visual.props?.onWorkflowOpenChange?.(true));
 
-    fireEvent.click(screen.getByRole('tab', { name: 'child' }));
+    fireEvent.keyDown(screen.getByRole('button', { name: /^DAG list:/ }), {
+      key: 'Enter',
+    });
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'child' }));
     await settle();
     expect(visual.props?.initialWorkflowOpen).toBe(true);
 
     act(() => visual.props?.onWorkflowOpenChange?.(false));
-    // The first tab is the parent document.
-    fireEvent.click(screen.getAllByRole('tab')[0]!);
+    // The first item is the parent document.
+    fireEvent.keyDown(screen.getByRole('button', { name: /^DAG list:/ }), {
+      key: 'Enter',
+    });
+    fireEvent.click(screen.getByRole('menuitemradio', { name: /main$/ }));
     await settle();
     expect(visual.props?.initialWorkflowOpen).toBe(false);
   });
@@ -470,7 +495,10 @@ describe('a child workflow of the file', () => {
     const onSelectedStepNameChange = vi.fn();
     await renderSpec({ localDags, onSelectedStepNameChange });
 
-    fireEvent.click(screen.getByRole('tab', { name: 'child' }));
+    fireEvent.keyDown(screen.getByRole('button', { name: /^DAG list:/ }), {
+      key: 'Enter',
+    });
+    fireEvent.click(screen.getByRole('menuitemradio', { name: 'child' }));
 
     expect(onSelectedStepNameChange).toHaveBeenCalledWith(null);
   });

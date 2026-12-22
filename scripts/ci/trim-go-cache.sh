@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Copyright (C) 2026 Yota Hamada
+# Copyright The Dagu Authors
 # SPDX-License-Identifier: GPL-3.0-or-later
 #
 # Deletes the Go build cache entries this job did not use, so the cache it
@@ -10,7 +10,7 @@
 #   scripts/ci/trim-go-cache.sh
 #
 # Run it right before saving the cache. It relies on the mark setup-go-cache
-# leaves an hour before the job began.
+# leaves at the job start, after it dates the restored entries back.
 
 set -euo pipefail
 

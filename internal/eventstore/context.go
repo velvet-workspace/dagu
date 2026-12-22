@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package eventstore
@@ -27,6 +27,15 @@ func WithContext(ctx context.Context, service *Service, source Source) context.C
 		service: service,
 		source:  normalizeSource(source),
 	})
+}
+
+// WithoutService returns ctx recording no events, though an outer context
+// named a service.
+func WithoutService(ctx context.Context) context.Context {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return context.WithValue(ctx, contextKey{}, contextValue{})
 }
 
 func FromContext(ctx context.Context) (*Service, Source, bool) {

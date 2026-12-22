@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package anthropic
@@ -6,7 +6,10 @@ package anthropic
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -508,6 +511,31 @@ func TestStreamResponse_MergesUsage(t *testing.T) {
 	assert.Equal(t, llm.Usage{PromptTokens: 120, CompletionTokens: 40, TotalTokens: 160, CachedPromptTokens: 100, CacheWritePromptTokens: 8}, *usage)
 }
 
+func TestStreamResponse_PreservesStopReason(t *testing.T) {
+	t.Parallel()
+
+	stream := "data: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n" +
+		"data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":32}}\n\n" +
+		"data: {\"type\":\"message_stop\"}\n\n"
+
+	provider := &Provider{}
+	events := make(chan llm.StreamEvent)
+	go provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)
+
+	var doneEvent *llm.StreamEvent
+	for event := range events {
+		require.NoError(t, event.Error)
+		if event.Done {
+			e := event
+			doneEvent = &e
+		}
+	}
+	require.NotNil(t, doneEvent)
+	assert.Equal(t, "max_tokens", doneEvent.FinishReason)
+	require.NotNil(t, doneEvent.Usage)
+	assert.Equal(t, 32, doneEvent.Usage.CompletionTokens)
+}
+
 func TestBuildRequestBody_Sampling(t *testing.T) {
 	t.Parallel()
 
@@ -550,4 +578,118 @@ func TestBuildRequestBody_Sampling(t *testing.T) {
 			}
 		})
 	}
+}
+
+// An error event sent after the 200 status keeps the API's error type, so an
+// overloaded or rate-limited stream is retried and a bad request is not.
+func TestStreamResponse_ErrorEventType(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		errType       string
+		wantStatus    int
+		wantRetryable bool
+	}{
+		{errType: "overloaded_error", wantStatus: 529, wantRetryable: true},
+		{errType: "rate_limit_error", wantStatus: 429, wantRetryable: true},
+		{errType: "api_error", wantStatus: 500, wantRetryable: true},
+		{errType: "timeout_error", wantStatus: 504, wantRetryable: true},
+		{errType: "invalid_request_error", wantStatus: 400},
+		{errType: "unknown_error"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.errType, func(t *testing.T) {
+			t.Parallel()
+
+			stream := "data: {\"type\":\"error\",\"error\":{\"type\":\"" + tt.errType + "\",\"message\":\"Overloaded\"}}\n\n"
+
+			provider := &Provider{}
+			events := make(chan llm.StreamEvent)
+			go provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)
+
+			var streamErr error
+			for event := range events {
+				if event.Error != nil {
+					streamErr = event.Error
+				}
+			}
+			require.Error(t, streamErr)
+			apiErr, ok := errors.AsType[*llm.APIError](streamErr)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantStatus, apiErr.StatusCode)
+			assert.Contains(t, apiErr.Message, "Overloaded")
+			assert.Equal(t, tt.wantRetryable, llm.IsRetryable(streamErr))
+		})
+	}
+}
+
+// A stream that ends before a stop reason fails with the usage seen so far;
+// one that ends after a stop reason but before message_stop is complete.
+func TestStreamResponse_PrematureEOF(t *testing.T) {
+	t.Parallel()
+
+	start := `data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n" +
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}` + "\n\n"
+	readDone := func(stream string) llm.StreamEvent {
+		provider := &Provider{}
+		events := make(chan llm.StreamEvent)
+		go provider.streamResponse(context.Background(), io.NopCloser(strings.NewReader(stream)), events)
+
+		var got []llm.StreamEvent
+		for event := range events {
+			got = append(got, event)
+		}
+		require.Len(t, got, 2)
+		assert.Equal(t, "partial", got[0].Delta)
+		assert.True(t, got[1].Done)
+		return got[1]
+	}
+
+	closed := readDone(start)
+	require.ErrorIs(t, closed.Error, llm.ErrStreamClosed)
+	assert.True(t, llm.IsRetryable(closed.Error))
+	require.NotNil(t, closed.Usage)
+	assert.Equal(t, 10, closed.Usage.PromptTokens)
+
+	stopped := readDone(start + `data: {"type":"message_delta","delta":{"stop_reason":"end_turn"}}` + "\n\n")
+	require.NoError(t, stopped.Error)
+	assert.Equal(t, "end_turn", stopped.FinishReason)
+}
+
+// Integers beyond float64 precision, such as record IDs, must survive both
+// reading a tool call and sending it back in the history.
+func TestToolCallArguments_PreserveLargeIntegers(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"content":[{"type":"tool_use","id":"toolu_1","name":"get_order","input":{"order_id":1234567890123456789}}],"stop_reason":"tool_use"}`)
+	}))
+	defer server.Close()
+
+	provider, err := New(llm.Config{APIKey: "test-key", BaseURL: server.URL})
+	require.NoError(t, err)
+
+	req := &llm.ChatRequest{
+		Model:    "claude-sonnet-4-5",
+		Messages: []llm.Message{{Role: llm.RoleUser, Content: "look up the order"}},
+	}
+	resp, err := provider.Chat(context.Background(), req)
+	require.NoError(t, err)
+	require.Len(t, resp.ToolCalls, 1)
+	assert.Equal(t, `{"order_id":1234567890123456789}`, resp.ToolCalls[0].Function.Arguments)
+
+	// Without ProviderState, the history is rebuilt from the tool calls.
+	req.Messages = append(req.Messages,
+		llm.Message{Role: llm.RoleAssistant, ToolCalls: []llm.ToolCall{{
+			ID: "call_0", Type: "function",
+			Function: llm.ToolCallFunction{Name: "get_order", Arguments: `{"order_id":9007199254740993}`},
+		}}},
+		llm.Message{Role: llm.RoleTool, ToolCallID: "call_0", Content: "shipped"},
+	)
+	concrete, ok := provider.(*Provider)
+	require.True(t, ok)
+	body, err := concrete.buildRequestBody(req, false)
+	require.NoError(t, err)
+	assert.Contains(t, string(body), `"order_id":9007199254740993`)
 }

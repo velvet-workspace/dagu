@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package harness
@@ -26,13 +26,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+// acpHTTPPeer is a fake ACP HTTP agent and the requests it has seen.
+type acpHTTPPeer struct {
+	server    *httptest.Server
+	prompted  <-chan struct{}
+	cancelled <-chan struct{}
+	deleted   *atomic.Int32
+	closed    <-chan string
+}
+
+// acpHTTPCloseCapability advertises session/close in the "close" mode.
+func acpHTTPCloseCapability(mode string) map[string]any {
+	if mode != "close" {
+		return map[string]any{}
+	}
+	return map[string]any{"close": map[string]any{}}
+}
+
 // newACPHTTPPeer checks ACP connection/session headers and independent SSE routing.
-func newACPHTTPPeer(t *testing.T, mode string) (*httptest.Server, <-chan struct{}, <-chan struct{}, *atomic.Int32) {
+func newACPHTTPPeer(t *testing.T, mode string) acpHTTPPeer {
 	t.Helper()
 	connection, session := make(chan any, 10), make(chan any, 10)
 	promptIDs := make(chan any, 1)
-	prompted, cancelled := make(chan struct{}, 1), make(chan struct{}, 1)
+	prompted, cancelled, closed := make(chan struct{}, 1), make(chan struct{}, 1), make(chan string, 10)
 	deleted := new(atomic.Int32)
+	configLog := ""
 	result := func(id, value any) any { return map[string]any{"jsonrpc": "2.0", "id": id, "result": value} }
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
@@ -49,7 +67,7 @@ func newACPHTTPPeer(t *testing.T, mode string) (*httptest.Server, <-chan struct{
 			w.Header().Set("Content-Type", "application/json")
 			var request struct{ ID any }
 			assert.NoError(t, json.NewDecoder(r.Body).Decode(&request))
-			_ = json.NewEncoder(w).Encode(result(request.ID, map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{}}))
+			_ = json.NewEncoder(w).Encode(result(request.ID, map[string]any{"protocolVersion": 1, "agentCapabilities": map[string]any{"loadSession": mode != "noload", "sessionCapabilities": acpHTTPCloseCapability(mode)}}))
 			return
 		}
 		assert.Equal(t, "connection", r.Header.Get("Acp-Connection-Id"))
@@ -95,6 +113,8 @@ func newACPHTTPPeer(t *testing.T, mode string) (*httptest.Server, <-chan struct{
 					Cwd       string
 					SessionID string `json:"sessionId"`
 					Prompt    []struct{ Text string }
+					ConfigID  string `json:"configId"`
+					Value     string
 				}
 				Result json.RawMessage
 			}
@@ -103,9 +123,27 @@ func newACPHTTPPeer(t *testing.T, mode string) (*httptest.Server, <-chan struct{
 			}
 			w.WriteHeader(http.StatusAccepted)
 			switch msg.Method {
+			case "session/load":
+				assert.Equal(t, "session", r.Header.Get("Acp-Session-Id"))
+				if mode == "badsession" {
+					session <- map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32602, "message": "unknown session"}}
+					return
+				}
+				session <- map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
+					"sessionId": "session", "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "history;"}},
+				}}
+				session <- result(msg.ID, map[string]any{})
 			case "session/new":
 				assert.Equal(t, "/remote/workspace", msg.Params.Cwd)
-				connection <- result(msg.ID, map[string]any{"sessionId": "session"})
+				created := map[string]any{"sessionId": "session"}
+				if mode == "config" {
+					created["configOptions"] = acpModelOptions("small")
+				}
+				connection <- result(msg.ID, created)
+			case "session/set_config_option":
+				assert.Equal(t, "session", r.Header.Get("Acp-Session-Id"))
+				configLog += msg.Params.ConfigID + "=" + msg.Params.Value + ";"
+				session <- result(msg.ID, map[string]any{"configOptions": acpModelOptions(msg.Params.Value)})
 			case "session/prompt":
 				assert.Equal(t, "session", r.Header.Get("Acp-Session-Id"))
 				prompted <- struct{}{}
@@ -124,10 +162,17 @@ func newACPHTTPPeer(t *testing.T, mode string) (*httptest.Server, <-chan struct{
 				if !assert.Len(t, msg.Params.Prompt, 1) {
 					return
 				}
+				reply := msg.Params.Prompt[0].Text
+				if mode == "config" {
+					reply = configLog
+				}
 				session <- map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{
-					"sessionId": "session", "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "http:" + msg.Params.Prompt[0].Text}},
+					"sessionId": "session", "update": map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "http:" + reply}},
 				}}
 				session <- result(msg.ID, map[string]any{"stopReason": "end_turn"})
+			case "session/close":
+				closed <- r.Header.Get("Acp-Session-Id")
+				session <- result(msg.ID, map[string]any{})
 			case "session/cancel":
 				assert.Equal(t, "session", r.Header.Get("Acp-Session-Id"))
 				cancelled <- struct{}{}
@@ -139,7 +184,7 @@ func newACPHTTPPeer(t *testing.T, mode string) (*httptest.Server, <-chan struct{
 		}
 	}))
 	t.Cleanup(server.Close)
-	return server, prompted, cancelled, deleted
+	return acpHTTPPeer{server: server, prompted: prompted, cancelled: cancelled, deleted: deleted, closed: closed}
 }
 
 // TestACPHTTP checks real POST/SSE/DELETE exchanges, cookies, and permission callbacks.
@@ -150,8 +195,8 @@ func TestACPHTTP(t *testing.T) {
 			if mode == "denied" {
 				peerMode = "permission"
 			}
-			server, _, _, deleted := newACPHTTPPeer(t, peerMode)
-			def := &ir.HarnessDefinition{Protocol: "acp", Transport: "http", URL: server.URL, Cwd: "/remote/workspace", Headers: map[string]string{"Authorization": "Bearer ${ACP_TOKEN}"}}
+			peer := newACPHTTPPeer(t, peerMode)
+			def := &ir.HarnessDefinition{Protocol: "acp", Transport: "http", URL: peer.server.URL, Cwd: "/remote/workspace", Headers: map[string]string{"Authorization": "Bearer ${ACP_TOKEN}"}}
 			step := ir.Step{ExecutorConfig: ir.ExecutorConfig{Config: map[string]any{"provider": "remote", "acp_permission": "allow"}}, Commands: []ir.CommandEntry{{Command: "hello"}}}
 			if mode == "denied" {
 				step.ExecutorConfig.Config["acp_permission"] = "deny"
@@ -177,11 +222,11 @@ func TestACPHTTP(t *testing.T) {
 			if mode == "drop" || mode == "denied" {
 				require.Error(t, err)
 				require.Empty(t, out.String())
-				require.EqualValues(t, 1, deleted.Load())
+				require.EqualValues(t, 1, peer.deleted.Load())
 				return
 			}
 			require.NoError(t, err)
-			require.EqualValues(t, 1, deleted.Load())
+			require.EqualValues(t, 1, peer.deleted.Load())
 			if mode == "echo" {
 				require.Equal(t, "http:hello", out.String())
 			}
@@ -189,10 +234,42 @@ func TestACPHTTP(t *testing.T) {
 	}
 }
 
+// TestACPHTTPConfig checks that session_config is applied before the prompt
+// and that an option the agent does not offer fails the attempt.
+func TestACPHTTPConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name, value, want, wantError string
+	}{
+		{name: "valid", value: "big", want: "http:model=big;"},
+		{name: "invalid", value: "huge", wantError: `"model" does not offer value "huge"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := newACPHTTPPeer(t, "config")
+			def := &ir.HarnessDefinition{Protocol: "acp", Transport: "http", URL: peer.server.URL, Cwd: "/remote/workspace", Headers: map[string]string{"Authorization": "Bearer ${ACP_TOKEN}"}}
+			cfg := map[string]any{"provider": "remote", "session_config": []any{map[string]any{"model": tc.value}}}
+			step := ir.Step{ExecutorConfig: ir.ExecutorConfig{Config: cfg}, Commands: []ir.CommandEntry{{Command: "hello"}}}
+			ctx, cancel := context.WithTimeout(newHarnessTestContext(t, &ir.DAG{Harnesses: ir.HarnessDefinitions{"remote": def}}, step, "ACP_TOKEN=test-token"), 5*time.Second)
+			defer cancel()
+			exec, err := newHarness(ctx, step)
+			require.NoError(t, err)
+			var out bytes.Buffer
+			exec.SetStdout(&out)
+			err = exec.Run(ctx)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, out.String())
+		})
+	}
+}
+
 // TestACPHTTPStop checks cancellation routing, DELETE cleanup, and bounded shutdown.
 func TestACPHTTPStop(t *testing.T) {
-	server, prompted, cancelled, deleted := newACPHTTPPeer(t, "wait")
-	def := &ir.HarnessDefinition{Protocol: "acp", Transport: "http", URL: server.URL, Cwd: "/remote/workspace", Headers: map[string]string{"Authorization": "Bearer test-token"}}
+	peer := newACPHTTPPeer(t, "wait")
+	def := &ir.HarnessDefinition{Protocol: "acp", Transport: "http", URL: peer.server.URL, Cwd: "/remote/workspace", Headers: map[string]string{"Authorization": "Bearer test-token"}}
 	step := ir.Step{ExecutorConfig: ir.ExecutorConfig{Config: map[string]any{"provider": "remote"}}, Commands: []ir.CommandEntry{{Command: "hello"}}}
 	ctx := newHarnessTestContext(t, &ir.DAG{Harnesses: ir.HarnessDefinitions{"remote": def}}, step)
 	exec, err := newHarness(ctx, step)
@@ -200,7 +277,7 @@ func TestACPHTTPStop(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- exec.Run(ctx) }()
 	select {
-	case <-prompted:
+	case <-peer.prompted:
 	case <-time.After(5 * time.Second):
 		t.Fatal("HTTP agent did not receive prompt")
 	}
@@ -212,11 +289,11 @@ func TestACPHTTPStop(t *testing.T) {
 		t.Fatal("HTTP agent did not stop")
 	}
 	select {
-	case <-cancelled:
+	case <-peer.cancelled:
 	case <-time.After(time.Second):
 		t.Fatal("HTTP agent did not receive cancellation")
 	}
-	require.EqualValues(t, 1, deleted.Load())
+	require.EqualValues(t, 1, peer.deleted.Load())
 }
 
 // TestACPWSS verifies a full executor turn over TLS using an explicit private CA.
@@ -237,10 +314,10 @@ func TestACPWSS(t *testing.T) {
 
 // TestACPHTTPS verifies TLS verification and HTTP/2 multiplexing of scoped SSE streams.
 func TestACPHTTPS(t *testing.T) {
-	peer, _, _, deleted := newACPHTTPPeer(t, "echo")
+	peer := newACPHTTPPeer(t, "echo")
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, 2, r.ProtoMajor)
-		peer.Config.Handler.ServeHTTP(w, r)
+		peer.server.Config.Handler.ServeHTTP(w, r)
 	}))
 	server.EnableHTTP2 = true
 	var connections atomic.Int32
@@ -265,7 +342,7 @@ func TestACPHTTPS(t *testing.T) {
 	exec.SetStdout(&out)
 	require.NoError(t, exec.Run(ctx))
 	require.Equal(t, "http:hello", out.String())
-	require.EqualValues(t, 1, deleted.Load())
+	require.EqualValues(t, 1, peer.deleted.Load())
 	require.Eventually(t, func() bool { return connections.Load() == 0 }, time.Second, 10*time.Millisecond, "private CA transport left an idle connection open")
 }
 
@@ -294,6 +371,8 @@ func TestACPRemoteClientReleaseClosesBusyConnections(t *testing.T) {
 			open.Add(1)
 		case http.StateClosed, http.StateHijacked:
 			open.Add(-1)
+		case http.StateActive, http.StateIdle:
+			// An open connection changing state is already counted.
 		}
 	}
 	server.StartTLS()
@@ -327,6 +406,47 @@ func TestACPRemoteClientReleaseClosesBusyConnections(t *testing.T) {
 	}
 	require.Eventually(t, func() bool { return open.Load() == 0 }, 5*time.Second, 10*time.Millisecond)
 
-	_, err = client.Get(server.URL)
+	response, err := client.Get(server.URL)
+	if err == nil {
+		_ = response.Body.Close()
+	}
 	require.Error(t, err, "a released client dials nothing new")
+}
+
+// TestACPHTTPSession checks session loading without replayed history, and its failures.
+func TestACPHTTPSession(t *testing.T) {
+	for _, tc := range []struct{ mode, session, wantError, wantClosed string }{
+		{mode: "echo", session: "session"},
+		{mode: "close", wantClosed: "session"},
+		{mode: "close", session: "session", wantClosed: "session"},
+		{mode: "noload", session: "session", wantError: "does not support loading sessions"},
+		{mode: "badsession", session: "session", wantError: "unknown session"},
+	} {
+		t.Run(tc.mode+tc.session, func(t *testing.T) {
+			peer := newACPHTTPPeer(t, tc.mode)
+			def := &ir.HarnessDefinition{Protocol: "acp", Transport: "http", URL: peer.server.URL, Cwd: "/remote/workspace", Headers: map[string]string{"Authorization": "Bearer test-token"}}
+			step := ir.Step{ExecutorConfig: ir.ExecutorConfig{Config: map[string]any{"provider": "remote", "session": tc.session, "fallback": []any{map[string]any{"provider": "remote"}}}}, Commands: []ir.CommandEntry{{Command: "hello"}}}
+			ctx := newHarnessTestContext(t, &ir.DAG{Harnesses: ir.HarnessDefinitions{"remote": def}}, step)
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			defer cancel()
+			exec, err := newHarness(ctx, step)
+			require.NoError(t, err)
+			var out bytes.Buffer
+			exec.SetStdout(&out)
+			err = exec.Run(ctx)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Empty(t, out.String())
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "http:hello", out.String())
+			var closedID string
+			select {
+			case closedID = <-peer.closed:
+			default:
+			}
+			require.Equal(t, tc.wantClosed, closedID)
+		})
+	}
 }

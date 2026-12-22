@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Package sqlite provides the SQLite driver for the SQL executor.
@@ -140,9 +140,9 @@ func (d *SQLiteDriver) QuoteIdentifier(name string) string {
 }
 
 // BuildInsertQuery generates a multi-row INSERT statement for SQLite.
-// Note: SQLite uses INSERT OR IGNORE/REPLACE which doesn't need conflictTarget or updateColumns,
-// but we accept these parameters for interface compatibility with PostgreSQL.
-func (d *SQLiteDriver) BuildInsertQuery(table string, columns []string, rowCount int, onConflict, conflictTarget string, updateColumns []string) string {
+// SQLite's INSERT OR IGNORE/REPLACE needs no conflict target or update
+// columns; those parameters exist for the Driver interface.
+func (d *SQLiteDriver) BuildInsertQuery(table string, columns []string, rowCount int, onConflict, _ string, _ []string) string {
 	var sb strings.Builder
 
 	// SQLite uses INSERT OR IGNORE / INSERT OR REPLACE

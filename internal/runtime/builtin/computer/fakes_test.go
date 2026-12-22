@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package computer
@@ -45,6 +45,9 @@ type fakeBackend struct {
 	// typeErr fails typing, and positionErr reading the pointer's
 	// position, when set.
 	typeErr, positionErr error
+	// sendsToWindows makes the desktop one that sends input to one window
+	// where it is, and windowRefuses makes its windows take none there.
+	sendsToWindows, windowRefuses bool
 	// pointer is where the pointer rests, which Position reports.
 	pointer image.Point
 	// lastEvent and personInputAt are when the desktop last received input
@@ -103,20 +106,47 @@ func newFakeBackend(width, height int) *fakeBackend {
 	return &fakeBackend{screen: pattern(width, height, 0)}
 }
 
+// drawnKey names an image a fake draws: what it draws, its size, and the
+// shift or stripe count it draws with.
+type drawnKey struct {
+	kind          string
+	width, height int
+	n             int
+}
+
+// drawn keeps the images the fakes draw, which tests ask for many times over
+// and which take long to draw pixel by pixel under the race detector.
+var drawn sync.Map
+
+// drawOnce returns a copy, which the caller may change, of the image draw
+// makes for key.
+func drawOnce(key drawnKey, draw func() *image.RGBA) *image.RGBA {
+	cached, ok := drawn.Load(key)
+	if !ok {
+		cached, _ = drawn.LoadOrStore(key, draw())
+	}
+	src := cached.(*image.RGBA)
+	img := image.NewRGBA(src.Rect)
+	copy(img.Pix, src.Pix)
+	return img
+}
+
 // pattern draws a screen whose brightness ramps across; shift moves the
 // ramp, which changes the screen's fingerprint.
 func pattern(width, height, shift int) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := range height {
-		for x := range width {
-			v := uint8((x + shift) * 255 / (width + shift))
-			if shift != 0 && x < width/2 {
-				v = 255 - v
+	return drawOnce(drawnKey{"pattern", width, height, shift}, func() *image.RGBA {
+		img := image.NewRGBA(image.Rect(0, 0, width, height))
+		for y := range height {
+			for x := range width {
+				v := uint8((x + shift) * 255 / (width + shift))
+				if shift != 0 && x < width/2 {
+					v = 255 - v
+				}
+				img.Set(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
 			}
-			img.Set(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
 		}
-	}
-	return img
+		return img
+	})
 }
 
 func (b *fakeBackend) show(screen *image.RGBA) {
@@ -533,12 +563,14 @@ func (f *fakeElements) Apply(e desktop.Element, pattern desktop.Pattern, value s
 		if focusedID(f.elements[i]) != id {
 			continue
 		}
-		switch {
-		case pattern == desktop.PatternSetValue:
+		switch pattern {
+		case desktop.PatternSetValue:
 			f.elements[i].Value = value
-		case pattern == desktop.PatternToggle:
+		case desktop.PatternToggle:
 			// A toggle flips a checkbox's state, as a real one does.
 			f.elements[i].Value = map[string]string{"true": "false", "false": "true"}[f.elements[i].Value]
+		case desktop.PatternInvoke, desktop.PatternSelect, desktop.PatternExpand:
+			// The fake keeps no state these patterns change.
 		}
 	}
 	onApply := f.onApply
@@ -666,17 +698,19 @@ func (b *fakeBackend) script(screen *image.RGBA, next ...*image.RGBA) {
 // stripes draws n vertical black and white stripes, whose fingerprints
 // differ clearly for different n.
 func stripes(width, height, n int) *image.RGBA {
-	img := image.NewRGBA(image.Rect(0, 0, width, height))
-	for y := range height {
-		for x := range width {
-			v := uint8(0)
-			if (x*n/width)%2 == 1 {
-				v = 255
+	return drawOnce(drawnKey{"stripes", width, height, n}, func() *image.RGBA {
+		img := image.NewRGBA(image.Rect(0, 0, width, height))
+		for y := range height {
+			for x := range width {
+				v := uint8(0)
+				if (x*n/width)%2 == 1 {
+					v = 255
+				}
+				img.Set(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
 			}
-			img.Set(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
 		}
-	}
-	return img
+		return img
+	})
 }
 
 func (b *fakeBackend) Wheel(dx, dy int) error {
@@ -724,6 +758,45 @@ func (b *fakeBackend) Key(key desktop.Key, down bool) error {
 		onKey(key)
 	}
 	return nil
+}
+
+func (b *fakeBackend) SendsToWindows() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.sendsToWindows
+}
+
+// sendIn records input sent to one window, which the desktop does not
+// report as input, or refuses it.
+func (b *fakeBackend) sendIn(event string) error {
+	b.mu.Lock()
+	refuses := b.windowRefuses
+	b.mu.Unlock()
+	if refuses {
+		return desktop.ErrWindowInput
+	}
+	b.recordAccessibility(event)
+	return nil
+}
+
+func (b *fakeBackend) ClickIn(w desktop.WindowID, _, _, clicks int) error {
+	return b.sendIn(fmt.Sprintf("click in %s #%d", w.App, clicks))
+}
+
+func (b *fakeBackend) TypeIn(_ context.Context, w desktop.WindowID, text string) error {
+	return b.sendIn(fmt.Sprintf("type in %s %s", w.App, text))
+}
+
+func (b *fakeBackend) KeyIn(w desktop.WindowID, key desktop.Key, modifiers ...desktop.Key) error {
+	return b.sendIn(fmt.Sprintf("key in %s %s", w.App, strings.Join(append(keyNames(modifiers), string(key)), "+")))
+}
+
+func keyNames(keys []desktop.Key) []string {
+	names := make([]string, 0, len(keys))
+	for _, key := range keys {
+		names = append(names, string(key))
+	}
+	return names
 }
 
 func (b *fakeBackend) Type(text string) error {
@@ -1048,7 +1121,29 @@ type testRun struct {
 	// them when set.
 	marks    *fakeMarks
 	marksErr error
+	// pacing is how long the step waits for the desktop: testPacing, unless
+	// a test measures a production wait.
+	pacing pacing
 }
+
+// testSteady and testPacing are the production waits in a tenth of the
+// time: the step waits for the desktop where it would, and looks as often
+// meanwhile, without the seconds a desktop needs. Tests that run the step do
+// so in a synctest bubble, where these waits, and the ones a test scripts,
+// pass as soon as every goroutine of the test waits.
+var (
+	testSteady = steadyTiming{
+		quiet: defaultSteady.quiet / 10, settle: defaultSteady.settle / 10,
+		poll: defaultSteady.poll / 10, limit: defaultSteady.limit / 10,
+	}
+	testPacing = pacing{
+		typed: defaultPacing.typed / 10, typedPoll: defaultPacing.typedPoll / 10,
+		choose: defaultPacing.choose / 10, choosePoll: defaultPacing.choosePoll / 10,
+		reach: defaultPacing.reach / 10, reachPoll: defaultPacing.reachPoll / 10,
+		foreground: defaultPacing.foreground / 10,
+		exactPoll:  defaultPacing.exactPoll / 10, exactWhen: defaultPacing.exactWhen / 10,
+	}
+)
 
 func newTestRun(t *testing.T) *testRun {
 	t.Helper()
@@ -1062,6 +1157,7 @@ func newTestRun(t *testing.T) *testRun {
 		vision:      &visionModel{},
 		llm:         &ir.LLMConfig{Provider: "openai", Model: "test-model"},
 		marks:       &fakeMarks{},
+		pacing:      testPacing,
 	}
 }
 
@@ -1153,6 +1249,8 @@ func (r *testRun) execute(withJSON string, session *ir.AgentSession) *stepExecut
 		return session, nil
 	}
 	execution.exec.settle = settleTiming{timeout: time.Millisecond}
+	execution.exec.steady = testSteady
+	execution.exec.pacing = r.pacing
 	// The fake backend models a Windows desktop, so pins are keyed windows
 	// regardless of the OS the test runs on.
 	execution.exec.system = systemWindows

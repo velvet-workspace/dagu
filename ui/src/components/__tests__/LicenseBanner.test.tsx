@@ -1,5 +1,5 @@
 import { render, screen } from '@testing-library/react';
-import userEvent from '@testing-library/user-event';
+import userEvent from '@/test/userEvent';
 import * as React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LicenseBanner } from '@/components/LicenseBanner';
@@ -158,6 +158,16 @@ describe('LicenseBanner', () => {
       renderBanner({ ...paid, expiry: '2026-10-08T00:00:00Z' });
       expect(screen.getByRole('alert')).toHaveTextContent(
         'Your Dagu license expires in 7 days. Please renew.'
+      );
+    });
+
+    // The banner lays out the message and the dismiss button side by side,
+    // so the message must be one element rather than a column per part.
+    it('keeps the message in one piece beside the dismiss button', () => {
+      renderBanner({ ...paid, expiry: '2026-10-31T00:00:00Z' });
+
+      expect(screen.getByRole('status').firstElementChild).toHaveTextContent(
+        'Your Dagu license expires in 30 days. Please renew.'
       );
     });
 

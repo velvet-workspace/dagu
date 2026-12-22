@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -21,6 +21,7 @@ import (
 // A start or enqueue checks its node list before the run is launched, so a
 // mistake in it is a 400 and no run starts (RFC 013 §Narrowing a run).
 func TestTargetNodes(t *testing.T) {
+	t.Parallel()
 	server := test.SetupServer(t)
 	server.Client().Post("/api/v1/inventory-imports", []map[string]any{{
 		"name": "fleet",

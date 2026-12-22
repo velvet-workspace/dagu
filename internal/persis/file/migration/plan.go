@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package migration
@@ -20,6 +20,28 @@ import (
 // setApartDefaultDir is where the default project keeps its state in a path
 // set apart, relative to that path.
 var setApartDefaultDir = filepath.Join(".projects", "default")
+
+// versionPlanner returns the planner of the moves of each plan version.
+// sameFileSystem reports whether two paths lie on one file system, and held
+// fails once the planning process lost the migration lock.
+func versionPlanner(
+	cfg *config.Config, sameFileSystem func(a, b string) (bool, error), held func() error,
+) func(context.Context, int) ([]move, error) {
+	planners := map[int]func(context.Context) ([]move, error){
+		2: stateMovePlanner(cfg),
+		3: workspaceMovePlanner(cfg, sameFileSystem, held),
+		4: workspaceSettingsPlanner(cfg, held),
+		5: serverQueuesPlanner(cfg, held),
+		6: connectionsPlanner(cfg),
+	}
+	return func(ctx context.Context, version int) ([]move, error) {
+		plan, ok := planners[version]
+		if !ok {
+			return nil, fmt.Errorf("no moves are planned for version %d", version)
+		}
+		return plan(ctx)
+	}
+}
 
 // stateMovePlanner returns the planner of the moves of the default project's
 // state out of the directories where v2 keeps it.
@@ -78,12 +100,19 @@ func planDir(dir persisfile.V2StateDir, kept []string) ([]move, error) {
 	var moves []move
 	for _, entry := range entries {
 		from := filepath.Join(dir.V2, entry.Name())
-		if isOrHolds(from, kept) || (dir.Holds != nil && !dir.Holds(entry)) {
+		if stays(dir, kept, from, entry) {
 			continue
 		}
 		moves = append(moves, move{From: from, To: filepath.Join(dir.Dir, entry.Name())})
 	}
 	return moves, nil
+}
+
+// stays reports whether the entry of dir.V2 at path stays where it is when
+// the entries of dir.V2 move one by one: it is or holds a path of kept, or
+// it is no state of dir's store.
+func stays(dir persisfile.V2StateDir, kept []string, path string, entry fs.DirEntry) bool {
+	return isOrHolds(path, kept) || (dir.Holds != nil && !dir.Holds(entry))
 }
 
 // linkBeside keeps the entries that move out of dir.V2, a link that may

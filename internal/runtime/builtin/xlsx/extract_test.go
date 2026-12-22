@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package xlsx
@@ -55,9 +55,6 @@ func quoteBook(t *testing.T, dir string, cells map[string]any) string {
 	require.NoError(t, f.Close())
 	return path
 }
-
-//go:fix inline
-func strPtr(s string) *string { return new(s) }
 
 // scriptedProvider answers every request through answer and records the
 // requests it saw.

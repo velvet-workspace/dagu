@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package worker
@@ -42,6 +42,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/runtime/workspacebundle"
 	"github.com/dagucloud/dagu/v2/internal/service/coordinator"
+	"github.com/dagucloud/dagu/v2/internal/test/nettest"
 	"github.com/dagucloud/dagu/v2/internal/test/peercert"
 	coordinatorv1 "github.com/dagucloud/dagu/v2/proto/coordinator/v1"
 )
@@ -210,8 +211,15 @@ func workerConfig(dataDir, invite string) *config.Config {
 // seconds.
 var testLockTiming = lockTiming{wait: 300 * time.Millisecond, retry: 10 * time.Millisecond}
 
-// open opens the membership of cfg, enrolling through fake.
+// open opens the membership of cfg, enrolling through fake. It renews
+// nothing.
 func open(t *testing.T, cfg *config.Config, fake *fakeEnroll) (*Membership, error) {
+	t.Helper()
+	return openWith(t, cfg, fake, nil)
+}
+
+// openWith is open with renewals through renew, when set.
+func openWith(t *testing.T, cfg *config.Config, fake *fakeEnroll, renew func(context.Context, *coordinator.Config, string) (tls.Certificate, error)) (*Membership, error) {
 	t.Helper()
 	if fake == nil {
 		fake = &fakeEnroll{}
@@ -220,6 +228,7 @@ func open(t *testing.T, cfg *config.Config, fake *fakeEnroll) (*Membership, erro
 		lock:           testLockTiming,
 		enroll:         fake.enroll,
 		newClient:      fake.newClient,
+		renew:          renew,
 		retryPolicy:    backoff.NewConstantBackoffPolicy(0),
 		environment:    fake.environment,
 		terminationLog: fake.terminationLog,
@@ -278,6 +287,8 @@ func skipWithoutPermissions(t *testing.T) {
 // none, keeps the certificate and does not enroll (Spec 108 §Worker Start,
 // §Worker Files).
 func TestMembershipEnrolls(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	invite := ca.invite(t)
 	fake := enrolling(ca)
@@ -320,6 +331,8 @@ func TestMembershipEnrolls(t *testing.T) {
 // enrolls with a new key and replaces the credential, as when a coordinator
 // was set up again (Spec 108 §Worker Start).
 func TestMembershipInviteFromNewCA(t *testing.T) {
+	t.Parallel()
+
 	oldCA, newCA := newTestCA(t), newTestCA(t)
 	fake := &fakeEnroll{results: map[string][]any{coordinatorA: {oldCA, newCA}}}
 	dataDir := t.TempDir()
@@ -337,6 +350,8 @@ func TestMembershipInviteFromNewCA(t *testing.T) {
 // A reply that Enroll refuses stops the worker and leaves the kept
 // credential as it was, so a restart without the invite still uses it.
 func TestMembershipInvalidReplyKeepsCredential(t *testing.T) {
+	t.Parallel()
+
 	oldCA, newCA := newTestCA(t), newTestCA(t)
 	dataDir := t.TempDir()
 	kept := join(t, workerConfig(dataDir, oldCA.invite(t)), enrolling(oldCA))
@@ -356,6 +371,8 @@ func TestMembershipInvalidReplyKeepsCredential(t *testing.T) {
 // built-in TLS, and stops with the message of Spec 108 §Messages when a
 // coordinator refuses the invite or none has its CA.
 func TestMembershipEnrollFailures(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	refused := status.Error(codes.PermissionDenied, "the invite is invalid, expired, or already used")
 	tests := []struct {
@@ -532,12 +549,11 @@ func peerCredentials(t *testing.T) (credentials.TransportCredentials, *x509.Cert
 func (r roundServers) address(c roundCoordinator) string {
 	t := r.t
 	t.Helper()
+	if c.kind == "unreachable" {
+		return nettest.RefusedAddr
+	}
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	if c.kind == "unreachable" {
-		require.NoError(t, listener.Close())
-		return listener.Addr().String()
-	}
 	var opts []grpc.ServerOption
 	switch c.kind {
 	case "answer", "silent":
@@ -574,6 +590,8 @@ func (r roundServers) address(c roundCoordinator) string {
 // whichever coordinator gives which reply. Each reply but an enrollment
 // comes from a real coordinator over a real connection.
 func TestEnrollRoundPrecedence(t *testing.T) {
+	t.Parallel()
+
 	servers := newRoundServers(t)
 	const (
 		answerA     = "Coordinator at %[1]s could not enroll this worker: try again"
@@ -613,7 +631,7 @@ func TestEnrollRoundPrecedence(t *testing.T) {
 		{name: "H2COnlyBeforeUnreachable", a: roundH2COnly, b: roundUnreachable, wantRetry: noTLSA},
 		{name: "OwnTLSBeforeUnreachable", a: roundOwnTLS, b: roundUnreachable, wantRetry: ownA},
 		{name: "LastH2COnly", a: roundH2COnly, b: roundH2COnly, wantRetry: noTLSB},
-		{name: "LastUnreachable", a: roundUnreachable, b: roundUnreachable, wantRetry: unreachable},
+		{name: "BothUnreachable", a: roundUnreachable, b: roundUnreachable, wantRetry: unreachable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			addrA, addrB := servers.address(tc.a), servers.address(tc.b)
@@ -621,8 +639,13 @@ func TestEnrollRoundPrecedence(t *testing.T) {
 			cfg.Worker.Coordinators = []string{addrA, addrB}
 			m, err := open(t, cfg, nil)
 			require.NoError(t, err)
-			// A silent coordinator holds each call this long.
-			m.config.DialTimeout = time.Second
+			// A silent coordinator holds each call this long. Real replies
+			// get a bound that a loaded runner meets, so a slow reply is not
+			// taken for silence.
+			m.config.DialTimeout = 10 * time.Second
+			if tc.a == roundSilent || tc.b == roundSilent {
+				m.config.DialTimeout = time.Second
+			}
 			fake := &fakeEnroll{results: map[string][]any{addrA: {servers.ca}, addrB: {servers.ca}}}
 			m.opts.enroll = func(ctx context.Context, config *coordinator.Config, address string, req *coordinatorv1.EnrollRequest) (*coordinatorv1.EnrollResponse, error) {
 				if (address == addrA && tc.a == roundEnrolled) || (address == addrB && tc.b == roundEnrolled) {
@@ -670,6 +693,8 @@ func testCSR(t *testing.T) []byte {
 
 // A malformed invite stops the worker before it dials anything.
 func TestMembershipMalformedInvite(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	valid := ca.invite(t)
 	// The pin has its length but is no base64url digest.
@@ -683,6 +708,8 @@ func TestMembershipMalformedInvite(t *testing.T) {
 // A failure to restrict the credential directory names no path inside the
 // data directory in what the worker prints.
 func TestReasonHidesPaths(t *testing.T) {
+	t.Parallel()
+
 	for _, err := range []error{
 		&fs.PathError{Op: "restrict to owner", Path: "/data/worker", Err: errors.New("access is denied")},
 		fmt.Errorf("keep it: %w", &os.LinkError{Op: "rename", Old: "/data/worker/a", New: "/data/worker/b", Err: errors.New("access is denied")}),
@@ -695,6 +722,8 @@ func TestReasonHidesPaths(t *testing.T) {
 // access list can on Windows, a restart says so with the system's cause,
 // naming only the data directory as configured.
 func TestMembershipRestrictFailure(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	m, err := open(t, workerConfig(dataDir, ""), nil)
 	require.NoError(t, err)
@@ -710,6 +739,8 @@ func TestMembershipRestrictFailure(t *testing.T) {
 // keep the new one, stops before it enrolls, so a restart without the
 // invite cannot fall back to the old one.
 func TestMembershipReplacementNeedsWritable(t *testing.T) {
+	t.Parallel()
+
 	oldCA, newCA := newTestCA(t), newTestCA(t)
 	dataDir := t.TempDir()
 	join(t, workerConfig(dataDir, oldCA.invite(t)), enrolling(oldCA))
@@ -726,6 +757,8 @@ func TestMembershipReplacementNeedsWritable(t *testing.T) {
 // A worker whose settings fail at start does so before it enrolls, so a
 // misconfigured worker never uses up a single-use invite.
 func TestMembershipFailsBeforeEnrolling(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	fake := enrolling(ca)
 	cfg := workerConfig(t.TempDir(), ca.invite(t))
@@ -740,6 +773,8 @@ func TestMembershipFailsBeforeEnrolling(t *testing.T) {
 // share. A single-use invite then fails with the change to make (Spec 108
 // §Worker Files, §Configuration Conflicts).
 func TestMembershipUnwritableDataDir(t *testing.T) {
+	t.Parallel()
+
 	skipWithoutPermissions(t)
 	ca := newTestCA(t)
 	dataDir := t.TempDir()
@@ -766,6 +801,8 @@ func TestMembershipUnwritableDataDir(t *testing.T) {
 // taken, as on a read-only volume, the worker stops, with or without its
 // invite, instead of running beside another worker or enrolling again.
 func TestMembershipKeptCertificateNeedsLock(t *testing.T) {
+	t.Parallel()
+
 	skipWithoutPermissions(t)
 	ca := newTestCA(t)
 	invite := ca.invite(t)
@@ -789,6 +826,8 @@ func TestMembershipKeptCertificateNeedsLock(t *testing.T) {
 // A kept credential that cannot be read stops the worker, also when the
 // worker could start on the peer token instead (Spec 108 §Worker Start).
 func TestMembershipUnreadableCredential(t *testing.T) {
+	t.Parallel()
+
 	skipWithoutPermissions(t)
 	ca := newTestCA(t)
 	invite := ca.invite(t)
@@ -817,6 +856,8 @@ func TestMembershipUnreadableCredential(t *testing.T) {
 // A worker that enrolls but cannot keep its certificate says so, naming
 // the data directory as configured and no file inside it.
 func TestMembershipSaveFailure(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	dataDir := t.TempDir()
 	m, err := open(t, workerConfig(dataDir, ca.invite(t)), enrolling(ca))
@@ -833,6 +874,8 @@ func TestMembershipSaveFailure(t *testing.T) {
 // A save that a stop interrupted leaves its partial file, which the next
 // start removes, so no stray copy of the key stays behind.
 func TestMembershipRemovesInterruptedSave(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	dataDir := t.TempDir()
 	join(t, workerConfig(dataDir, ca.invite(t)), enrolling(ca))
@@ -847,6 +890,8 @@ func TestMembershipRemovesInterruptedSave(t *testing.T) {
 // Settings that contradict worker.invite stop the worker at start (Spec 108
 // §Configuration Conflicts).
 func TestMembershipConflicts(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	caFile := filepath.Join(t.TempDir(), "ca.crt")
 	require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}), 0o600))
@@ -869,6 +914,8 @@ func TestMembershipConflicts(t *testing.T) {
 // kept certificate under peer.insecure: true stays unused (Spec 108 §Worker
 // Lock, §Worker Start).
 func TestMembershipPeerToken(t *testing.T) {
+	t.Parallel()
+
 	dataDir := t.TempDir()
 	m, err := open(t, workerConfig(dataDir, ""), nil)
 	require.NoError(t, err)
@@ -893,6 +940,8 @@ func TestMembershipPeerToken(t *testing.T) {
 // as when it is paused. It takes the lock once the first releases it (Spec
 // 108 §Worker Lock).
 func TestCertificateLock(t *testing.T) {
+	t.Parallel()
+
 	dir := t.TempDir()
 	cannotLock := func(err error) error { return err }
 	first, err := lockCertificate(t.Context(), dir, testLockTiming, cannotLock)
@@ -926,6 +975,8 @@ var removedAnswer = status.Error(codes.Unauthenticated, "this worker was removed
 // different invite enrolls the worker again (Spec 108 §Removed Worker,
 // §Worker Start).
 func TestMembershipRemoved(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	invite := ca.invite(t)
 	dataDir := t.TempDir()
@@ -960,6 +1011,8 @@ func TestMembershipRemoved(t *testing.T) {
 // message, which later starts repeat without calling a coordinator (Spec 108
 // §Worker Start).
 func TestMembershipRemovedAtStart(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	dataDir := t.TempDir()
 	fake := &fakeEnroll{results: map[string][]any{coordinatorA: {ca, ca}}}
@@ -988,6 +1041,8 @@ func TestMembershipRemovedAtStart(t *testing.T) {
 // belongs to another Dagu, with the invite's message when it has an invite
 // from the certificate's CA (Spec 108 §Messages).
 func TestMembershipOtherDagu(t *testing.T) {
+	t.Parallel()
+
 	for _, tc := range []struct {
 		name       string
 		sameInvite bool
@@ -1021,6 +1076,8 @@ func TestMembershipOtherDagu(t *testing.T) {
 // membership stops on a refusal from any call of that client (Spec 108
 // §Removed Worker).
 func TestMembershipConnectKeepsClient(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	dataDir := t.TempDir()
 	fake := enrolling(ca)
@@ -1056,6 +1113,8 @@ func TestMembershipConnectKeepsClient(t *testing.T) {
 // termination log, at each start, with the change that stops the pod from
 // restarting. Elsewhere it writes nothing (Spec 108 §Removed Worker).
 func TestMembershipRemovedTerminationMessage(t *testing.T) {
+	t.Parallel()
+
 	for name, kubernetes := range map[string]bool{"Kubernetes": true, "Host": false} {
 		t.Run(name, func(t *testing.T) {
 			ca := newTestCA(t)
@@ -1175,6 +1234,8 @@ func TestCoordinatorClientConfigRefused(t *testing.T) {
 // refuses, with the same messages, and names no path (Spec 108
 // §Configuration Conflicts, §Worker Files).
 func TestCoordinatorClientConfigRefusals(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	caFile := filepath.Join(t.TempDir(), "ca.crt")
 	require.NoError(t, os.WriteFile(caFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: ca.cert.Raw}), 0o600))
@@ -1206,6 +1267,8 @@ func TestCoordinatorClientConfigRefusals(t *testing.T) {
 // that a signal or a kill ends right after it still exits at its next start
 // (Spec 108 §Removed Worker).
 func TestMembershipRevoked(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	invite := ca.invite(t)
 	dataDir := t.TempDir()
@@ -1246,6 +1309,8 @@ func TestMembershipRevoked(t *testing.T) {
 // cancels the start is still recorded, so the next start exits (Spec 108
 // §Worker Start).
 func TestMembershipRemovedAtStartWithSignal(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	invite := ca.invite(t)
 	dataDir := t.TempDir()
@@ -1269,6 +1334,8 @@ func TestMembershipRemovedAtStartWithSignal(t *testing.T) {
 // A removal the worker cannot keep is logged without a path, and the worker
 // still exits with its message (Spec 108 §Removed Worker).
 func TestMembershipRemovalRecordFailure(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	dataDir := t.TempDir()
 	fake := enrolling(ca)
@@ -1299,6 +1366,8 @@ type valueClient struct {
 // and a second membership binds its own worker only (Spec 108 §Removed
 // Worker).
 func TestWorkerMembership(t *testing.T) {
+	t.Parallel()
+
 	ca := newTestCA(t)
 	first, second := enrolling(ca), enrolling(ca)
 	a, err := open(t, workerConfig(t.TempDir(), ca.invite(t)), first)
@@ -1322,6 +1391,8 @@ func TestWorkerMembership(t *testing.T) {
 // so a restart with the same settings does not find the removed one (Spec 108
 // §Worker Start).
 func TestMembershipRemovedReplacementNeedsWritable(t *testing.T) {
+	t.Parallel()
+
 	for name, recorded := range map[string]bool{"Recorded": true, "AtStart": false} {
 		t.Run(name, func(t *testing.T) {
 			ca := newTestCA(t)

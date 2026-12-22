@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Package mailbox reads and organizes email in an IMAP mailbox or, through the
@@ -162,6 +162,10 @@ func (c *Client) authenticate(ctx context.Context, account Account) error {
 		return errors.New("IMAP server does not offer AUTH=XOAUTH2")
 	}
 	if err := c.imap.Authenticate(&xoauth2Client{username: account.Username, token: token.AccessToken}); err != nil {
+		// A NO answer refuses the token; BAD and I/O errors do not.
+		if reply, ok := errors.AsType[*imap.Error](err); ok && reply.Type == imap.StatusResponseTypeNo {
+			return fmt.Errorf("authentication failed: %w: %w", mailer.ErrTokenRejected, err)
+		}
 		return fmt.Errorf("authentication failed: %w", err)
 	}
 	return nil

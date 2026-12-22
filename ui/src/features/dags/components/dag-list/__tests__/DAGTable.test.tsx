@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -29,6 +29,9 @@ import { PeekContext, type PeekController } from '@/features/peek/PeekContext';
 import { I18nProvider } from '@/i18n/I18nProvider';
 import { WorkspaceKind } from '@/lib/workspace';
 import DAGTable from '../DAGTable';
+import { preloadStaticCatalogs } from '@/test/catalogs';
+
+preloadStaticCatalogs();
 
 const api = vi.hoisted(() => ({ post: vi.fn() }));
 const recentRuns = vi.hoisted(() => ({
@@ -83,6 +86,7 @@ const auth = vi.hoisted(() => ({ canManageWebhooks: false }));
 vi.mock('@/contexts/AuthContext', () => ({
   useCanWrite: () => true,
   useCanManageWebhooks: () => auth.canManageWebhooks,
+  useWorkspaceExecuteCheck: () => () => true,
 }));
 
 // Reads the locale from stored preferences, as the app does.

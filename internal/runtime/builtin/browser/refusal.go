@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package browser
@@ -28,6 +28,13 @@ var challengeFrames = []challengeFrame{
 	{Kind: browserhost.BotCheckRecaptcha, Host: "recaptcha.net", Path: "/recaptcha/"},
 	{Kind: browserhost.BotCheckHCaptcha, Host: "hcaptcha.com", Path: "/"},
 	{Kind: browserhost.BotCheckTurnstile, Host: "challenges.cloudflare.com", Path: "/"},
+}
+
+// personBotChecks are the checks that pass only when a person answers them.
+var personBotChecks = map[string]bool{
+	browserhost.BotCheckAWSWAFCaptcha: true,
+	browserhost.BotCheckRecaptcha:     true,
+	browserhost.BotCheckHCaptcha:      true,
 }
 
 // botCheckPhrases says, by kind, how a page shows a bot check, with the

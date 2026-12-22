@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package distr_test
@@ -6,6 +6,7 @@ package distr_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -241,6 +242,8 @@ func artifactNoWriteCommand() string {
 }
 
 func TestExecution_StatusPushing(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("statusUpdatesPersistedToCoordinatorStore", func(t *testing.T) {
 		f := newTestFixture(t, `
 type: graph
@@ -270,6 +273,8 @@ steps:
 }
 
 func TestExecution_RemoteProfile(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	f := newTestFixture(t, fmt.Sprintf(`
 name: shared-nothing-profile
 labels:
@@ -375,6 +380,8 @@ func sharedNothingProfileCommand() string {
 }
 
 func TestExecution_LocalChild(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	f := newTestFixture(t, `
 name: shared-nothing-parent
 labels:
@@ -458,6 +465,8 @@ func sharedNothingChildCommand() string {
 }
 
 func TestExecution_LogStreaming(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("logsStreamedToCoordinatorFilesystem", func(t *testing.T) {
 		expectedOutput := "EXPECTED_OUTPUT_12345"
 		f := newTestFixture(t, `
@@ -482,6 +491,8 @@ steps:
 }
 
 func TestExecution_DistributedWorkerLogsVisibleFromCoordinator(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	firstStdout := "distributed-first-stdout"
 	firstStderr := "distributed-first-stderr"
 	secondStdout := "distributed-second-stdout"
@@ -539,6 +550,8 @@ steps:
 }
 
 func TestExecution_SmallDistributedWorkerLogsVisibleBeforeStepCompletes(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	stdoutMarker := "small-running-stdout-marker"
 	stderrMarker := "small-running-stderr-marker"
 	releasePath := filepath.Join(t.TempDir(), "release")
@@ -629,6 +642,8 @@ steps:
 }
 
 func TestExecution_LargeOutput(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("largeOutputStreamedCorrectly", func(t *testing.T) {
 		command := `      for i in $(seq 1 2000); do
         echo "Line $i: This is a test line to generate large output that exceeds the 64KB buffer size used in log streaming"
@@ -674,7 +689,10 @@ steps:
 }
 
 func TestExecution_Artifacts(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("workerUploadsArtifactsToCoordinatorFilesystem", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 name: worker-artifact-test
 worker_selector:
@@ -702,6 +720,7 @@ steps:
 	})
 
 	t.Run("workerFailedRunsStillUploadArtifactsToCoordinatorFilesystem", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 name: worker-failed-artifact-test
 worker_selector:
@@ -729,6 +748,7 @@ steps:
 	})
 
 	t.Run("workerCreatesEmptyArtifactDirectoryWhenNoFilesAreWritten", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 name: worker-empty-artifact-test
 worker_selector:
@@ -761,6 +781,7 @@ steps:
 	})
 
 	t.Run("workerResumesArtifactUploadAfterCoordinatorReplacement", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		const artifactSize = 4*1024*1024 + 1
 		f := newTestFixture(t, `
 name: coordinator-restart-artifact-test
@@ -803,6 +824,7 @@ steps:
 	})
 
 	t.Run("coordinatorRejectsStaleAttemptArtifactChunks", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 name: stale-attempt-artifact-test
 worker_selector:
@@ -849,6 +871,8 @@ steps:
 // worker's run relative to its directories, and they still name the files
 // the worker sent.
 func TestExecution_RunPathsWithProjects(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	stdout, stderr, artifact := "run-paths-stdout", "run-paths-stderr", "run-paths-artifact"
 	f := newTestFixture(t, `
 name: run-paths-test
@@ -883,6 +907,10 @@ steps:
 
 	var statusFiles []string
 	require.NoError(t, filepath.WalkDir(f.coord.Config.Paths.DAGRunsDir, func(path string, d os.DirEntry, err error) error {
+		// Lock directories come and go while the walk reads them.
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
 		if err == nil && d.Name() == filedagrun.JSONLStatusFile && strings.Contains(path, status.DAGRunID) {
 			statusFiles = append(statusFiles, path)
 		}
@@ -898,7 +926,10 @@ steps:
 }
 
 func TestExecution_StartCommand(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("directStartCommandExecution", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 type: graph
 name: direct-start-test
@@ -925,6 +956,7 @@ steps:
 	})
 
 	t.Run("directStartCommandExecution_NoNameField", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 type: graph
 worker_selector:
@@ -951,6 +983,8 @@ steps:
 }
 
 func TestExecution_LabelsPropagation(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("labelsPreservedThroughCoordinator", func(t *testing.T) {
 		f := newTestFixture(t, `
 type: graph
@@ -977,6 +1011,8 @@ steps:
 }
 
 func TestExecution_WorkDir(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("workerWorkDir", func(t *testing.T) {
 		f := newTestFixture(t, `
 type: graph
@@ -1006,6 +1042,8 @@ steps:
 }
 
 func TestExecution_FileDependencies(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	const (
 		dependencyPath    = "fixtures/message.txt"
 		dependencyContent = "dependency from coordinator"
@@ -1092,7 +1130,10 @@ steps:
 }
 
 func TestExecution_QueueLifecycle(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("queueItemRemovedAfterSuccess", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 name: queue-cleanup-test
 worker_selector:
@@ -1119,6 +1160,7 @@ steps:
 	})
 
 	t.Run("queuedStatusBeforeSchedulerStarts", func(t *testing.T) {
+		parallelUnlessWindows(t)
 		f := newTestFixture(t, `
 type: graph
 name: scheduler-process-test
@@ -1151,6 +1193,8 @@ steps:
 }
 
 func TestExecution_QueuedCatchupHappyPath(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	t.Run("distributedWorkerPreservesCatchupMetadata", func(t *testing.T) {
 		scheduleTime := time.Date(2026, 3, 13, 10, 0, 0, 0, time.UTC)
 		expectedOutput := "distributed-catchup-remote"

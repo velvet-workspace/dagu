@@ -1,11 +1,10 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec108_peer_transport_test
 
 import (
 	"bytes"
-	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -14,10 +13,8 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"slices"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -30,15 +27,25 @@ import (
 	coordinatorv1 "github.com/dagucloud/dagu/v2/proto/coordinator/v1"
 )
 
-// The server creates, lists, and deletes invites, reports join readiness,
-// and removes workers through its coordinator, which uses the CA it
-// generates. Only the create response contains the invite (Spec 108 §REST
-// API, §Secrets in Output).
-func TestInviteAPI(t *testing.T) {
+// TestWorkersAPI checks the workers routes of the server on one start-all,
+// whose coordinator uses a peer CA from dagu peer init.
+func TestWorkersAPI(t *testing.T) {
+	t.Parallel()
 	dagu := harness.NewRunner(t)
-	services := startStartAll(t, dagu, "DAGU_AUTH_MODE=none")
+	peer := newPeerFixture(t, dagu)
+	services := startStartAll(t, dagu, append(peer.env, "DAGU_AUTH_MODE=none")...)
 	defer services.process.Stop()
 
+	// The invites run first: the removals create an invite of their own.
+	t.Run("Invites", func(t *testing.T) { checkInvites(t, services) })
+	t.Run("Removals", func(t *testing.T) { checkRemovals(t, dagu, peer, services) })
+}
+
+// checkInvites checks that the server creates, lists, and deletes invites,
+// reports join readiness, and refuses removals it cannot pair. Only the
+// create response contains the invite (Spec 108 §REST API, §Secrets in
+// Output).
+func checkInvites(t *testing.T, services startAll) {
 	code, body := services.call(t, http.MethodPost, "/api/v1/workers/invites", `{"address": "192.168.1.20:50055"}`)
 	require.Equal(t, http.StatusCreated, code, body)
 	var created struct {
@@ -148,17 +155,14 @@ func (f peerFixture) enrollWorker(t *testing.T, addr, invite, id string) (coordi
 	return worker, cert.Subject.CommonName
 }
 
-// The server lists workers that joined with an invite with their
-// certificate and invite, and removes them through its coordinator: a
-// connected worker becomes removing, with finish or stop, and one that is
-// not connected is removed at once. A removal that names another
-// certificate is refused (Spec 108 §REST API, §Removal).
-func TestRemoveWorkerAPI(t *testing.T) {
-	dagu := harness.NewRunner(t)
-	peer := newPeerFixture(t, dagu)
-	services := startStartAll(t, dagu, append(peer.env, "DAGU_AUTH_MODE=none")...)
-	defer services.process.Stop()
-
+// checkRemovals checks that the server lists workers that joined with an
+// invite with their certificate and invite, and removes them through its
+// coordinator: a connected worker becomes removing, with finish or stop, and
+// one that is not connected is removed at once. A removal that names
+// another certificate is refused. When a removing worker is revoked is a
+// coordinator timer, which the coordinator's unit tests check on a fake
+// clock (Spec 108 §REST API, §Removal, §Workers List).
+func checkRemovals(t *testing.T, dagu *harness.Runner, peer peerFixture, services startAll) {
 	code, body := services.call(t, http.MethodPost, "/api/v1/workers/invites", `{"reusable": true}`)
 	require.Equal(t, http.StatusCreated, code, body)
 	var created struct {
@@ -169,26 +173,40 @@ func TestRemoveWorkerAPI(t *testing.T) {
 
 	certs := map[string]string{}
 	workers := map[string]coordinatorv1.CoordinatorServiceClient{}
-	for _, id := range []string{"finish", "stop", "offline"} {
+	for _, id := range []string{"finish", "stop", "idle", "offline"} {
 		workers[id], certs[id] = peer.enrollWorker(t, services.coordinator, created.Invite, id)
 	}
-	// Each connected worker holds a run of its own.
+	// The finish and stop workers each hold a run of their own.
 	held := map[string]*coordinatorv1.RunningTask{}
 	for _, id := range []string{"finish", "stop"} {
 		held[id] = services.holdRun(t, dagu, workers[id], id)
 	}
-	heartbeat := func(id string) *coordinatorv1.HeartbeatResponse {
+	// heartbeat reports the worker's held run, and renews the run's lease,
+	// as a worker does.
+	heartbeat := func(id string) (*coordinatorv1.HeartbeatResponse, error) {
+		var running []*coordinatorv1.RunningTask
+		if held[id] != nil {
+			running = append(running, held[id])
+		}
 		resp, err := workers[id].Heartbeat(callContext(t), &coordinatorv1.HeartbeatRequest{
 			WorkerId: id, Host: "host-" + id,
-			Stats: &coordinatorv1.WorkerStats{TotalPollers: 1, BusyPollers: 1, RunningTasks: []*coordinatorv1.RunningTask{held[id]}},
+			Stats: &coordinatorv1.WorkerStats{TotalPollers: 1, BusyPollers: int32(len(running)), RunningTasks: running},
 		})
-		require.NoError(t, err)
-		return resp
+		if err != nil || len(running) == 0 {
+			return resp, err
+		}
+		_, err = workers[id].RunHeartbeat(callContext(t), &coordinatorv1.RunHeartbeatRequest{WorkerId: id, RunningTasks: running})
+		return resp, err
 	}
-	for _, id := range []string{"finish", "stop"} {
-		assert.Empty(t, heartbeat(id).CancelledRuns, id)
+	cancelledRuns := func(id string) []*coordinatorv1.CancelledRun {
+		resp, err := heartbeat(id)
+		require.NoError(t, err, id)
+		return resp.CancelledRuns
 	}
-	for _, id := range []string{"finish", "stop"} {
+	for _, id := range []string{"finish", "stop", "idle"} {
+		assert.Empty(t, cancelledRuns(id), id)
+	}
+	for _, id := range []string{"finish", "stop", "idle"} {
 		listed := services.waitForWorker(t, id)
 		assert.Equal(t, "certificate", listed.Connection, id)
 		assert.Equal(t, certs[id], listed.CertificateID, id)
@@ -206,22 +224,24 @@ func TestRemoveWorkerAPI(t *testing.T) {
 	for _, tt := range []struct{ id, runs, state string }{
 		{"finish", "finish", "removing"},
 		{"stop", "stop", "removing"},
+		{"idle", "finish", "removing"},
 		{"offline", "finish", "removed"},
 	} {
 		code, body = remove(tt.id, certs[tt.id], tt.runs)
 		require.Equal(t, http.StatusOK, code, body)
 		assert.JSONEq(t, `{"state": "`+tt.state+`"}`, body, tt.id)
 	}
-	for _, id := range []string{"finish", "stop"} {
+	for _, id := range []string{"finish", "stop", "idle"} {
 		assert.True(t, services.waitForWorker(t, id).Removing, id)
 	}
 	// A stop that pairs the finish worker's certificate with another worker
 	// changes nothing.
 	code, body = remove("stop", certs["finish"], "stop")
 	assert.Equal(t, http.StatusConflict, code, body)
-	// Only stop asks the worker to cancel the run it holds.
-	assert.Empty(t, heartbeat("finish").CancelledRuns)
-	cancelled := heartbeat("stop").CancelledRuns
+	// Only stop asks the worker to cancel the run it holds, which still
+	// reports.
+	assert.Empty(t, cancelledRuns("finish"))
+	cancelled := cancelledRuns("stop")
 	require.Len(t, cancelled, 1)
 	assert.Equal(t, held["stop"].AttemptKey, cancelled[0].AttemptKey)
 	_, err := workers["offline"].GetWorkers(callContext(t), &coordinatorv1.GetWorkersRequest{})
@@ -258,60 +278,4 @@ func (s startAll) holdRun(t *testing.T, dagu *harness.Runner, worker coordinator
 	require.NoError(t, err)
 	require.True(t, ack.Accepted, id)
 	return &coordinatorv1.RunningTask{DagName: "held_" + id, DagRunId: task.DagRunId, AttemptKey: task.AttemptKey}
-}
-
-// removingMinimum is how long a certificate stays removing at least.
-const removingMinimum = 30 * time.Second
-
-// A removed worker leaves the workers list once its certificate is revoked,
-// though its heartbeat row stays until stale cleanup, and shows removing
-// until then (Spec 108 §Workers List).
-func TestRemovedWorkerLeavesList(t *testing.T) {
-	dagu := harness.NewRunner(t)
-	peer := newPeerFixture(t, dagu)
-	services := startStartAll(t, dagu, append(peer.env, "DAGU_AUTH_MODE=none")...)
-	defer services.process.Stop()
-
-	code, body := services.call(t, http.MethodPost, "/api/v1/workers/invites", `{}`)
-	require.Equal(t, http.StatusCreated, code, body)
-	var created struct {
-		Invite string `json:"invite"`
-	}
-	require.NoError(t, json.Unmarshal([]byte(body), &created))
-	worker, certID := peer.enrollWorker(t, services.coordinator, created.Invite, "idle")
-	heartbeat := func() error {
-		_, err := worker.Heartbeat(callContext(t), &coordinatorv1.HeartbeatRequest{WorkerId: "idle", Host: "host-idle"})
-		return err
-	}
-	require.NoError(t, heartbeat())
-	services.waitForWorker(t, "idle")
-
-	code, body = services.call(t, http.MethodPost, "/api/v1/workers/removals", `{"workerId": "idle", "certificateId": "`+certID+`"}`)
-	require.Equal(t, http.StatusOK, code, body)
-	assert.True(t, services.waitForWorker(t, "idle").Removing)
-
-	// A worker that holds no run is revoked once its removal is 30 seconds
-	// old, at a heartbeat.
-	ctx, cancel := context.WithTimeout(t.Context(), removingMinimum+harness.WaitTimeout(t))
-	defer cancel()
-	for {
-		_ = heartbeat()
-		var list struct {
-			Workers []listedWorker `json:"workers"`
-			Errors  []string       `json:"errors"`
-		}
-		require.NoError(t, services.get(ctx, "/api/v1/workers", &list))
-		require.Empty(t, list.Errors)
-		if !slices.ContainsFunc(list.Workers, func(w listedWorker) bool { return w.ID == "idle" }) {
-			break
-		}
-		select {
-		case <-ctx.Done():
-			t.Fatal("the workers list still lists the removed worker")
-		case <-time.After(time.Second):
-		}
-	}
-	err := heartbeat()
-	assert.Equal(t, codes.Unauthenticated, status.Code(err), "%v", err)
-	assert.Equal(t, "this worker was removed from the coordinator", status.Convert(err).Message())
 }

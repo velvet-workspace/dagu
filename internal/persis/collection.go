@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Package persis defines persistence contracts for Dagu's control plane.
@@ -25,6 +25,7 @@ const (
 	CollectionDAGRunLeases          = "dag_run_leases"
 	CollectionDAGSettings           = "dag_settings"
 	CollectionDAGState              = "dag_state"
+	CollectionGitSync               = "git_sync"
 	CollectionDispatchTasks         = "dispatch_tasks"
 	CollectionHostKeys              = "host_keys"
 	CollectionIncidents             = "incidents"
@@ -37,6 +38,7 @@ const (
 	CollectionRemoteNodes           = "remote_nodes"
 	CollectionSchedulerState        = "scheduler_state"
 	CollectionSecrets               = "secrets"
+	CollectionServiceAccounts       = "service_accounts"
 	CollectionUpgradeCheck          = "upgrade_check"
 	CollectionUsers                 = "users"
 	CollectionViews                 = "views"

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package distr_test
@@ -17,6 +17,8 @@ import (
 )
 
 func TestOneOffScheduleRunsDistributed(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	scheduledAt := time.Date(2026, 3, 29, 2, 10, 0, 0, time.UTC)
 	armedAt := scheduledAt.Add(-time.Minute)
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package browser
@@ -82,7 +82,8 @@ const (
 	// botCheckWait bounds how long an action waits for a bot check the site
 	// answered with to pass. A check that needs no person passes within
 	// seconds by loading the page it stood in for, as it would for a
-	// person waiting in front of the window.
+	// person waiting in front of the window; one that needs a person is
+	// not waited for.
 	botCheckWait = 10 * time.Second
 	// headlessScreenWidth and headlessScreenHeight size the screen a browser
 	// without a window reports: a common desktop's, or its window's when
@@ -403,7 +404,7 @@ func (l stagehandLauncher) startOnPort(ctx context.Context, opts launchOptions, 
 		proxy.DebugPort = port
 		launch.Args = append(launch.Args, proxy.ChromeArgs()...)
 	}
-	browser, err := stagehand.LaunchLocalBrowser(ctx, launch)
+	browser, err := launchLocal(ctx, launch)
 	if err != nil {
 		launchErr := fmt.Errorf("launch browser: %w%s", err, sandboxHint(opts.NoSandbox))
 		err = errors.Join(launchErr, endUnstartedBrowser(ctx, nil, cdpURL, opts.UserDataDir), killCertProxy(proxy))
@@ -585,6 +586,7 @@ func startEngine(ctx context.Context, browser *stagehand.Browser, cdpURL string,
 		pageCallTimeout: pageCallTimeout,
 		settleWait:      settleTimeout,
 		botCheckWait:    botCheckWait,
+		filePickerWait:  filePickerWait,
 	}
 	// An unanswered dialog blocks its page, and the runtime does not answer
 	// dialogs itself.
@@ -669,6 +671,9 @@ type stagehandEngine struct {
 	settleWait time.Duration
 	// botCheckWait bounds the wait for a bot check to pass.
 	botCheckWait time.Duration
+	// filePickerWait bounds the wait for the file picker an upload's click
+	// opens.
+	filePickerWait time.Duration
 	// certificateEventsSeen is the last certificate proxy event taken.
 	certificateEventsSeen int64
 	// slot is the open browser slot this process keeps for the browser
@@ -965,12 +970,13 @@ func (e *stagehandEngine) settle(ctx context.Context, limit time.Time) {
 	e.awaitBotCheck(ctx)
 }
 
-// awaitBotCheck waits, up to botCheckWait, while the page shows a bot check.
-// A check passes by loading another document, which settles in turn, and
-// may ask again. A check still shown when the wait ends is left to the
-// operations that follow.
+// awaitBotCheck waits, up to botCheckWait, while the page shows a bot check
+// that can pass without a person. A check passes by loading another
+// document, which settles in turn, and may ask again. A check still shown
+// when the wait ends, or one that needs a person, is left to the operations
+// that follow.
 func (e *stagehandEngine) awaitBotCheck(ctx context.Context) {
-	if !e.showsBotCheck(ctx) {
+	if !e.showsBotCheckToWaitFor(ctx) {
 		return
 	}
 	deadline := time.Now().Add(e.botCheckWait)
@@ -990,20 +996,21 @@ func (e *stagehandEngine) awaitBotCheck(ctx context.Context) {
 			settled = deadline
 		}
 		e.settleDocument(ctx, settled, time.Time{})
-		if !time.Now().Before(deadline) || !e.showsBotCheck(ctx) {
+		if !time.Now().Before(deadline) || !e.showsBotCheckToWaitFor(ctx) {
 			return
 		}
 		document = current
 	}
 }
 
-// showsBotCheck reports whether the page shows a bot check, reading it no
-// longer than a page settles, so a page that does not answer delays nothing.
-func (e *stagehandEngine) showsBotCheck(ctx context.Context) bool {
-	ctx, cancel := context.WithTimeout(ctx, e.settleWait)
+// showsBotCheckToWaitFor reports whether the page shows a bot check that can
+// pass without a person, reading it no longer than a page settles, so a page
+// that does not answer delays nothing.
+func (e *stagehandEngine) showsBotCheckToWaitFor(ctx context.Context) bool {
+	ctx, cancel := waitContext(ctx, time.Now().Add(e.settleWait))
 	defer cancel()
 	page, err := e.PageOutcome(ctx)
-	return err == nil && page.BotCheck != ""
+	return err == nil && page.BotCheck != "" && !personBotChecks[page.BotCheck]
 }
 
 // settleDocument waits, until deadline, for the document the page shows to
@@ -1909,9 +1916,62 @@ func onFreePort[T any](launch func(port int) (T, error)) (T, error) {
 			return zero, err
 		}
 		result, err := launch(port)
-		if err == nil || attempt == portAttempts || !(errors.Is(err, errPortTaken) || netutil.IsAddrInUse(err)) {
+		if err == nil || attempt == portAttempts || (!errors.Is(err, errPortTaken) && !netutil.IsAddrInUse(err)) {
 			return result, err
 		}
+	}
+}
+
+// fallbackPortPoll spaces a launch's looks for its browser at the IPv6
+// loopback address of its debugging port; see launchLocal.
+const fallbackPortPoll = 200 * time.Millisecond
+
+// launchLocal launches the browser launch describes through the SDK, which
+// waits for a browser's debugging server at 127.0.0.1 on launch.Port until
+// its start timeout. A browser that finds another process holding that
+// address serves the port at ::1 instead, where the SDK never looks. While
+// no browser answers at 127.0.0.1, the launch then ends that browser and
+// returns errPortTaken as soon as the browser on launch.UserDataDir answers
+// at ::1. A browser that answers at 127.0.0.1 lets the SDK go on, and
+// confirmLaunched tells whose it is.
+func launchLocal(ctx context.Context, launch *stagehand.LocalBrowserLaunchOptions) (*stagehand.Browser, error) {
+	port := strconv.Itoa(launch.Port)
+	primary := "http://" + net.JoinHostPort("127.0.0.1", port)
+	fallback := "http://" + net.JoinHostPort("::1", port)
+	launchCtx, cancel := context.WithCancelCause(ctx)
+	var watching sync.WaitGroup
+	watching.Go(func() { watchFallbackPort(launchCtx, cancel, primary, fallback, launch.UserDataDir) })
+	browser, err := stagehand.LaunchLocalBrowser(launchCtx, launch)
+	lost := errors.Is(context.Cause(launchCtx), errPortTaken)
+	cancel(nil)
+	watching.Wait()
+	if err != nil && lost {
+		// The SDK ends its browser when the launch ends while waiting for
+		// it, but leaves it running when the launch ends while connecting.
+		err = errors.Join(errPortTaken, err, endUnstartedBrowser(ctx, nil, fallback, launch.UserDataDir))
+	}
+	return browser, err
+}
+
+// watchFallbackPort cancels ctx with errPortTaken once the browser on
+// profileDir answers at fallback while no browser answers at primary. It
+// stops once one answers at primary.
+func watchFallbackPort(ctx context.Context, cancel context.CancelCauseFunc, primary, fallback, profileDir string) {
+	ticker := time.NewTicker(fallbackPortPoll)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		if owned, err := browserhost.UsesProfile(ctx, fallback, profileDir); err != nil || !owned {
+			continue
+		}
+		if _, err := browserhost.BrowserID(ctx, primary); err != nil {
+			cancel(errPortTaken)
+		}
+		return
 	}
 }
 
@@ -1919,7 +1979,7 @@ func onFreePort[T any](launch func(port int) (T, error)) (T, error) {
 // after a launch on it failed. A browser that loses its port after the launch
 // checked it never answers there, and the launch then fails on its wait.
 func markPortTaken(err error, port int) error {
-	if err == nil || netutil.IsAddrInUse(err) {
+	if err == nil || errors.Is(err, errPortTaken) || netutil.IsAddrInUse(err) {
 		return err
 	}
 	listener, listenErr := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))

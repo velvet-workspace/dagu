@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Package secret contains the team secret registry domain model.
@@ -52,7 +52,6 @@ var (
 	ErrInvalidWorkspace    = errors.New("invalid secret workspace")
 	ErrNoValue             = errors.New("secret has no value")
 	ErrNotFound            = errors.New("secret not found")
-	ErrReservedRef         = errors.New("secret ref is reserved for the AI feature")
 	ErrUnsupportedProvider = errors.New("secret provider is not supported for registry resolution")
 )
 

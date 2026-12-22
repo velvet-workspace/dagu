@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -334,17 +334,17 @@ function dagStatusView(
 }
 
 beforeEach(() => {
-  Object.defineProperty(window, 'matchMedia', {
-    writable: true,
-    value: vi.fn().mockImplementation((query: string) => ({
+  vi.stubGlobal(
+    'matchMedia',
+    vi.fn().mockImplementation((query: string) => ({
       matches: false,
       media: query,
       onchange: null,
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
       dispatchEvent: vi.fn(),
-    })),
-  });
+    }))
+  );
 });
 
 afterEach(() => {
@@ -373,6 +373,18 @@ describe('DAGStatus', () => {
     expect(screen.getByRole('button', { name: 'Retry resume' })).toBeVisible();
     rerender(dagStatusView({ ...pendingRun }, 'local', true));
     expect(screen.getByText('Approval saved; resume failed.')).toBeVisible();
+    rerender(
+      dagStatusView(
+        {
+          ...pendingRun,
+          status: Status.Queued,
+          approvalResumePending: true,
+        },
+        'local',
+        true
+      )
+    );
+    expect(screen.getByRole('button', { name: 'Retry resume' })).toBeVisible();
     rerender(
       dagStatusView(
         {
@@ -879,9 +891,7 @@ describe('DAGStatus', () => {
       expect(
         screen.queryByRole('link', { name: /Open run/ })
       ).not.toBeInTheDocument();
-      expect(
-        screen.queryByText(/are on the run page/)
-      ).not.toBeInTheDocument();
+      expect(screen.queryByText(/are on the run page/)).not.toBeInTheDocument();
     });
 
     // The conversation of a waiting agent needs the full view of the run.

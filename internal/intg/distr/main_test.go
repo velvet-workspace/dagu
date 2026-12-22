@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package distr_test
@@ -9,6 +9,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/test"
 )
 
+// The tests mostly wait on step processes, schedulers, and timers.
 func TestMain(m *testing.M) {
-	test.Main(m)
+	test.Main(m, test.WithParallelPerCPU(2))
 }

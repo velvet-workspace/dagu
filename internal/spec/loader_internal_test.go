@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec
@@ -133,7 +133,7 @@ func TestDecode(t *testing.T) {
 			},
 		})
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "forwardHeaders -> webhook.forward_headers")
+		assert.Contains(t, err.Error(), `webhook: unknown field "forwardHeaders". Did you mean "webhook.forward_headers"?`)
 	})
 }
 

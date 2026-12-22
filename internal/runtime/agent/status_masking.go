@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package agent
@@ -13,24 +13,82 @@ import (
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/collections"
 	"github.com/dagucloud/dagu/v2/internal/cmn/masking"
+	cmnvalue "github.com/dagucloud/dagu/v2/internal/cmn/value"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 )
 
 func (a *Agent) maskStatusSecrets(status *ir.DAGRunStatus) {
-	if a.secretMasker == nil {
+	masker := a.statusSecretMasker()
+	if masker == nil {
 		return
 	}
 
 	for _, node := range status.Nodes {
-		maskNodeSecrets(a.secretMasker, node)
+		maskNodeSecrets(masker, node)
 	}
-	maskNodeSecrets(a.secretMasker, status.OnInit)
-	maskNodeSecrets(a.secretMasker, status.OnExit)
-	maskNodeSecrets(a.secretMasker, status.OnSuccess)
-	maskNodeSecrets(a.secretMasker, status.OnFailure)
-	maskNodeSecrets(a.secretMasker, status.OnAbort)
-	maskNodeSecrets(a.secretMasker, status.OnWait)
-	status.Error = a.secretMasker.MaskString(status.Error)
+	maskNodeSecrets(masker, status.OnInit)
+	maskNodeSecrets(masker, status.OnExit)
+	maskNodeSecrets(masker, status.OnSuccess)
+	maskNodeSecrets(masker, status.OnFailure)
+	maskNodeSecrets(masker, status.OnAbort)
+	maskNodeSecrets(masker, status.OnWait)
+	status.Error = masker.MaskString(status.Error)
+}
+
+// statusSecretMasker returns the masker of the status. It also covers each
+// registry secret value that a step fetched when it started (Spec 103).
+func (a *Agent) statusSecretMasker() *masking.Masker {
+	a.secretMaskerMu.Lock()
+	defer a.secretMaskerMu.Unlock()
+	if fetched := a.runSecrets.Pairs(); len(fetched) != a.maskedFetched {
+		a.secretMasker = newStatusSecretMasker(append(slices.Clone(a.statusSecrets), fetched...))
+		a.maskedFetched = len(fetched)
+	}
+	return a.secretMasker
+}
+
+// maskSecrets returns text with each secret of the status masked.
+func (a *Agent) maskSecrets(text string) string {
+	if masker := a.statusSecretMasker(); masker != nil {
+		return masker.MaskString(text)
+	}
+	return text
+}
+
+// maskRunError returns err with each secret of the status masked in its
+// text. The result unwraps to err, so errors.Is and errors.As still match.
+func (a *Agent) maskRunError(err error) error {
+	if err == nil {
+		return nil
+	}
+	text := err.Error()
+	masked := a.maskSecrets(text)
+	if masked == text {
+		return err
+	}
+	return &maskedError{err: err, text: masked}
+}
+
+// maskedError is an error whose text holds each secret only masked.
+type maskedError struct {
+	err  error
+	text string
+}
+
+func (e *maskedError) Error() string { return e.text }
+
+func (e *maskedError) Unwrap() error { return e.err }
+
+// inheritedSecrets returns, as NAME=value, the secrets a child run inherits
+// from the scope of its parent run.
+func inheritedSecrets(entries []cmnvalue.EnvEntry) []string {
+	var secrets []string
+	for _, entry := range entries {
+		if entry.Source == cmnvalue.EnvSourceSecret {
+			secrets = append(secrets, entry.Key+"="+entry.Value)
+		}
+	}
+	return secrets
 }
 
 // newStatusSecretMasker returns a masker for run status. Stored outputs are

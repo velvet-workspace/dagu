@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -44,6 +44,8 @@ type WebhookProject struct {
 	// BaseConfig is the project's base config file, or "" when none
 	// applies.
 	BaseConfig string
+	// DAGsDir is the project's DAGs directory, which holds its skills.
+	DAGsDir string
 }
 
 // WebhookProjects finds the projects other than the default one that webhook
@@ -145,8 +147,14 @@ func (a *API) legacyWebhookProject(ctx context.Context, dagName string) (*Webhoo
 	}
 	target, err := a.webhookProjects.Migrated(ctx, dagName)
 	if err != nil {
-		logger.Error(ctx, "Webhook: failed to find the project of a migrated DAG", tag.Name(dagName), tag.Error(err))
-		return nil, webhookProjectUnavailable()
+		// As for a named project, a sender retries a request the server
+		// cannot serve yet.
+		logger.Warn(ctx, "Webhook: the project of a migrated DAG is not open", tag.Name(dagName), tag.Error(err))
+		return nil, &Error{
+			HTTPStatus: http.StatusServiceUnavailable,
+			Code:       api.ErrorCodeInternalError,
+			Message:    fmt.Sprintf("the project of DAG %s is not available yet", dagName),
+		}
 	}
 	if target == nil {
 		return a.defaultWebhookProject(), nil
@@ -185,6 +193,7 @@ func (a *API) defaultWebhookProject() *WebhookProject {
 		LogDir:           logDir,
 		ArtifactDir:      artifactDir,
 		BaseConfig:       a.config.Paths.BaseConfig,
+		DAGsDir:          a.config.Paths.DAGsDir,
 	}
 }
 
@@ -195,13 +204,6 @@ func (p *WebhookProject) runQueue() runQueue {
 		logDir:      p.LogDir,
 		artifactDir: p.ArtifactDir,
 		baseConfig:  p.BaseConfig,
-	}
-}
-
-func webhookProjectUnavailable() *Error {
-	return &Error{
-		HTTPStatus: http.StatusInternalServerError,
-		Code:       api.ErrorCodeInternalError,
-		Message:    "webhook validation failed",
+		dagsDir:     p.DAGsDir,
 	}
 }

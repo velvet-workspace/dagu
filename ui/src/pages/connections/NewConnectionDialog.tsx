@@ -1,10 +1,11 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
   ConnectionAccess,
   ConnectionProviderName,
-  ConnectionRedirectMode,
+  CreateConnectionRequestClient,
+  CreateConnectionRequestGrant,
   CreateOAuthAppRequestProvider,
   OAuthAppKind,
   OAuthAppStatus,
@@ -33,21 +34,58 @@ import {
   SelectValue,
 } from '@/components/ui/select';
 import { useIsAdmin } from '@/contexts/AuthContext';
+import {
+  useProjectLabel,
+  useProjects,
+  useRequestProject,
+} from '@/contexts/ProjectContext';
 import { useClient, useQuery } from '@/hooks/api';
 import { whenEnabled } from '@/hooks/queryUtils';
 import { useI18n } from '@/i18n/I18nProvider';
 import { cn } from '@/lib/utils';
 import { ExternalLink, Loader2 } from 'lucide-react';
 import React, { useEffect, useRef, useState } from 'react';
-import { Link, useNavigate } from 'react-router-dom';
 import { ScopeList } from './ConnectDialog';
 import {
-  type ConnectionPageState,
+  BLANK_URL,
+  EMPTY_MCP_DRAFT,
+  MCPConnectionStep,
+  type MCPDraft,
+  mcpDraftReady,
+  mcpRequest,
+} from './MCPSteps';
+import { ModelConnectionStep } from './ModelSteps';
+import {
+  EMPTY_OAUTH2_DRAFT,
+  OAuth2AppStep,
+  OAuth2ConnectionStep,
+  type OAuth2Draft,
+  defaultGrant,
+  oauth2DraftReady,
+} from './OAuth2Steps';
+import { MCPClientChoice, MCPCredential, MCP_CREDENTIALS } from './mcp';
+import {
+  EMPTY_MODEL_DRAFT,
+  type ModelDraft,
+  SHARED_KEY,
+  type ShareTarget,
+  modelDraftReady,
+  modelRequest,
+  shareRequest,
+  sharedKeyRequest,
+} from './model';
+import { fitsOAuth2, splitList, splitScopes } from './oauth2';
+import { SharePicker, shareable, useShareKey } from './SharedKeys';
+import { useStaticCredential } from './StaticCredential';
+import {
+  type Connection,
   CopyableValue,
   GLOBAL_WORKSPACE,
   LOCAL_NODE,
+  NameField,
   PROVIDER_LABELS,
-  connectionPath,
+  TokenReadWarning,
+  clientToRegister,
   signInRedirect,
 } from './shared';
 
@@ -55,8 +93,17 @@ type Preset = components['schemas']['ConnectionPreset'];
 type Provider = components['schemas']['ConnectionProvider'];
 type ProviderList = components['schemas']['ConnectionProviderListResponse'];
 type OAuthApp = components['schemas']['OAuthApp'];
+type CreateConnectionRequest = components['schemas']['CreateConnectionRequest'];
 
-type Step = 'gallery' | 'services' | 'agents' | 'app';
+type Step =
+  | 'gallery'
+  | 'services'
+  | 'agents'
+  | 'app'
+  | 'oauth2-app'
+  | 'oauth2-connection'
+  | 'mcp'
+  | 'model';
 
 // The rule of Spec 107, Names.
 const NAME_PATTERN = /^[a-z0-9][a-z0-9-]{0,62}$/;
@@ -76,13 +123,21 @@ const SERVICE_LABELS: Record<string, string> = {
   search: 'Search',
 };
 
-// M1 connects Google only; C20, C25, and C34 enable the other tiles.
-const GALLERY: { provider: ConnectionProviderName; enabled: boolean }[] = [
-  { provider: ConnectionProviderName.google, enabled: true },
-  { provider: ConnectionProviderName.microsoft, enabled: false },
-  { provider: ConnectionProviderName.mcp, enabled: false },
-  { provider: ConnectionProviderName.oauth2, enabled: false },
-];
+// The step at which each provider's wizard starts. A provider without a
+// wizard, or one the server cannot connect, shows as not available yet.
+const WIZARD_STARTS: Partial<Record<ConnectionProviderName, Step>> = {
+  [ConnectionProviderName.google]: 'services',
+  [ConnectionProviderName.mcp]: 'mcp',
+  [ConnectionProviderName.oauth2]: 'oauth2-app',
+  [ConnectionProviderName.model]: 'model',
+};
+
+/** Whether the dialog has a wizard that adds connections of provider. */
+export function hasWizard(provider: ConnectionProviderName): boolean {
+  return WIZARD_STARTS[provider] !== undefined;
+}
+
+const EVERY_PROVIDER = () => true;
 
 /** The scopes the chosen services ask for, with the provider's own. */
 function requestedScopes(
@@ -110,19 +165,6 @@ function enableApisUrl(presets: Preset[]): string | undefined {
   return `${url.origin}${url.pathname}?apiid=${apis.join(',')}`;
 }
 
-/**
- * The client an admin registers for this server: a web client when the
- * server receives the callback itself, else a desktop client for paste.
- */
-function clientToRegister(providers: ProviderList) {
-  const callback = providers.redirects.find(
-    (offer) => offer.mode === ConnectionRedirectMode.server_callback
-  );
-  return callback
-    ? { clientType: OAuthClientType.web, redirectUri: callback.redirectUri }
-    : { clientType: OAuthClientType.desktop, redirectUri: undefined };
-}
-
 /** Whether a connection of this server can sign in through the app. */
 function fits(app: OAuthApp, agent: boolean, providers: ProviderList): boolean {
   return (
@@ -130,6 +172,7 @@ function fits(app: OAuthApp, agent: boolean, providers: ProviderList): boolean {
     app.kind === OAuthAppKind.byo &&
     app.status === OAuthAppStatus.ok &&
     app.agent === agent &&
+    !!app.clientType &&
     !!signInRedirect(app.clientType, providers.redirects)
   );
 }
@@ -165,48 +208,147 @@ function clientFileType(text: string): OAuthClientType | null {
 
 /**
  * Adds a connection to a workspace: the provider gallery, then the Google
- * wizard's Services, Agents, and OAuth app steps. Creating the connection
- * opens its page, where the Consent and Done steps run in the connect
- * dialog.
+ * wizard's Services, Agents, and OAuth app steps, the OAuth2 wizard's
+ * OAuth app and connection steps, the MCP wizard's one step, whose client
+ * the server discovers as it creates the connection, or the model wizard's
+ * one step. Once created, the dialog closes and hands the connection to
+ * onCreated, whose Consent and Done steps run in the connect dialog. A
+ * client credentials connection fetches its token as it is created
+ * instead, a model connection holds its key once created, and a static
+ * mcp connection holds its credential and has its tools listed. With
+ * onShared, an admin may also create a shared key and share it, after
+ * which the dialog closes and hands onShared its name and whether the
+ * workspace got a connection on it.
  */
 export function NewConnectionDialog({
   workspace,
   existing,
+  offers = EVERY_PROVIDER,
+  mcpCredentials = MCP_CREDENTIALS,
   open,
   onClose,
+  onCreated,
+  onShared,
 }: {
   workspace: string;
   /** The names of the workspace's connections, which a new one cannot take. */
   existing: string[];
+  /** Whether the gallery offers provider; every provider by default. */
+  offers?: (provider: ConnectionProviderName) => boolean;
+  /**
+   * The credentials that the MCP wizard offers, which include Sign in, its
+   * first choice; every one by default.
+   */
+  mcpCredentials?: readonly MCPCredential[];
   open: boolean;
   onClose: () => void;
+  /** Called with the connection as the server created it, once closed. */
+  onCreated: (connection: Connection) => void;
+  /** Called once a shared key is shared, once closed. */
+  onShared?: (shared: { name: string; here: boolean }) => void;
 }): React.ReactElement {
   const { ts } = useI18n();
+  const projectLabel = useProjectLabel();
   const client = useClient();
-  const navigate = useNavigate();
   const [step, setStep] = useState<Step>('gallery');
   const [name, setName] = useState('');
   const [chosen, setChosen] = useState<Record<string, ConnectionAccess>>({});
   const [agent, setAgent] = useState<boolean | null>(null);
   const [appId, setAppId] = useState<string | null>(null);
+  const [oauth2, setOAuth2] = useState<OAuth2Draft>(EMPTY_OAUTH2_DRAFT);
+  const [mcp, setMCP] = useState<MCPDraft>(EMPTY_MCP_DRAFT);
+  // The MCP server URL, which past its host can hold a secret, and a
+  // static mcp credential stay in their fields until they are sent.
+  const urlRef = useRef<HTMLInputElement>(null);
+  const staticCredential = useStaticCredential();
+  const [model, setModel] = useState<ModelDraft>(EMPTY_MODEL_DRAFT);
+  // The model key stays in its field, out of any state, until it is sent.
+  const keyRef = useRef<HTMLInputElement>(null);
+  const [keyEntered, setKeyEntered] = useState(false);
+  const { enabled: projectsEnabled } = useProjects();
+  const requestProject = useRequestProject();
+  // The owner of the connections that the dialog adds, as Share names it.
+  const here = projectsEnabled ? requestProject : workspace;
+  // Until the person picks, a shared key goes to this owner alone.
+  const [pickedTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const shareTarget = pickedTarget ?? {
+    all: false,
+    projects: shareable(here, projectsEnabled) ? [here] : [],
+  };
+  // A shared key that the dialog created and has not yet shared, which a
+  // retry shares rather than creating it again.
+  const [unsharedKey, setUnsharedKey] = useState<OAuthApp | null>(null);
+  const shareKey = useShareKey();
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // Set when the server refused a CIMD client the user chose, which a DCR
+  // client may get past.
+  const [dcrOffered, setDCROffered] = useState(false);
   const {
     data: providers,
     error: providersError,
     mutate: reloadProviders,
   } = useQuery('/connection-providers', whenEnabled(open, QUERY));
+  const oauth2Wizard = step === 'oauth2-app' || step === 'oauth2-connection';
+  const mcpWizard = step === 'mcp';
+  const modelWizard = step === 'model';
+  // Fetched once per opening of the OAuth2 wizard, or once the MCP wizard
+  // asks for an app, and again only after an admin registers an app.
+  const {
+    data: appList,
+    error: appsError,
+    mutate: reloadApps,
+  } = useQuery(
+    '/oauth-apps',
+    whenEnabled(
+      open &&
+        (oauth2Wizard ||
+          (mcpWizard &&
+            mcp.credential === MCPCredential.signIn &&
+            mcp.client === MCPClientChoice.app)),
+      QUERY
+    )
+  );
+  const isAdmin = useIsAdmin();
+  // A created key that is not yet shared decides the path, whatever the
+  // draft became while it was created.
+  const sharing =
+    modelWizard &&
+    (unsharedKey !== null ||
+      (isAdmin && !!onShared && model.grant === SHARED_KEY));
+  // Only an app the OAuth app step offers can carry the wizard on.
+  const oauth2App =
+    oauth2Wizard && providers
+      ? appList?.apps.find(
+          (app) =>
+            app.id === appId &&
+            fitsOAuth2(app, isAdmin, providers.redirects, { deviceCode: true })
+        )
+      : undefined;
   const google = providers?.providers.find(
     (provider) => provider.name === ConnectionProviderName.google
   );
+  const modelPresets = providers?.providers.find(
+    (provider) => provider.name === ConnectionProviderName.model
+  )?.modelPresets;
   const presets = (google?.services ?? []).filter(
     (preset) => chosen[preset.name]
   );
   const nameValid = NAME_PATTERN.test(name);
-  const taken = existing.includes(name);
+  // A shared key may skip this workspace, so only Share refuses its name.
+  const taken = !sharing && existing.includes(name);
+  // A client credentials connection has its token once created, a model
+  // connection its key, and a static mcp connection its credential, so no
+  // sign-in follows.
+  const signsIn =
+    !modelWizard &&
+    (!mcpWizard || mcp.credential === MCPCredential.signIn) &&
+    (!oauth2Wizard ||
+      oauth2.grant !== CreateConnectionRequestGrant.client_credentials);
 
   function go(to: Step) {
     setError(null);
+    setDCROffered(false);
     setStep(to);
   }
 
@@ -216,7 +358,15 @@ export function NewConnectionDialog({
     setChosen({});
     setAgent(null);
     setAppId(null);
+    setOAuth2(EMPTY_OAUTH2_DRAFT);
+    setMCP(EMPTY_MCP_DRAFT);
+    staticCredential.reset();
+    setModel(EMPTY_MODEL_DRAFT);
+    setKeyEntered(false);
+    setShareTarget(null);
+    setUnsharedKey(null);
     setError(null);
+    setDCROffered(false);
     onClose();
   }
 
@@ -226,30 +376,115 @@ export function NewConnectionDialog({
     reset();
   }
 
-  async function create() {
-    if (!appId) return;
-    setCreating(true);
-    setError(null);
-    try {
-      const { error: apiError } = await client.POST('/connections', {
-        params: { query: { workspace, remoteNode: LOCAL_NODE } },
-        body: {
+  /** The wizard's create request, with draft as the MCP wizard's. */
+  function request(draft: MCPDraft): CreateConnectionRequest | null {
+    if (mcpWizard) {
+      return mcpRequest(
+        name,
+        draft,
+        urlRef.current?.value ?? '',
+        staticCredential.values(draft.credential)
+      );
+    }
+    if (modelWizard) {
+      return modelRequest(name, model, keyRef.current?.value ?? '');
+    }
+    if (!appId) return null;
+    return oauth2Wizard
+      ? {
+          name,
+          app: appId,
+          grant: oauth2.grant,
+          services: [],
+          scopes: splitScopes(oauth2.scopes),
+          boundHosts: splitList(oauth2.hosts),
+        }
+      : {
           name,
           app: appId,
           services: presets.map((preset) => ({
             name: preset.name,
             access: chosen[preset.name]!,
           })),
-        },
+        };
+  }
+
+  /**
+   * Creates the shared key, unless an earlier try did, and shares it. A
+   * refused share keeps the key, so the person may pick again.
+   */
+  async function createShared() {
+    setCreating(true);
+    setError(null);
+    try {
+      let app = unsharedKey;
+      if (!app) {
+        const { data, error: apiError } = await client
+          .POST('/oauth-apps', {
+            params: { query: { remoteNode: LOCAL_NODE } },
+            body: sharedKeyRequest(name, model, keyRef.current?.value ?? ''),
+          })
+          .finally(() => {
+            // The key has been sent once the create settles, so it leaves
+            // the field before Share starts.
+            if (keyRef.current) keyRef.current.value = '';
+            setKeyEntered(false);
+          });
+        if (apiError || !data) {
+          throw new Error(
+            apiError?.message || ts('Could not create the shared key.')
+          );
+        }
+        app = data;
+        setUnsharedKey(data);
+      }
+      const owners = await shareKey(app.id, shareTarget);
+      reset();
+      onShared?.({ name: app.name, here: owners.includes(here) });
+    } catch (err) {
+      setError(
+        err instanceof Error && err.message
+          ? err.message
+          : ts('Could not share the key.')
+      );
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function create(draft: MCPDraft = mcp) {
+    if (sharing) {
+      await createShared();
+      return;
+    }
+    const body = request(draft);
+    if (!body) return;
+    setCreating(true);
+    setError(null);
+    setDCROffered(false);
+    try {
+      const {
+        data,
+        error: apiError,
+        response,
+      } = await client.POST('/connections', {
+        params: { query: { workspace, remoteNode: LOCAL_NODE } },
+        body,
       });
-      if (apiError) {
+      if (apiError || !data) {
+        // A CIMD client that the authorization server does not take, or
+        // that this server has no public HTTPS URL for, fails with 400;
+        // failed discovery answers 502.
+        setDCROffered(
+          body.client === CreateConnectionRequestClient.cimd &&
+            response.status === 400
+        );
         throw new Error(
-          apiError.message || ts('Could not create the connection.')
+          apiError?.message || ts('Could not create the connection.')
         );
       }
-      const target = connectionPath(name, workspace);
       reset();
-      navigate(target, { state: { connect: true } as ConnectionPageState });
+      onCreated(data);
     } catch (err) {
       setError(
         err instanceof Error && err.message
@@ -258,6 +493,16 @@ export function NewConnectionDialog({
       );
     } finally {
       setCreating(false);
+      // Each request clears the key fields, so a retry asks for the key.
+      if (keyRef.current) keyRef.current.value = '';
+      setKeyEntered(false);
+      staticCredential.clear();
+      // A static connection's URL can hold a secret, so it leaves its
+      // field too.
+      if (mcpWizard && draft.credential !== MCPCredential.signIn) {
+        if (urlRef.current) urlRef.current.value = '';
+        setMCP((current) => ({ ...current, url: BLANK_URL }));
+      }
     }
   }
 
@@ -269,12 +514,44 @@ export function NewConnectionDialog({
     },
     agents: { ready: agent !== null, to: 'app' },
     app: { ready: !!appId },
+    'oauth2-app': { ready: !!oauth2App, to: 'oauth2-connection' },
+    'oauth2-connection': {
+      ready:
+        nameValid &&
+        !taken &&
+        !!oauth2App &&
+        !!providers &&
+        oauth2DraftReady(oauth2, oauth2App, providers),
+    },
+    mcp: {
+      ready:
+        nameValid &&
+        !taken &&
+        !!providers &&
+        mcpDraftReady(mcp, appList?.apps, providers.redirects) &&
+        staticCredential.ready(mcp.credential),
+    },
+    model: {
+      ready:
+        unsharedKey !== null
+          ? shareRequest(shareTarget) !== null
+          : nameValid &&
+            !taken &&
+            modelDraftReady(model, keyEntered) &&
+            (!sharing || shareRequest(shareTarget) !== null),
+    },
   };
   const back: Partial<Record<Step, Step>> = {
     services: 'gallery',
     agents: 'services',
     app: 'agents',
+    'oauth2-app': 'gallery',
+    'oauth2-connection': 'oauth2-app',
+    mcp: 'gallery',
+    model: 'gallery',
   };
+  const createStep =
+    step === 'app' || step === 'oauth2-connection' || mcpWizard || modelWizard;
 
   return (
     <Dialog open={open} onOpenChange={(isOpen) => !isOpen && close()}>
@@ -283,13 +560,23 @@ export function NewConnectionDialog({
           <DialogTitle>
             {step === 'gallery'
               ? ts('New connection')
-              : ts('Connect Google Workspace')}
+              : oauth2Wizard
+                ? ts('Connect an OAuth2 server')
+                : mcpWizard
+                  ? ts('Connect an MCP server')
+                  : modelWizard
+                    ? ts('Connect a model API')
+                    : ts('Connect Google Workspace')}
           </DialogTitle>
           <DialogDescription>
-            {ts('The connection belongs to workspace {workspace}.', {
-              workspace:
-                workspace === GLOBAL_WORKSPACE ? ts('Global') : workspace,
-            })}
+            {projectLabel
+              ? ts('The connection belongs to project {project}.', {
+                  project: projectLabel,
+                })
+              : ts('The connection belongs to workspace {workspace}.', {
+                  workspace:
+                    workspace === GLOBAL_WORKSPACE ? ts('Global') : workspace,
+                })}
           </DialogDescription>
         </DialogHeader>
 
@@ -297,9 +584,22 @@ export function NewConnectionDialog({
           {error && (
             <div
               role="alert"
-              className="rounded-md bg-destructive/10 p-2 text-destructive"
+              className="space-y-2 whitespace-normal break-words rounded-md bg-destructive/10 p-2 text-destructive"
             >
-              {error}
+              <p>{error}</p>
+              {dcrOffered && (
+                <Button
+                  size="sm"
+                  disabled={creating || !next.mcp.ready}
+                  onClick={() => {
+                    const draft = { ...mcp, client: MCPClientChoice.dcr };
+                    setMCP(draft);
+                    void create(draft);
+                  }}
+                >
+                  {ts('Try again with DCR')}
+                </Button>
+              )}
             </div>
           )}
           {!providers && providersError ? (
@@ -308,12 +608,28 @@ export function NewConnectionDialog({
               onRetry={() => void reloadProviders()}
             />
           ) : (
-            step !== 'gallery' &&
             !providers && (
               <p className="text-muted-foreground">{ts('Loading...')}</p>
             )
           )}
-          {step === 'gallery' && <Gallery onPick={() => go('services')} />}
+          {step === 'gallery' && providers && (
+            <Gallery
+              providers={providers.providers.filter((provider) =>
+                offers(provider.name)
+              )}
+              onPick={(start) => {
+                // Each wizard lists its own provider's apps, so an app
+                // picked in one never carries into the other.
+                setAppId(null);
+                setOAuth2(EMPTY_OAUTH2_DRAFT);
+                setMCP(EMPTY_MCP_DRAFT);
+                staticCredential.reset();
+                setModel(EMPTY_MODEL_DRAFT);
+                setKeyEntered(false);
+                go(start);
+              }}
+            />
+          )}
           {step === 'services' && google && (
             <ServicesStep
               provider={google}
@@ -344,10 +660,92 @@ export function NewConnectionDialog({
               onApp={setAppId}
             />
           )}
+          {step === 'oauth2-app' && providers && (
+            <OAuth2AppStep
+              providers={providers}
+              apps={appList?.apps}
+              loadError={appsError}
+              onRetry={() => reloadApps()}
+              appId={appId}
+              onApp={(app) => {
+                setAppId(app.id);
+                setOAuth2({ ...oauth2, grant: defaultGrant(app, providers) });
+              }}
+            />
+          )}
+          {step === 'oauth2-connection' && providers && oauth2App && (
+            <OAuth2ConnectionStep
+              app={oauth2App}
+              providers={providers}
+              workspace={workspace}
+              name={name}
+              nameValid={nameValid}
+              taken={taken}
+              onName={setName}
+              draft={oauth2}
+              onDraft={setOAuth2}
+            />
+          )}
+          {mcpWizard && providers && (
+            <MCPConnectionStep
+              workspace={workspace}
+              name={name}
+              nameValid={nameValid}
+              taken={taken}
+              onName={setName}
+              draft={mcp}
+              onDraft={setMCP}
+              urlRef={urlRef}
+              credential={staticCredential}
+              credentials={mcpCredentials}
+              apps={appList?.apps}
+              appsError={appsError}
+              onRetryApps={() => void reloadApps()}
+              redirects={providers.redirects}
+            />
+          )}
+          {modelWizard && unsharedKey && (
+            <>
+              <p role="status" className="rounded-md bg-muted p-2">
+                {ts(
+                  'Dagu created the shared key {name}. Pick where to share it, or close and share it later from Shared keys.',
+                  { name: unsharedKey.name }
+                )}
+              </p>
+              <SharePicker
+                target={shareTarget}
+                onTarget={setShareTarget}
+                disabled={creating}
+              />
+            </>
+          )}
+          {modelWizard && modelPresets && !unsharedKey && (
+            <ModelConnectionStep
+              workspace={workspace}
+              name={name}
+              nameValid={nameValid}
+              taken={taken}
+              onName={setName}
+              presets={modelPresets}
+              draft={model}
+              onDraft={setModel}
+              keyRef={keyRef}
+              onKeyEntered={setKeyEntered}
+              share={
+                isAdmin && onShared ? (
+                  <SharePicker
+                    target={shareTarget}
+                    onTarget={setShareTarget}
+                    disabled={creating}
+                  />
+                ) : undefined
+              }
+            />
+          )}
         </div>
 
         <DialogFooter>
-          {back[step] ? (
+          {back[step] && !unsharedKey ? (
             <Button
               type="button"
               variant="ghost"
@@ -361,14 +759,20 @@ export function NewConnectionDialog({
               {ts('Cancel')}
             </Button>
           )}
-          {step === 'app' ? (
+          {createStep ? (
             <Button
               variant="primary"
-              disabled={!next.app.ready || creating}
+              disabled={!next[step].ready || creating}
               onClick={() => void create()}
             >
               {creating && <Loader2 className="h-4 w-4 animate-spin" />}
-              {ts('Create and sign in')}
+              {unsharedKey
+                ? ts('Share')
+                : sharing
+                  ? ts('Create and share')
+                  : signsIn
+                    ? ts('Create and sign in')
+                    : ts('Create')}
             </Button>
           ) : step !== 'gallery' ? (
             <Button
@@ -385,28 +789,55 @@ export function NewConnectionDialog({
   );
 }
 
-function Gallery({ onPick }: { onPick: () => void }): React.ReactElement {
+/** One tile for each provider the server lists, in its order. */
+function Gallery({
+  providers,
+  onPick,
+}: {
+  providers: Provider[];
+  onPick: (start: Step) => void;
+}): React.ReactElement {
   const { ts } = useI18n();
+  const descriptions: Partial<Record<ConnectionProviderName, string>> = {
+    [ConnectionProviderName.google]: ts(
+      'Gmail, Calendar, Drive, Docs, and more.'
+    ),
+    [ConnectionProviderName.oauth2]: ts(
+      'Any OAuth 2.0 server, by its endpoints, scopes, and hosts.'
+    ),
+    [ConnectionProviderName.mcp]: ts(
+      'Any remote MCP server, by its URL, with a sign-in, a token, or headers.'
+    ),
+    [ConnectionProviderName.model]: ts(
+      'Anthropic, OpenAI, a local model, and more, by API key.'
+    ),
+  };
   return (
     <div className="grid gap-2 sm:grid-cols-2">
-      {GALLERY.map((tile) => (
-        <button
-          key={tile.provider}
-          type="button"
-          disabled={!tile.enabled}
-          onClick={onPick}
-          className="rounded-md border border-border bg-card px-3 py-2 text-left transition-colors enabled:hover:border-border-strong enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          <span className="block font-medium">
-            {PROVIDER_LABELS[tile.provider]}
-          </span>
-          <span className="block text-xs text-muted-foreground">
-            {tile.enabled
-              ? ts('Gmail, Calendar, Drive, Docs, and more.')
-              : ts('Not available yet.')}
-          </span>
-        </button>
-      ))}
+      {providers.map(({ name: provider, available }) => {
+        // An older server sends no flag and lists only what it connects.
+        const start = available !== false ? WIZARD_STARTS[provider] : undefined;
+        return (
+          <button
+            key={provider}
+            type="button"
+            disabled={!start}
+            onClick={() => start && onPick(start)}
+            className="rounded-md border border-border bg-card px-3 py-2 text-left transition-colors enabled:hover:border-border-strong enabled:hover:bg-muted disabled:cursor-not-allowed disabled:opacity-60"
+          >
+            <span className="block font-medium">
+              {provider === ConnectionProviderName.oauth2
+                ? ts('Custom OAuth2')
+                : provider === ConnectionProviderName.mcp
+                  ? ts('Any MCP server')
+                  : PROVIDER_LABELS[provider]}
+            </span>
+            <span className="block text-xs text-muted-foreground">
+              {start ? descriptions[provider] : ts('Not available yet.')}
+            </span>
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -432,7 +863,6 @@ function ServicesStep({
 }): React.ReactElement {
   const { ts } = useI18n();
   const scopes = requestedScopes(provider, chosen);
-  const invalid = name !== '' && !nameValid;
 
   function toggle(service: string, on: boolean) {
     const nextChosen = { ...chosen };
@@ -443,48 +873,14 @@ function ServicesStep({
 
   return (
     <div className="space-y-3">
-      <div className="space-y-1.5">
-        <Label htmlFor="connection-name">{ts('Name')}</Label>
-        <Input
-          id="connection-name"
-          value={name}
-          onChange={(event) => onName(event.target.value)}
-          placeholder="work-google"
-          autoComplete="off"
-          className="h-8"
-          aria-invalid={invalid || taken}
-          aria-describedby={
-            invalid || taken
-              ? 'connection-name-error connection-name-hint'
-              : 'connection-name-hint'
-          }
-        />
-        {invalid && (
-          <p id="connection-name-error" className="text-xs text-destructive">
-            {ts(
-              'Use only lowercase letters, digits, and hyphens, and start with a letter or digit.'
-            )}
-          </p>
-        )}
-        {taken && (
-          <p id="connection-name-error" className="text-xs text-destructive">
-            {ts('This workspace already has a connection named {name}.', {
-              name,
-            })}{' '}
-            <Link
-              to={connectionPath(name, workspace)}
-              className="font-medium underline"
-            >
-              {ts('Open it')}
-            </Link>
-          </p>
-        )}
-        <p id="connection-name-hint" className="text-xs text-muted-foreground">
-          {ts(
-            'DAGs name the connection with this. Up to 63 lowercase letters, digits, and hyphens, starting with a letter or digit.'
-          )}
-        </p>
-      </div>
+      <NameField
+        workspace={workspace}
+        name={name}
+        nameValid={nameValid}
+        taken={taken}
+        onName={onName}
+        placeholder="work-google"
+      />
 
       <fieldset className="space-y-1.5">
         <legend className="mb-1 text-sm font-medium">{ts('Services')}</legend>
@@ -705,7 +1101,7 @@ function AppStep({
       {selected && (
         <CopyableValue
           label={ts('Client ID, which a Workspace admin may have to trust')}
-          value={selected.clientId}
+          value={selected.clientId ?? ''}
         />
       )}
 
@@ -733,11 +1129,7 @@ function AppStep({
         apps.length === 0 && <AskAdmin providers={providers} agent={agent} />
       )}
 
-      <p className="rounded-md bg-warning/10 p-2 text-xs">
-        {ts(
-          'DAGs that run on this server, rather than on a worker, run as Dagu’s user, so their authors can read this connection’s tokens.'
-        )}
-      </p>
+      <TokenReadWarning />
     </div>
   );
 }

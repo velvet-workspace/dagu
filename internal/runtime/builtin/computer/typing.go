@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package computer
@@ -6,6 +6,7 @@ package computer
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -47,14 +48,14 @@ func (r *run) typedField(action computeruse.Action) (desktop.Element, bool) {
 // after, as a password field always does, says nothing.
 func (r *run) reportTyped(ctx context.Context, result *computeruse.Result, before desktop.Element, text string) {
 	var after desktop.Element
-	for deadline := time.Now().Add(typedSettle); ; {
+	for deadline := time.Now().Add(r.exec.pacing.typed); ; {
 		e, err := r.focusedElement()
 		if err != nil || !slices.Equal(e.Path, before.Path) {
 			// The focus moved, so the field is no longer the one typed in.
 			return
 		}
 		after = e
-		if e.Value != before.Value || !time.Now().Before(deadline) || sleep(ctx, typedPoll) != nil {
+		if e.Value != before.Value || !time.Now().Before(deadline) || sleep(ctx, r.exec.pacing.typedPoll) != nil {
 			break
 		}
 	}
@@ -129,13 +130,29 @@ func (l *actLoop) typeElement(ctx context.Context, els desktop.Elements, action 
 		return nil, result
 	}
 	text := l.r.substitute(action.Text)
-	field := l.r.recordElement(e, nil, l.r.driver.WindowAt(elementCentre(e)).App)
+	field := l.r.recordElement(e, nil, l.r.appAt(elementCentre(e)))
 	// A field the step cannot find again cannot be read back, and a line
 	// break or a tab is a key the window acts on, so either is typed.
 	if field != nil && !strings.ContainsAny(text, "\r\n\t") {
 		set, err := l.setField(ctx, els, e, *field, text)
+		// A field whose window comes forward to take a value takes it
+		// once the act holds the desktop and that window is in front.
+		if errors.Is(err, desktop.ErrForeground) {
+			if err := l.takeScreen(ctx); err != nil {
+				result.Error = l.r.masker.MaskString(err.Error())
+				return nil, result
+			}
+			if own, owned := l.r.elementOffLimits(e); owned {
+				result.Error = l.r.offLimitsMessage(own)
+				return nil, result
+			}
+			set, err = l.setField(ctx, els, e, *field, text)
+		}
 		if err != nil {
-			result.Error = l.r.masker.MaskString(err.Error())
+			// A field that refuses the text gives no error, so this one
+			// came once the field may have taken it.
+			l.touched = true
+			result.Error = l.r.masker.MaskString(err.Error()) + ". The field may have taken the text; read it before typing it again."
 			return nil, result
 		}
 		if set != nil {
@@ -147,6 +164,16 @@ func (l *actLoop) typeElement(ctx context.Context, els desktop.Elements, action 
 			recorded.Invoked = true
 			return []recordedAction{recorded}, result
 		}
+	}
+	// The keys go to the window in front, so the act holds the desktop for
+	// them.
+	if err := l.takeScreen(ctx); err != nil {
+		result.Error = l.r.masker.MaskString(err.Error())
+		return nil, result
+	}
+	if own, owned := l.r.elementOffLimits(e); owned {
+		result.Error = l.r.offLimitsMessage(own)
+		return nil, result
 	}
 	if err := els.Focus(e); err != nil {
 		result.Error = l.r.masker.MaskString(err.Error())
@@ -210,7 +237,7 @@ func (l *actLoop) reportEmptied(ctx context.Context, callID string, e desktop.El
 		return result
 	}
 	name := l.r.masker.MaskString(cmp.Or(e.Name, e.Label, "the field"))
-	for deadline := time.Now().Add(typedSettle); ; {
+	for deadline := time.Now().Add(l.r.exec.pacing.typed); ; {
 		field, err := l.r.focusedElement()
 		if err != nil || !slices.Equal(field.Path, e.Path) {
 			return result
@@ -219,7 +246,7 @@ func (l *actLoop) reportEmptied(ctx context.Context, callID string, e desktop.El
 			result.Output = name + " is now empty"
 			return result
 		}
-		if !time.Now().Before(deadline) || sleep(ctx, typedPoll) != nil {
+		if !time.Now().Before(deadline) || sleep(ctx, l.r.exec.pacing.typedPoll) != nil {
 			result.Error = fmt.Sprintf("the text of %s was not deleted; it still shows %q", name, l.r.modelValue(field, ""))
 			return result
 		}
@@ -254,12 +281,12 @@ func (r *run) notReplaced(ctx context.Context, e desktop.Element, text string) (
 	if strings.ContainsAny(text, "\r\n\t") {
 		return desktop.Element{}, false
 	}
-	for deadline := time.Now().Add(typedSettle); ; {
+	for deadline := time.Now().Add(r.exec.pacing.typed); ; {
 		field, err := r.focusedElement()
 		if err != nil || !slices.Equal(field.Path, e.Path) || field.Value == "" && e.Value == "" || showsReplaced(field.Value, text) {
 			return desktop.Element{}, false
 		}
-		if !time.Now().Before(deadline) || sleep(ctx, typedPoll) != nil {
+		if !time.Now().Before(deadline) || sleep(ctx, r.exec.pacing.typedPoll) != nil {
 			return field, true
 		}
 	}
@@ -270,8 +297,12 @@ func (r *run) notReplaced(ctx context.Context, e desktop.Element, text string) (
 // that refuses the value is left as it was; one that takes it but reads
 // back something else, as a field that hides or reformats what it is
 // given does, is emptied, so the text typed after replaces what it held.
+// desktop.ErrForeground comes back from a field the act must hold the
+// desktop to set.
 func (l *actLoop) setField(ctx context.Context, els desktop.Elements, e desktop.Element, field recordedElement, text string) (*desktop.Element, error) {
 	switch err := l.r.applyPattern(els, e, desktop.PatternSetValue, text); {
+	case errors.Is(err, desktop.ErrForeground) && l.r.lease == nil:
+		return nil, err
 	case desktop.Refused(err):
 		return nil, nil
 	case err != nil:
@@ -289,7 +320,7 @@ func (l *actLoop) setField(ctx context.Context, els desktop.Elements, e desktop.
 // not, as a field that hides or reformats what it is given does.
 func (r *run) readBack(ctx context.Context, els desktop.Elements, field recordedElement, text string) (*desktop.Element, error) {
 	want := desktop.NormalizeText(text)
-	for deadline := time.Now().Add(typedSettle); ; {
+	for deadline := time.Now().Add(r.exec.pacing.typed); ; {
 		found, reason, err := r.lookRecorded(els, field)
 		if err != nil {
 			return nil, err
@@ -300,7 +331,7 @@ func (r *run) readBack(ctx context.Context, els desktop.Elements, field recorded
 		if !time.Now().Before(deadline) {
 			return nil, nil
 		}
-		if err := sleep(ctx, typedPoll); err != nil {
+		if err := sleep(ctx, r.exec.pacing.typedPoll); err != nil {
 			return nil, err
 		}
 	}

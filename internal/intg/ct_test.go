@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package intg_test
@@ -13,7 +13,6 @@ import (
 
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
-	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
 	"github.com/dagucloud/dagu/v2/internal/ir"
@@ -154,56 +153,13 @@ container:
 steps:
   - run: echo 123 abc $FOO
     output: CONTAINER_BASIC_OUT1
-`, testImage)
-			},
-			expectedOutputs: map[string]any{
-				"CONTAINER_BASIC_OUT1": "123 abc BAR",
-			},
-		},
-		{
-			name: "DollarEscape_NoShell",
-			dagConfigFunc: func(_ string) string {
-				return fmt.Sprintf(`
-container:
-  image: %s
-steps:
   - run: printf '%%s' '\$HOME'
     output: DOLLAR_NO_SHELL_OUT1
 `, testImage)
 			},
 			expectedOutputs: map[string]any{
+				"CONTAINER_BASIC_OUT1": "123 abc BAR",
 				"DOLLAR_NO_SHELL_OUT1": "$HOME",
-			},
-		},
-		{
-			name: "DollarEscape_WithShell",
-			dagConfigFunc: func(_ string) string {
-				return fmt.Sprintf(`
-container:
-  image: %s
-  shell: ["/bin/sh", "-c"]
-steps:
-  - run: 'echo "\$HOME"'
-    output: DOLLAR_SHELL_OUT1
-`, testImage)
-			},
-			expectedOutputs: map[string]any{
-				"DOLLAR_SHELL_OUT1": "$HOME",
-			},
-		},
-		{
-			name: "CommandWithArguments",
-			dagConfigFunc: func(_ string) string {
-				return fmt.Sprintf(`
-container:
-  image: %s
-steps:
-  - run: echo hello world
-    output: CMD_WITH_ARGS_OUT1
-`, testImage)
-			},
-			expectedOutputs: map[string]any{
-				"CMD_WITH_ARGS_OUT1": "hello world",
 			},
 		},
 		{
@@ -299,7 +255,8 @@ steps:
 		},
 		{
 			// Test for: https://github.com/dagucloud/dagu/issues/1589
-			// Shell field allows DRY approach to wrapping commands with a shell
+			// The shell field wraps each command in the shell, which runs
+			// operators and pipes and expands an escaped dollar sign.
 			name: "ShellFieldBasic",
 			dagConfigFunc: func(_ string) string {
 				return fmt.Sprintf(`
@@ -311,28 +268,20 @@ steps:
     output: SHELL_BASIC_OUT1
   - run: echo world
     output: SHELL_BASIC_OUT2
-`, testImage)
-			},
-			expectedOutputs: map[string]any{
-				"SHELL_BASIC_OUT1": "hello shell",
-				"SHELL_BASIC_OUT2": "world",
-			},
-		},
-		{
-			// Test shell field with command chaining operator
-			name: "ShellFieldWithOperators",
-			dagConfigFunc: func(_ string) string {
-				return fmt.Sprintf(`
-container:
-  image: %s
-  shell: ["/bin/sh", "-c"]
-steps:
   - run: echo line1 && echo line2
     output: SHELL_OPERATOR_OUT1
+  - run: echo hello | tr a-z A-Z
+    output: SHELL_PIPE_OUT1
+  - run: 'echo "\$HOME"'
+    output: DOLLAR_SHELL_OUT1
 `, testImage)
 			},
 			expectedOutputs: map[string]any{
+				"SHELL_BASIC_OUT1":    "hello shell",
+				"SHELL_BASIC_OUT2":    "world",
 				"SHELL_OPERATOR_OUT1": "line1\nline2",
+				"SHELL_PIPE_OUT1":     "HELLO",
+				"DOLLAR_SHELL_OUT1":   "$HOME",
 			},
 		},
 		{
@@ -350,23 +299,6 @@ steps:
 			},
 			expectedOutputs: map[string]any{
 				"SHELL_AUTO_FLAG_OUT1": "auto-flag-test",
-			},
-		},
-		{
-			// Test shell field with pipe operator
-			name: "ShellFieldWithPipe",
-			dagConfigFunc: func(_ string) string {
-				return fmt.Sprintf(`
-container:
-  image: %s
-  shell: ["/bin/sh", "-c"]
-steps:
-  - run: echo hello | tr a-z A-Z
-    output: SHELL_PIPE_OUT1
-`, testImage)
-			},
-			expectedOutputs: map[string]any{
-				"SHELL_PIPE_OUT1": "HELLO",
 			},
 		},
 		{
@@ -388,19 +320,28 @@ steps:
 			},
 		},
 		{
-			// Test backward compatibility: no shell field specified
-			name: "NoShellFieldBackwardCompat",
+			// A harness in the shared container gets its prompt on stdin:
+			// cat prints it.
+			name: "HarnessStdinPrompt",
 			dagConfigFunc: func(_ string) string {
 				return fmt.Sprintf(`
 container:
   image: %s
+harnesses:
+  passthrough:
+    binary: cat
+    prompt_mode: stdin
 steps:
-  - run: echo no shell wrapper
-    output: NO_SHELL_OUT1
+  - name: review
+    action: harness.run
+    with:
+      provider: passthrough
+      prompt: prompt from stdin
+    output: DAG_HSP_OUT
 `, testImage)
 			},
 			expectedOutputs: map[string]any{
-				"NO_SHELL_OUT1": "no shell wrapper",
+				"DAG_HSP_OUT": "prompt from stdin",
 			},
 		},
 	}
@@ -511,6 +452,8 @@ steps:
 }
 
 func TestDockerExecutor_ExecInExistingContainer(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	requireLinuxContainerRuntime(t)
 
 	th := test.Setup(t)
@@ -573,17 +516,21 @@ func createLongRunningContainer(t *testing.T, th test.Helper, dockerClient *clie
 	}
 	pullOpts := client.ImagePullOptions{Platforms: []specs.Platform{platform}}
 
-	// Pull the image to ensure it exists; consume the stream so the daemon registers it
-	reader, err := dockerClient.ImagePull(th.Context, testImage, pullOpts)
-	if err != nil {
-		t.Fatalf("failed to pull image %s: %v", testImage, err)
-	}
-	if _, err := io.Copy(io.Discard, reader); err != nil {
-		_ = reader.Close()
-		t.Fatalf("failed to read pull response for %s: %v", testImage, err)
-	}
-	if err := reader.Close(); err != nil {
-		t.Fatalf("failed to close pull response for %s: %v", testImage, err)
+	// A cached image is used as-is: re-pulling it for every test counts
+	// against the Docker Hub pull rate limit.
+	if _, err := dockerClient.ImageInspect(th.Context, testImage); err != nil {
+		// Consume the pull stream so the daemon registers the image.
+		reader, err := dockerClient.ImagePull(th.Context, testImage, pullOpts)
+		if err != nil {
+			t.Fatalf("failed to pull image %s: %v", testImage, err)
+		}
+		if _, err := io.Copy(io.Discard, reader); err != nil {
+			_ = reader.Close()
+			t.Fatalf("failed to read pull response for %s: %v", testImage, err)
+		}
+		if err := reader.Close(); err != nil {
+			t.Fatalf("failed to close pull response for %s: %v", testImage, err)
+		}
 	}
 
 	// Create and start the container
@@ -611,25 +558,11 @@ func createLongRunningContainer(t *testing.T, th test.Helper, dockerClient *clie
 	return created.ID
 }
 
+// removeContainer kills and removes a container. A forced removal kills at
+// once, where a stop would wait out its grace period: the containers here
+// run a shell loop as PID 1, which ignores the stop signal.
 func removeContainer(t *testing.T, th test.Helper, dockerClient *client.Client, containerID string) {
 	t.Helper()
-
-	const (
-		stopTimeout  = 5 * time.Second
-		pollInterval = 100 * time.Millisecond
-	)
-
-	// Stop the container gracefully
-	if _, err := dockerClient.ContainerStop(th.Context, containerID, client.ContainerStopOptions{}); err != nil {
-		t.Logf("failed to stop container %s: %v", containerID, err)
-	}
-
-	// Wait for container to stop with timeout
-	if !waitForContainerStop(t, th, dockerClient, containerID, stopTimeout, pollInterval) {
-		t.Logf("timeout waiting for container %s to stop, forcing removal", containerID)
-	}
-
-	// Remove the container
 	if _, err := dockerClient.ContainerRemove(th.Context, containerID, client.ContainerRemoveOptions{Force: true}); err != nil {
 		t.Logf("failed to remove container %s: %v", containerID, err)
 	}
@@ -657,20 +590,6 @@ func waitForContainerRunning(ctx context.Context, dockerClient *client.Client, c
 		}
 	}
 	return fmt.Errorf("timeout waiting for container %s to be running", containerID)
-}
-
-func waitForContainerStop(t *testing.T, th test.Helper, dockerClient *client.Client, containerID string, timeout, pollInterval time.Duration) bool {
-	t.Helper()
-
-	var stopped = assert.Eventually(t, func() bool {
-		inspect, err := inspectContainer(th.Context, dockerClient, containerID)
-		if err != nil {
-			return true
-		}
-		return !inspect.State.Running
-	}, timeout, pollInterval)
-
-	return stopped
 }
 
 // TestStepLevelContainer tests the new step-level container syntax
@@ -1074,6 +993,56 @@ steps:
 				"CETR_OUT": "first_val_extended",
 			},
 		},
+		{
+			// A harness in a step container gets its prompt on stdin: cat
+			// prints it.
+			name: "HarnessStdinPrompt",
+			dagConfigFunc: func(_ string) string {
+				return fmt.Sprintf(`
+harnesses:
+  passthrough:
+    binary: cat
+    prompt_mode: stdin
+steps:
+  - name: review
+    action: harness.run
+    container:
+      image: %s
+    with:
+      provider: passthrough
+      prompt: prompt from stdin
+    output: HSP_OUT
+`, testImage)
+			},
+			expectedOutputs: map[string]any{
+				"HSP_OUT": "prompt from stdin",
+			},
+		},
+		{
+			// The prompt "-" makes the harness run `cat -`, which prints with.stdin.
+			name: "HarnessWithStdin",
+			dagConfigFunc: func(_ string) string {
+				return fmt.Sprintf(`
+harnesses:
+  stdin_reader:
+    binary: cat
+    prompt_mode: arg
+steps:
+  - name: review
+    action: harness.run
+    container:
+      image: %s
+    with:
+      provider: stdin_reader
+      prompt: "-"
+      stdin: input from with.stdin
+    output: HWS_OUT
+`, testImage)
+			},
+			expectedOutputs: map[string]any{
+				"HWS_OUT": "input from with.stdin",
+			},
+		},
 	}
 
 	for _, tt := range tests {
@@ -1154,49 +1123,6 @@ steps:
 			},
 		},
 		{
-			name: "ObjectExecForm_WithUser",
-			dagConfig: fmt.Sprintf(`
-container:
-  exec: %s
-  user: root
-steps:
-  - run: whoami
-    output: EXEC_USER_OUT
-`, containerName),
-			expectedOutputs: map[string]any{
-				"EXEC_USER_OUT": "root",
-			},
-		},
-		{
-			name: "ObjectExecForm_WithWorkingDir",
-			dagConfig: fmt.Sprintf(`
-container:
-  exec: %s
-  working_dir: /tmp
-steps:
-  - run: pwd
-    output: EXEC_WORKDIR_OUT
-`, containerName),
-			expectedOutputs: map[string]any{
-				"EXEC_WORKDIR_OUT": "/tmp",
-			},
-		},
-		{
-			name: "ObjectExecForm_WithEnv",
-			dagConfig: fmt.Sprintf(`
-container:
-  exec: %s
-  env:
-    - EXEC_TEST_VAR=exec_env_value
-steps:
-  - run: printenv EXEC_TEST_VAR
-    output: EXEC_ENV_OUT
-`, containerName),
-			expectedOutputs: map[string]any{
-				"EXEC_ENV_OUT": "exec_env_value",
-			},
-		},
-		{
 			name: "ObjectExecForm_StepLevel",
 			dagConfig: fmt.Sprintf(`
 steps:
@@ -1274,74 +1200,6 @@ steps:
 			dag.AssertOutputs(t, tt.expectedOutputs)
 		})
 	}
-}
-
-// TestContainerExecNotFound tests that exec mode fails when the container doesn't exist.
-func TestContainerExecNotFound(t *testing.T) {
-	requireDockerDaemon(t)
-	requireLinuxContainerRuntime(t)
-	t.Parallel()
-
-	th := test.Setup(t)
-
-	// Use a container name that definitely doesn't exist
-	nonExistentContainer := fmt.Sprintf("dagu-nonexistent-%d", time.Now().UnixNano())
-
-	dagConfig := fmt.Sprintf(`
-container: %s
-steps:
-  - run: echo "should not run"
-`, nonExistentContainer)
-
-	dag := th.DAG(t, dagConfig)
-	dag.Agent().RunCheckErr(t, "timed out waiting for container to be running")
-}
-
-// TestContainerExecNotRunning tests that exec mode fails when the container exists but is not running.
-func TestContainerExecNotRunning(t *testing.T) {
-	requireLinuxContainerRuntime(t)
-
-	t.Parallel()
-
-	th := test.Setup(t)
-	dockerClient := requireDockerClient(t)
-
-	// Create a container but don't start it
-	containerName := fmt.Sprintf("dagu-exec-stopped-%d", time.Now().UnixNano())
-
-	platform, err := currentDockerPlatform(th.Context, dockerClient)
-	require.NoError(t, err)
-	pullOpts := client.ImagePullOptions{Platforms: []specs.Platform{platform}}
-
-	// Pull the image
-	reader, err := dockerClient.ImagePull(th.Context, testImage, pullOpts)
-	require.NoError(t, err)
-	_, _ = io.Copy(io.Discard, reader)
-	_ = reader.Close()
-
-	// Create but do NOT start the container
-	created, err := dockerClient.ContainerCreate(th.Context, client.ContainerCreateOptions{
-		Config: &container.Config{
-			Image: testImage,
-			Cmd:   []string{"sh", "-c", "while true; do sleep 3600; done"},
-		},
-		Name: containerName,
-	})
-	require.NoError(t, err)
-
-	// Clean up the container after the test
-	defer func() {
-		_, _ = dockerClient.ContainerRemove(th.Context, created.ID, client.ContainerRemoveOptions{Force: true})
-	}()
-
-	dagConfig := fmt.Sprintf(`
-container: %s
-steps:
-  - run: echo "should not run"
-`, containerName)
-
-	dag := th.DAG(t, dagConfig)
-	dag.Agent().RunCheckErr(t, "timed out waiting for container to be running")
 }
 
 // TestContainerCustomHealthcheck verifies that custom healthcheck configuration

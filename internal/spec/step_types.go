@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package spec
@@ -972,7 +972,7 @@ func buildCustomStepFromSpecWithStack(
 		return nil, fmt.Errorf("%s: failed to normalize expanded template: %w", customDefinitionErrorContext(customType), err)
 	}
 
-	expandedSpec, err := decodeStep(normalizedRaw)
+	expandedSpec, err := decodeStep(normalizedRaw, stepLocation(normalizedRaw, 0))
 	if err != nil {
 		return nil, fmt.Errorf("%s: failed to decode expanded template: %w", customDefinitionErrorContext(customType), err)
 	}

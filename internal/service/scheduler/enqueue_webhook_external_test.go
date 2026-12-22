@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package scheduler_test
@@ -25,6 +25,7 @@ func enqueueWebhookRun(th test.Helper, dag *ir.DAG, runID, params string) error 
 		th.Config.Paths.ArtifactDir,
 		th.Config.Paths.BaseConfig,
 		"",
+		th.Config.Paths.DAGsDir,
 		dag.FileName(),
 		dag,
 		runID,

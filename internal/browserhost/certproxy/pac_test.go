@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package certproxy
@@ -22,6 +22,11 @@ const testProxyPort = 4567
 // testNow is a Wednesday afternoon.
 var testNow = time.Date(2026, time.October, 14, 15, 30, 45, 0, time.UTC)
 
+// testPACTimeout outlasts the test binary's own timeout, so a loaded runner
+// never cuts off a script that returns, and the binary timeout still reports
+// a script that hangs.
+const testPACTimeout = time.Hour
+
 // testPACEnv resolves a few names and reads a fixed clock.
 func testPACEnv() pacEnv {
 	names := map[string][]netip.Addr{
@@ -40,8 +45,17 @@ func testPACEnv() pacEnv {
 			return []netip.Addr{netip.MustParseAddr("fd00::10"), netip.MustParseAddr("192.168.1.10")}
 		},
 		now:     func() time.Time { return testNow },
-		timeout: 200 * time.Millisecond,
+		timeout: testPACTimeout,
 	}
+}
+
+// loopPACEnv is testPACEnv with a short timeout, for scripts that never
+// return. The interrupt is the only way out of them, so load can delay it
+// but not change the result.
+func loopPACEnv() pacEnv {
+	env := testPACEnv()
+	env.timeout = 200 * time.Millisecond
+	return env
 }
 
 func newTestEvaluator(t *testing.T, script string) *pacEvaluator {
@@ -49,6 +63,15 @@ func newTestEvaluator(t *testing.T, script string) *pacEvaluator {
 	evaluator, err := newPACEvaluator(script, testPACEnv())
 	require.NoError(t, err)
 	return evaluator
+}
+
+// requireInterrupted asserts that err is the evaluation timeout stopping
+// the script.
+func requireInterrupted(t *testing.T, err error) {
+	t.Helper()
+	var interrupted *goja.InterruptedError
+	require.ErrorAs(t, err, &interrupted)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
 func findProxy(t *testing.T, evaluator *pacEvaluator, rawURL string) string {
@@ -76,6 +99,9 @@ func TestComposePAC(t *testing.T) {
 		"https://10.0.0.5/":            proxy,
 		"http://portal.example.com/":   "PROXY system:8080",
 		"https://corp.example/":        "PROXY system:8080",
+		"https://.corp.example/":       "PROXY system:8080",
+		"https://..corp.example/":      "PROXY system:8080",
+		"https://a..corp.example/":     "PROXY system:8080",
 		"https://other.example.com/":   "PROXY system:8080",
 		"https://10.0.0.6/":            "PROXY system:8080",
 	} {
@@ -250,9 +276,13 @@ func TestPACTimeHelpers(t *testing.T) {
 		`dateRange("SEP", "NOV")`:                    true,
 		`dateRange("NOV", "FEB")`:                    false,
 		`dateRange("DEC", "OCT")`:                    true,
+		`dateRange("NOV", "OCT")`:                    true,
 		`dateRange(1, 15)`:                           true,
 		`dateRange(15, 31)`:                          false,
+		`dateRange(14, 14)`:                          true,
+		`dateRange(15, 14)`:                          true,
 		`dateRange(14, "OCT", 14, "OCT")`:            true,
+		`dateRange(15, "OCT", 14, "OCT")`:            true,
 		`dateRange(1, "OCT", 2026, 31, "DEC", 2026)`: true,
 		`dateRange("JAN", 2027, "MAR", 2027)`:        false,
 		`dateRange("OCT", "GMT")`:                    true,
@@ -290,23 +320,21 @@ function FindProxyForURLEx(url, host) { return "PROXY ex:1"; }`)
 
 	t.Run("RejectsInvalid", func(t *testing.T) {
 		t.Parallel()
-		for name, script := range map[string]string{
-			"Syntax":     `function FindProxyForURL(url, host) {`,
-			"NoFunction": `var x = 1;`,
-			"Loops":      `while (true) {}`,
-		} {
-			_, err := newPACEvaluator(script, testPACEnv())
-			assert.Error(t, err, name)
-		}
+		_, err := newPACEvaluator(`function FindProxyForURL(url, host) {`, testPACEnv())
+		assert.Error(t, err)
+		_, err = newPACEvaluator(`var x = 1;`, testPACEnv())
+		assert.ErrorIs(t, err, errNoFindProxy)
+		_, err = newPACEvaluator(`while (true) {}`, loopPACEnv())
+		requireInterrupted(t, err)
 	})
 
 	t.Run("InterruptsLoop", func(t *testing.T) {
 		t.Parallel()
 		evaluator := newTestEvaluator(t, `function FindProxyForURL(url, host) { while (true) {} }`)
-		began := time.Now()
+		// Loading returns, so only the calls that loop get the short timeout.
+		evaluator.env = loopPACEnv()
 		_, err := evaluator.evaluate(context.Background(), "https://portal.example.com/", "portal.example.com")
-		require.Error(t, err)
-		assert.Less(t, time.Since(began), 2*time.Second)
+		requireInterrupted(t, err)
 		// A script that does not answer routes directly, and later calls
 		// still run.
 		result := evaluator.routes(context.Background(), "https://portal.example.com/", "portal.example.com")
@@ -322,6 +350,54 @@ function FindProxyForURLEx(url, host) { return "PROXY ex:1"; }`)
 		assert.Equal(t, []route{{kind: routeProxy, addr: "p1:1"}}, first.routes)
 		assert.Equal(t, first, again)
 		assert.Equal(t, []route{{kind: routeProxy, addr: "p2:1"}}, other.routes)
+	})
+
+	t.Run("UndefinedAndNullFallbackToDirect", func(t *testing.T) {
+		t.Parallel()
+		evaluator := newTestEvaluator(t, `function FindProxyForURL(url, host) { if (host === "null.test") return null; }`)
+		for _, host := range []string{"undefined.test", "null.test"} {
+			res := evaluator.routes(context.Background(), "https://"+host+"/", host)
+			assert.Equal(t, []route{{kind: routeDirect}}, res.routes, host)
+			assert.Empty(t, res.skipped, host)
+		}
+	})
+
+	// The first caller gives up while the script resolves a name, so the
+	// script answers DIRECT; the next caller still gets the real route.
+	t.Run("CanceledContextDoesNotPoisonCache", func(t *testing.T) {
+		t.Parallel()
+		canceled, cancel := context.WithCancel(context.Background())
+		env := testPACEnv()
+		resolve := env.lookup
+		env.lookup = func(ctx context.Context, host string) ([]netip.Addr, error) {
+			cancel()
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			return resolve(ctx, host)
+		}
+		evaluator, err := newPACEvaluator(`function FindProxyForURL(url, host) { return isInNet(dnsResolve("portal.corp"), "10.0.0.0", "255.0.0.0") ? "PROXY corp:8080" : "DIRECT"; }`, env)
+		require.NoError(t, err)
+
+		_ = evaluator.routes(canceled, "https://portal.example.com/", "portal.example.com")
+		res := evaluator.routes(context.Background(), "https://portal.example.com/", "portal.example.com")
+		assert.Equal(t, []route{{kind: routeProxy, addr: "corp:8080"}}, res.routes)
+	})
+
+	t.Run("CacheUsesInjectedClock", func(t *testing.T) {
+		t.Parallel()
+		now := testNow
+		env := testPACEnv()
+		env.now = func() time.Time { return now }
+		evaluator, err := newPACEvaluator(`var calls = 0; function FindProxyForURL(url, host) { calls++; return "PROXY p" + calls + ":1"; }`, env)
+		require.NoError(t, err)
+
+		first := evaluator.routes(context.Background(), "https://portal.example.com/", "portal.example.com")
+		assert.Equal(t, []route{{kind: routeProxy, addr: "p1:1"}}, first.routes)
+
+		now = now.Add(pacCacheTTL + time.Second)
+		refreshed := evaluator.routes(context.Background(), "https://portal.example.com/", "portal.example.com")
+		assert.Equal(t, []route{{kind: routeProxy, addr: "p2:1"}}, refreshed.routes)
 	})
 }
 

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package stringutil
@@ -61,6 +61,9 @@ func ParseTime(val string) (time.Time, error) {
 
 // TruncString returns truncated string.
 func TruncString(val string, max int) string {
+	if max <= 0 {
+		return ""
+	}
 	if len(val) > max {
 		return val[:max]
 	}
@@ -329,8 +332,14 @@ func ParseSeparatedValues(s string) ([]string, error) {
 		// Array or object
 		if strings.HasPrefix(s, "[") {
 			var items []any
-			err := json.Unmarshal([]byte(s), &items)
-			if err != nil {
+			// Retain float64 range validation, including numbers overwritten by
+			// duplicate object keys, before decoding again without integer rounding.
+			if err := json.Unmarshal([]byte(s), &items); err != nil {
+				return nil, fmt.Errorf("failed to parse JSON array: %w", err)
+			}
+			decoder := json.NewDecoder(strings.NewReader(s))
+			decoder.UseNumber()
+			if err := decoder.Decode(&items); err != nil {
 				return nil, fmt.Errorf("failed to parse JSON array: %w", err)
 			}
 
@@ -343,8 +352,12 @@ func ParseSeparatedValues(s string) ([]string, error) {
 				case nil:
 					result = append(result, "null")
 				default:
-					// Convert other types to string representation
-					jsonBytes, err := json.Marshal(v)
+					// Keep large integer digits without changing ordinary number formatting.
+					normalized, err := normalizeSeparatedJSONNumbers(v)
+					if err != nil {
+						return nil, fmt.Errorf("failed to parse JSON array: %w", err)
+					}
+					jsonBytes, err := json.Marshal(normalized)
 					if err != nil {
 						result = append(result, fmt.Sprintf("%v", v))
 					} else {
@@ -392,6 +405,40 @@ func ParseSeparatedValues(s string) ([]string, error) {
 		}
 		return parseSpaceSeparated(s), nil
 	}
+}
+
+// normalizeSeparatedJSONNumbers preserves integer literals beyond the exact
+// float64 range. Other numbers keep their previous float64 formatting, since
+// the resulting strings also determine parallel child run identities.
+func normalizeSeparatedJSONNumbers(v any) (any, error) {
+	switch v := v.(type) {
+	case json.Number:
+		if !strings.ContainsAny(v.String(), ".eE") {
+			const maxExactInt = 1 << 53
+			i, err := v.Int64()
+			if err != nil || i > maxExactInt || i < -maxExactInt {
+				return v, nil
+			}
+		}
+		return v.Float64()
+	case map[string]any:
+		for key, value := range v {
+			normalized, err := normalizeSeparatedJSONNumbers(value)
+			if err != nil {
+				return nil, err
+			}
+			v[key] = normalized
+		}
+	case []any:
+		for i, value := range v {
+			normalized, err := normalizeSeparatedJSONNumbers(value)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = normalized
+		}
+	}
+	return v, nil
 }
 
 // parseNewlineSeparated splits a string by newlines and cleans up each line
@@ -498,6 +545,9 @@ func ExtractEmailDomain(email string) string {
 
 // RandomString generates a random string of length n using letters from letterBytes.
 func RandomString(n int) string {
+	if n <= 0 {
+		return ""
+	}
 	b := make([]byte, n)
 	randomByte := make([]byte, 1)
 	for i := 0; i < n; {

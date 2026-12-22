@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -124,6 +124,9 @@ func TestActivityCacheFollowsRunChanges(t *testing.T) {
 	assert.True(t, ok, "no run of the DAG changed")
 	assert.Same(t, olderRunning, kept)
 
+	// The first read of the service DAG is past serviceActivityMaxAge, so a
+	// fresh one makes the change the only reason for a miss.
+	cache.put(service, running, later, olderRunning)
 	cache.changed([]*eventstore.DAGRunStatusSnapshot{runEvent("s", "r3", ir.Running, later)}, later)
 	_, ok = cache.get(service, running, later)
 	assert.False(t, ok, "a run of the service DAG changed")
@@ -222,19 +225,26 @@ func TestActivityCacheTruncatesChangedActivity(t *testing.T) {
 }
 
 // While the run events are followed, a kept activity is reused without the
-// latest run of its DAG, with the changes that the events told.
+// latest run of its DAG, with the changes that the events told. An activity
+// kept before the events are followed, from the first read or after a pause
+// whose events are never read, is dropped: the events missed before the read
+// never change it.
 func TestActivityCacheReusesFollowedActivity(t *testing.T) {
 	t.Parallel()
 	at := time.Date(2026, 11, 26, 12, 0, 0, 0, time.UTC)
 	key := activityKey{dag: "d", window: 24 * time.Hour}
+	latest := ir.DAGRunStatus{DAGRunID: "r1", AttemptID: "a1", Status: ir.Succeeded}
 	kept := &openapiv1.DAGListActivity{Runs: []openapiv1.DAGListActivityRun{}}
 	var cache activityCache
-	cache.put(key, ir.DAGRunStatus{DAGRunID: "r1", AttemptID: "a1", Status: ir.Succeeded}, at, kept)
+	cache.put(key, latest, at, kept)
 
 	_, ok := cache.getFollowed(key, at)
 	assert.False(t, ok, "the run events are not followed yet")
 
 	cache.changed(nil, at)
+	_, ok = cache.getFollowed(key, at.Add(time.Second))
+	assert.False(t, ok, "kept before the run events were followed")
+	cache.put(key, latest, at, kept)
 	got, ok := cache.getFollowed(key, at.Add(time.Second))
 	assert.True(t, ok)
 	assert.Same(t, kept, got)
@@ -243,6 +253,17 @@ func TestActivityCacheReusesFollowedActivity(t *testing.T) {
 	got, ok = cache.getFollowed(key, at.Add(3*time.Second))
 	assert.True(t, ok)
 	assert.Equal(t, []string{"r2"}, runIDsOf(got))
+
+	cache.unfollow()
+	_, ok = cache.getFollowed(key, at.Add(4*time.Second))
+	assert.False(t, ok, "the run events are no longer read")
+	cache.put(key, latest, at.Add(4*time.Second), kept)
+	cache.changed(nil, at.Add(5*time.Second))
+	_, ok = cache.getFollowed(key, at.Add(6*time.Second))
+	assert.False(t, ok, "kept while the run events were not read")
+	cache.put(key, latest, at.Add(4*time.Second), kept)
+	_, ok = cache.getFollowed(key, at.Add(6*time.Second))
+	assert.False(t, ok, "the read began before the run events were followed again")
 }
 
 // A read that began before a change of its DAG is not kept, also when the
@@ -264,6 +285,33 @@ func TestActivityCacheKeepsOutReadsPastManyChanges(t *testing.T) {
 
 	_, ok := cache.get(key, latest, at.Add(3*time.Second))
 	assert.False(t, ok)
+}
+
+// A change drops a kept activity older than one bucket of its window, so that
+// the events of a busy DAG do not keep its stale activity in a full cache in
+// place of an activity that lists can still reuse.
+func TestActivityCacheDropsStaleActivityOnChange(t *testing.T) {
+	t.Parallel()
+	at := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	later := at.Add(time.Hour)
+	window := 24 * time.Hour
+	latest := ir.DAGRunStatus{DAGRunID: "r1", AttemptID: "a1", Status: ir.Succeeded}
+	activity := &openapiv1.DAGListActivity{Runs: []openapiv1.DAGListActivityRun{}}
+	quiet := func(i int) activityKey {
+		return activityKey{dag: fmt.Sprintf("quiet-%d", i), window: window}
+	}
+
+	var cache activityCache
+	cache.changed(nil, at)
+	cache.put(activityKey{dag: "busy", window: window}, latest, at, activity)
+	for i := range activityCacheSize - 1 {
+		cache.put(quiet(i), latest, later.Add(-time.Minute), activity)
+	}
+	cache.changed([]*eventstore.DAGRunStatusSnapshot{runEvent("busy", "r2", ir.Running, later)}, later)
+	cache.put(activityKey{dag: "new", window: window}, latest, later.Add(time.Second), activity)
+
+	_, ok := cache.getFollowed(quiet(0), later.Add(2*time.Second))
+	assert.True(t, ok, "a stale activity pushed out one that lists can reuse")
 }
 
 func runEvent(dag, id string, status ir.Status, started time.Time) *eventstore.DAGRunStatusSnapshot {

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package samples
@@ -105,11 +105,14 @@ type store struct {
 	apps  [len(tierDirs)]*appender
 	lastT map[string]int64 // last aggregate time of the files that were read or written
 	// closeWrites closes the file of each append, for a store that is rare to
-	// write and that stays open for long. closeErr keeps the errors of those
-	// closes for the next sync or close of the store, as the write-back error
-	// of an open file waits for them.
+	// write and that stays open for long. closeErr keeps the first error of
+	// those closes for the next sync or close of the store, as the write-back
+	// error of an open file waits for them.
 	closeWrites bool
 	closeErr    error
+	// holding keeps the files of appends open until hold's release, for a
+	// store that closes the file of each append.
+	holding bool
 }
 
 func newStore(dir string) *store {
@@ -185,7 +188,7 @@ func (a *appender) write(b []byte) error {
 
 func (a *appender) sync() error {
 	if a.f != nil {
-		return a.f.Sync()
+		return fileutil.Sync(a.f)
 	}
 	if !a.unsynced {
 		return nil
@@ -206,7 +209,7 @@ func syncFile(path string) error {
 	if err != nil {
 		return err
 	}
-	return errors.Join(f.Sync(), f.Close())
+	return errors.Join(fileutil.Sync(f), f.Close())
 }
 
 func (a *appender) close() error {
@@ -225,7 +228,9 @@ func (s *store) appendTo(t Tier, path string, b []byte) error {
 	a := s.apps[t]
 	if a == nil || a.path != path {
 		if a != nil {
-			if err := a.close(); err != nil {
+			if s.closeWrites {
+				s.closeWritten(a)
+			} else if err := a.close(); err != nil {
 				return err
 			}
 		}
@@ -238,11 +243,35 @@ func (s *store) appendTo(t Tier, path string, b []byte) error {
 	if err := a.write(b); err != nil {
 		return errors.Join(err, a.close())
 	}
-	// The bytes are in the file, so a retry must not write them again: the
-	// error of the close waits for the next sync or close of the store.
 	a.unsynced = true
-	s.closeErr = errors.Join(s.closeErr, a.close())
+	if !s.holding {
+		s.closeWritten(a)
+	}
 	return nil
+}
+
+// closeWritten closes the file of a, whose bytes are written, so a retry
+// must not write them again: the error of the close waits for the next sync
+// or close of the store.
+func (s *store) closeWritten(a *appender) {
+	if err := a.close(); err != nil && s.closeErr == nil {
+		s.closeErr = err
+	}
+}
+
+// hold keeps the files of appends open until the returned release closes
+// them, for a store that closes the file of each append and is about to
+// append many lines to few files.
+func (s *store) hold() (release func()) {
+	s.holding = true
+	return func() {
+		s.holding = false
+		for _, a := range s.apps {
+			if a != nil {
+				s.closeWritten(a)
+			}
+		}
+	}
 }
 
 // forget closes the open file of a path, before the file is replaced or removed.
@@ -389,7 +418,7 @@ func replaceFile(path string, buf []byte, sync bool) error {
 		return err
 	}
 	if sync {
-		if err := f.Sync(); err != nil {
+		if err := fileutil.Sync(f); err != nil {
 			_ = f.Close()
 			return err
 		}

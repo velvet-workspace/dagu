@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package worker_test
@@ -72,6 +72,8 @@ steps:
 }
 
 func TestRemoteRetryLoadDAGCleansTempFileWhenPreviousStatusInvalid(t *testing.T) {
+	t.Parallel()
+
 	target := "cleanup-retry-params"
 	pattern := filepath.Join(os.TempDir(), "dagu", "worker-dags", target+"-*.yaml")
 	before, err := filepath.Glob(pattern)

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package agent
@@ -13,6 +13,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/runtime/runstate"
 	"github.com/dagucloud/dagu/v2/internal/runtimeenv"
+	secretref "github.com/dagucloud/dagu/v2/internal/secret/ref"
 )
 
 type startupResolution struct {
@@ -20,6 +21,7 @@ type startupResolution struct {
 	envErr            error
 	secrets           []string
 	credentials       map[string]string
+	deferredSecrets   []secretref.Ref
 	secretErr         error
 	binding           *nodeBinding
 	nodeErr           error
@@ -46,6 +48,7 @@ func (a *Agent) resolveStartup(ctx context.Context) (startupResolution, error) {
 		secretStore:             a.secretStore,
 		secretReferenceResolver: a.secretReferenceResolver,
 		connectionChecker:       a.connectionChecker,
+		dagRunMgr:               a.dagRunMgr,
 		boundNode:               a.boundNode,
 		workerID:                a.workerID,
 		nodeSelector:            a.nodeSelector,
@@ -83,7 +86,7 @@ func (a *Agent) resolveStartup(ctx context.Context) (startupResolution, error) {
 		if result.connectionErr != nil || ctx.Err() != nil {
 			return
 		}
-		result.secrets, result.secretErr = snapshot.resolveSecrets(ctx, result.profileValues)
+		result.secrets, result.deferredSecrets, result.secretErr = snapshot.resolveSecrets(ctx, result.profileValues)
 		if result.secretErr != nil || ctx.Err() != nil {
 			return
 		}

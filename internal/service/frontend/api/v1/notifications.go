@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -81,6 +81,9 @@ func (a *API) UpdateNotificationSettings(ctx context.Context, request api.Update
 		return nil, badNotificationRequest("request body is required")
 	}
 	settings := notificationWorkspaceSettingsFromRequest(*request.Body)
+	if settings.SMTP != nil && settings.SMTP.Connection && !a.ConnectionsEnabled() {
+		return nil, badNotificationRequest("smtp connection needs experimental_connections: true")
+	}
 	saved, err := a.notificationService.SaveWorkspaceSettings(ctx, settings, getCreatorID(ctx))
 	if err != nil {
 		if notificationRequestError(err) {
@@ -305,7 +308,16 @@ func (a *API) DeleteNotificationChannel(ctx context.Context, request api.DeleteN
 	if err := a.requireChannelManagement(ctx); err != nil {
 		return nil, err
 	}
-	if err := a.notificationService.DeleteChannel(ctx, request.ChannelId); err != nil {
+	err := a.checkProjects(ctx, notificationmodel.ErrChannelInUse, func(ctx context.Context, target *API) error {
+		if target.notificationService == nil {
+			return errProjectSettingsUnreadable
+		}
+		return target.notificationService.CheckChannelUnused(ctx, request.ChannelId)
+	})
+	if err == nil {
+		err = a.notificationService.DeleteChannel(ctx, request.ChannelId)
+	}
+	if err != nil {
 		switch {
 		case errors.Is(err, notificationmodel.ErrChannelNotFound):
 			return nil, notificationNotFound(err.Error())
@@ -494,7 +506,7 @@ func (a *API) requireNotificationManagement(ctx context.Context) error {
 	if a.notificationService == nil {
 		return errNotificationManagementNotAvailable
 	}
-	return a.requireDeveloperOrAbove(ctx)
+	return a.requireDeveloperInScope(ctx)
 }
 
 // requireChannelManagement guards changing a notification channel or the
@@ -644,6 +656,7 @@ func notificationWorkspaceSettingsFromRequest(input api.NotificationWorkspaceSet
 			Password:      valueOf(input.Smtp.Password),
 			From:          valueOf(input.Smtp.From),
 			ClearPassword: valueOf(input.Smtp.ClearPassword),
+			Connection:    valueOf(input.Smtp.Connection),
 		}
 		if input.Smtp.Oauth != nil {
 			settings.SMTP.OAuth = &oauthconfig.Config{
@@ -870,6 +883,7 @@ func toAPINotificationWorkspaceSettings(settings *notificationmodel.WorkspaceSet
 			Username:           ptrOf(pub.SMTP.Username),
 			From:               ptrOf(pub.SMTP.From),
 			PasswordConfigured: pub.SMTP.PasswordConfigured,
+			Connection:         ptrOf(pub.SMTP.Connection),
 		}
 		if pub.SMTP.OAuth != nil {
 			result.Smtp.Oauth = &api.NotificationSMTPOAuthSettings{

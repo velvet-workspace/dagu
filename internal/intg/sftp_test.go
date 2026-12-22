@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package intg_test
@@ -19,6 +19,8 @@ import (
 
 // TestSFTPExecutorIntegration tests SFTP executor with a real SSH server in Docker
 func TestSFTPExecutorIntegration(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	if testing.Short() {
 		t.Skip("Skipping integration test in short mode")
 	}

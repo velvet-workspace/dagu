@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package distr_test
@@ -18,6 +18,8 @@ const (
 )
 
 func TestExecution_ProcHeartbeat_DirectStart(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	f := newTestFixture(t, `
 type: graph
 name: worker-proc-heartbeat-start
@@ -37,6 +39,8 @@ steps:
 }
 
 func TestExecution_ProcHeartbeat_QueuedDispatch(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	f := newTestFixture(t, `
 type: graph
 name: worker-proc-heartbeat-queued

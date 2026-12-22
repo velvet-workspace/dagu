@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api
@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"slices"
 	"sync"
 
 	"github.com/dagucloud/dagu/v2/api/v1"
@@ -18,14 +19,18 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/connection/toolcatalog"
 )
 
-// ListConnectionProviders lists the providers that the server connects and
-// the redirect modes it offers.
+// errNotListedYet reports a service whose tools no listing has saved, such
+// as one whose sign-in has not finished.
+var errNotListedYet = errors.New("the tools were not listed yet; the connection page and dagu connection tools list them")
+
+// ListConnectionProviders lists every provider, marking those the server
+// connects, and the redirect modes it offers.
 func (a *API) ListConnectionProviders(ctx context.Context, _ api.ListConnectionProvidersRequestObject) (api.ListConnectionProvidersResponseObject, error) {
 	if a.connectionStore == nil || a.connectEngine == nil {
 		return nil, errConnectionsUnavailable
 	}
 	publicURL := a.usablePublicURL(ctx)
-	resp := api.ListConnectionProviders200JSONResponse{PublicUrl: ptrOf(publicURL)}
+	resp := api.ListConnectionProviders200JSONResponse{PublicUrl: ptrOf(publicURL), AppCallbacks: ptrOf(a.appCallbacks(ctx))}
 	for _, offer := range connect.Offers(publicURL) {
 		resp.Redirects = append(resp.Redirects, api.ConnectionRedirect{
 			Mode:        api.ConnectionRedirectMode(offer.Mode),
@@ -33,21 +38,67 @@ func (a *API) ListConnectionProviders(ctx context.Context, _ api.ListConnectionP
 			RedirectUri: ptrOf(offer.URI),
 		})
 	}
-	for _, provider := range a.connectEngine.Providers() {
-		resp.Providers = append(resp.Providers, toConnectionProvider(provider, a.connectEngine.Guide(provider)))
+	available := a.connectEngine.Providers()
+	resp.Providers = []api.ConnectionProvider{}
+	for _, provider := range connection.Providers() {
+		p := toConnectionProvider(provider, a.connectEngine.Guide(provider))
+		// A model connection holds a key and signs in no one, so every
+		// server with connections creates one.
+		p.Available = new(provider.HoldsModelKey() || slices.Contains(available, provider))
+		resp.Providers = append(resp.Providers, p)
 	}
-	if resp.Providers == nil {
-		resp.Providers = []api.ConnectionProvider{}
+	return resp, nil
+}
+
+// ListConnectionTemplates lists the starter DAGs, each naming the requested
+// connection.
+func (a *API) ListConnectionTemplates(_ context.Context, request api.ListConnectionTemplatesRequestObject) (api.ListConnectionTemplatesResponseObject, error) {
+	templates := connection.Templates()
+	resp := api.ListConnectionTemplates200JSONResponse{Templates: make([]api.ConnectionTemplate, 0, len(templates))}
+	for _, tmpl := range templates {
+		spec, err := tmpl.Spec(request.Params.Connection)
+		if err != nil {
+			return nil, badConnectionRequest(err.Error())
+		}
+		resp.Templates = append(resp.Templates, api.ConnectionTemplate{Id: tmpl.ID, Description: tmpl.Description, Spec: spec})
+	}
+	return resp, nil
+}
+
+// StoredConnectionTools returns the tools that each MCP service of the
+// named connection listed when its catalog was last saved, without
+// listing any server. A service without a saved catalog has an error and
+// no tools. It needs developer or above in the connection's workspace.
+func (a *API) StoredConnectionTools(ctx context.Context, name string, workspace *string) ([]api.ConnectionToolServer, error) {
+	if a.connectionStore == nil || a.toolCatalog == nil {
+		return nil, errConnectionsUnavailable
+	}
+	conn, err := a.getConnection(ctx, name, workspace, auth.Role.CanWrite)
+	if err != nil {
+		return nil, err
+	}
+	servers := mcpServers(conn)
+	resp := make([]api.ConnectionToolServer, len(servers))
+	for i, server := range servers {
+		catalog, err := a.toolCatalog.Stored(ctx, conn, server)
+		if errors.Is(err, connection.ErrCatalogNotFound) {
+			err = errNotListedYet
+		}
+		resp[i] = toConnectionToolServer(server, catalog, err)
 	}
 	return resp, nil
 }
 
 // TestConnection probes each of a connection's services with its live
-// token.
+// token, or a static mcp connection's server with its stored credential. A
+// model connection reads its models instead.
 func (a *API) TestConnection(ctx context.Context, request api.TestConnectionRequestObject) (api.TestConnectionResponseObject, error) {
 	conn, err := a.getConnection(ctx, request.Name, request.Params.Workspace, auth.Role.CanWrite)
 	if err != nil {
 		return nil, err
+	}
+	if conn.Provider.HoldsModelKey() {
+		return a.testModelConnection(ctx, conn)
 	}
 	probes, err := a.connectEngine.Test(ctx, conn)
 	if err != nil {
@@ -122,13 +173,34 @@ func toConnectionProvider(provider connection.Provider, guide connect.Guide) api
 			McpUrl:      ptrOf(p.MCPURL),
 			ReadScopes:  nonNil(p.ReadScopes),
 			WriteScopes: nonNil(p.WriteScopes),
-			Apis:        nonNil(p.APIs),
+			Apis:        []string{},
 			Preview:     p.Preview,
 		}
 		if guide != nil {
-			preset.EnableApisUrl = ptrOf(guide.EnableAPIsLink(p.APIs))
+			preset.Apis = nonNil(guide.ServiceAPIs(p.Name))
+			preset.EnableApisUrl = ptrOf(guide.EnableAPIsLink(preset.Apis))
 		}
 		resp.Services = append(resp.Services, preset)
+	}
+	if provider.HoldsModelKey() {
+		resp.ModelPresets = new(toModelPresets(connection.ModelPresets()))
+	}
+	return resp
+}
+
+func toModelPresets(presets []connection.ModelPreset) []api.ModelPreset {
+	resp := make([]api.ModelPreset, len(presets))
+	for i, p := range presets {
+		protocols := make([]api.ModelPresetProtocol, len(p.Protocols))
+		for j, row := range p.Protocols {
+			protocols[j] = api.ModelPresetProtocol{
+				Protocol:     api.ModelProtocolName(row.Protocol),
+				BaseUrl:      ptrOf(row.BaseURL),
+				Auth:         ptrOf(api.ModelAuth(row.Auth)),
+				HasModelsUrl: row.HasModelsURL,
+			}
+		}
+		resp[i] = api.ModelPreset{Name: p.Name, Local: p.Local, Protocols: protocols}
 	}
 	return resp
 }

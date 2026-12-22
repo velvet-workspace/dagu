@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package file
@@ -18,6 +18,7 @@ import (
 	filedagrun "github.com/dagucloud/dagu/v2/internal/persis/file/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/persis/file/runpath"
 	"github.com/dagucloud/dagu/v2/internal/persis/file/slotindex"
+	"github.com/dagucloud/dagu/v2/internal/project"
 )
 
 // slotIndexDirName is the slot index directory under the data directory.
@@ -101,12 +102,36 @@ func newDAGRunRepository(
 	return persis.NewDAGRunRepository(store, workDirs, persis.DAGRunRepositoryOptions{
 		LatestStatusToday: options.LatestStatusToday,
 		Location:          cfg.Core.Location,
+		RetentionDays:     cfg.DAGRuns.RetentionDays,
 		RemovalEnqueuer:   options.RemovalEnqueuer,
 		EphemeralStore:    ephemeralStore,
 		SlotIndex:         slots,
 		CalendarsDir:      cfg.Paths.CalendarsDir,
 		OnRetry:           onRetry,
 	})
+}
+
+// ProjectRunStores returns the run stores of each of projects and of the
+// library DAGs that run in it: their histories and their ephemeral runs. It
+// fails while projects are off.
+func ProjectRunStores(cfg *config.Config, projects []project.Project) ([]persis.DAGRunStore, error) {
+	var stores []persis.DAGRunStore
+	for _, p := range projects {
+		paths, err := cfg.ProjectPaths(p.Name)
+		if err != nil {
+			return nil, err
+		}
+		library, err := cfg.LibraryPaths(p.Name)
+		if err != nil {
+			return nil, err
+		}
+		for _, dirs := range []config.ProjectPaths{paths, library} {
+			stores = append(stores,
+				filedagrun.NewStore(dirs.DAGRunsDir),
+				filedagrun.NewStore(filepath.Join(dirs.OtherStateDir, ephemeralRunsDirName)))
+		}
+	}
+	return stores, nil
 }
 
 // runPaths returns how the run records of the project whose directories are

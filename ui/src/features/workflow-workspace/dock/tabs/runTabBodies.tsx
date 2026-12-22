@@ -1,8 +1,9 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
   useCallback,
+  useEffect,
   useMemo,
   useRef,
   useState,
@@ -67,6 +68,8 @@ import { AgentRunSummary } from './AgentRunSummary';
 import { logTargetFromUrl } from './logTarget';
 import { scopeDetailsToStep } from './stepScope';
 import type { DockTabBodyProps, RunTabProps } from './types';
+import { useRequestProject } from '@/contexts/ProjectContext';
+import { projectLink } from '@/lib/project';
 
 type AgentEvent = components['schemas']['AgentEvent'];
 
@@ -142,6 +145,7 @@ export function RunTimelineWithOpener({
 }) {
   const openOnStack = useOpenSubRun();
   const remoteNode = useRemoteNode();
+  const project = useRequestProject();
   const hidden = useDockHidden();
   const newTab = useRef(false);
   const note = (event: MouseEvent | KeyboardEvent) => {
@@ -154,16 +158,19 @@ export function RunTimelineWithOpener({
         return;
       }
       window.open(
-        buildDAGRunPageURL({
-          rootDAGRunName: details.rootDAGRunName || details.name,
-          rootDAGRunId: details.rootDAGRunId || details.dagRunId,
-          subDAGRunId: entry.dagRunId,
-          remoteNode,
-        }),
+        projectLink(
+          buildDAGRunPageURL({
+            rootDAGRunName: details.rootDAGRunName || details.name,
+            rootDAGRunId: details.rootDAGRunId || details.dagRunId,
+            subDAGRunId: entry.dagRunId,
+            remoteNode,
+          }),
+          project
+        ),
         '_blank'
       );
     },
-    [details, openOnStack, remoteNode]
+    [details, openOnStack, project, remoteNode]
   );
   return (
     <div className={className} onClickCapture={note} onKeyDownCapture={note}>
@@ -215,19 +222,29 @@ function stepHasNoOutput(run: RunTabProps['run'], step: string): boolean {
 function StepOutputsBody({
   details,
   step,
+  status,
   fileName,
 }: {
   details: RunTabProps['details'];
   step: string;
+  status: NodeStatus | undefined;
   fileName: string;
 }) {
   const { ts } = useI18n();
   const readable = !isSubDAGRun(details);
-  const { data, error } = useStepOutputs(
+  const { data, error, mutate } = useStepOutputs(
     details.name,
     readable ? details.dagRunId : null,
     readable ? step : null
   );
+  // A step writes its outputs as it ends, so a read while it ran found none:
+  // they are read again each time its status changes.
+  const readAtStatus = useRef(status);
+  useEffect(() => {
+    if (readAtStatus.current === status) return;
+    readAtStatus.current = status;
+    void mutate();
+  }, [status, mutate]);
   // The outputs that this tab shows go to the cache of the browser.
   useCaptureStepOutputs({
     fileName: readable ? fileName : undefined,
@@ -306,7 +323,12 @@ function OutputsBody({ run, details, step, fileName }: RunTabProps) {
   return (
     <div className={SCROLL}>
       {step ? (
-        <StepOutputsBody details={details} step={step} fileName={fileName} />
+        <StepOutputsBody
+          details={details}
+          step={step}
+          status={run.nodeByStep.get(step)?.status}
+          fileName={fileName}
+        />
       ) : (
         <RunOutputsList details={details} />
       )}
@@ -346,7 +368,9 @@ function ActionsBody({ run, details, step }: RunTabProps) {
       ...waitingSubRunNodes,
     ].some((n) => n.step.name === step);
     const waiting = details.status === Status.Waiting;
-    const resumePending = waiting && details.approvalResumePending;
+    const resumePending =
+      (waiting || details.status === Status.Queued) &&
+      details.approvalResumePending;
     const taskResumePending = waiting && details.humanTaskResumePending;
     if (!waits && !resumePending && !taskResumePending) {
       return <RunTabEmpty>{ts('This step needs no action.')}</RunTabEmpty>;
@@ -367,9 +391,11 @@ function ActionsBody({ run, details, step }: RunTabProps) {
   }
   return (
     <div className={`${SCROLL} space-y-4`}>
-      {details.status === Status.Waiting && details.approvalResumePending && (
-        <ApprovalResumeAlert dagRun={details} />
-      )}
+      {(details.status === Status.Waiting ||
+        details.status === Status.Queued) &&
+        details.approvalResumePending && (
+          <ApprovalResumeAlert dagRun={details} />
+        )}
       {hasHumanTaskWork && (
         <HumanTasksTab dagRun={details} onChanged={run.refresh} bare />
       )}

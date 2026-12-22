@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package oidcprovision
@@ -197,6 +197,10 @@ func (m *mockUserStore) Delete(_ context.Context, id string) error {
 
 func (m *mockUserStore) Count(_ context.Context) (int64, error) {
 	return int64(len(m.users)), nil
+}
+
+func (*mockUserStore) RemoveProjectGrants(context.Context, string) error {
+	return nil
 }
 
 func TestProcessLogin_NewUser(t *testing.T) {

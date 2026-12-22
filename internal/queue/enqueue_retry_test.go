@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package queue_test
@@ -21,9 +21,9 @@ import (
 )
 
 func TestRetryAdmissionRollback(t *testing.T) {
-	for _, change := range []string{"none", "rejected", "running", "attempt", "admission"} {
+	for _, change := range []string{"none", "rejected", "running", "attempt", "attempt key", "admission", "identity", "published"} {
 		t.Run(change, func(t *testing.T) {
-			status := &ir.DAGRunStatus{Name: "manual", DAGRunID: "run", AttemptID: "attempt", Status: ir.Waiting}
+			status := &ir.DAGRunStatus{Name: "manual", DAGRunID: "run", AttemptID: "attempt", AttemptKey: "attempt-key", Status: ir.Waiting}
 			backend := &stubDAGRunStore{status: cloneDAGRunStatus(status)}
 			repository := persis.NewDAGRunRepository(backend, nil, persis.DAGRunRepositoryOptions{})
 			admission, err := queue.PrepareRetry(t.Context(), repository, nil, status, queue.EnqueueRetryOptions{})
@@ -40,8 +40,14 @@ func TestRetryAdmissionRollback(t *testing.T) {
 				backend.status.Status = ir.Running
 			case "attempt":
 				backend.status.AttemptID = "new-attempt"
+			case "attempt key":
+				backend.status.AttemptKey = "new-attempt-key"
 			case "admission":
 				backend.status.QueuedAt = "new-admission"
+			case "identity":
+				backend.status.ResumeAdmission = &ir.ResumeAdmission{ID: "new-admission"}
+			case "published":
+				backend.status.ResumeAdmission = &ir.ResumeAdmission{ID: "published-admission", Admitted: true}
 			}
 			before := cloneDAGRunStatus(backend.status)
 			err = admission.Rollback(t.Context())
@@ -125,6 +131,65 @@ func TestRetryDisabledStoredFlag(t *testing.T) {
 	require.ErrorIs(t, err, queue.ErrRetryDisabled)
 	assert.Equal(t, ir.Failed, backend.status.Status)
 	assert.Zero(t, backend.status.AutoRetryCount)
+}
+
+// Auto-retries refuse a failed run with an unsettled node, even when the caller
+// passes a summary without nodes, while a manual retry remains allowed (#4893).
+func TestAutoRetryUnsettled(t *testing.T) {
+	unsettledStatus := func() *ir.DAGRunStatus {
+		return &ir.DAGRunStatus{
+			Name:      "task",
+			DAGRunID:  "run",
+			AttemptID: "attempt",
+			Status:    ir.Failed,
+			Nodes: []*ir.Node{
+				{
+					Step:      ir.Step{Name: "act"},
+					Status:    ir.NodeFailed,
+					Error:     "unconfirmed action",
+					Unsettled: true,
+				},
+			},
+		}
+	}
+
+	t.Run("AutoRetryRefused", func(t *testing.T) {
+		stored := unsettledStatus()
+		backend := &stubDAGRunStore{status: cloneDAGRunStatus(stored)}
+		repository := persis.NewDAGRunRepository(backend, nil, persis.DAGRunRepositoryOptions{})
+
+		admission, err := queue.PrepareRetry(t.Context(), repository, nil, stored, queue.EnqueueRetryOptions{AutoRetry: true})
+		require.ErrorIs(t, err, queue.ErrAutoRetryUnsettled)
+		assert.Nil(t, admission)
+		assert.Equal(t, ir.Failed, backend.status.Status)
+		assert.Zero(t, backend.status.AutoRetryCount)
+	})
+
+	t.Run("AutoRetrySummaryWithoutNodesRefused", func(t *testing.T) {
+		stored := unsettledStatus()
+		backend := &stubDAGRunStore{status: cloneDAGRunStatus(stored)}
+		repository := persis.NewDAGRunRepository(backend, nil, persis.DAGRunRepositoryOptions{})
+		summary := cloneDAGRunStatus(stored)
+		summary.Nodes = nil
+
+		admission, err := queue.PrepareRetry(t.Context(), repository, nil, summary, queue.EnqueueRetryOptions{AutoRetry: true})
+		require.ErrorIs(t, err, queue.ErrAutoRetryUnsettled)
+		assert.Nil(t, admission)
+		assert.Equal(t, ir.Failed, backend.status.Status)
+		assert.Zero(t, backend.status.AutoRetryCount)
+	})
+
+	t.Run("ManualRetryAllowed", func(t *testing.T) {
+		stored := unsettledStatus()
+		backend := &stubDAGRunStore{status: cloneDAGRunStatus(stored)}
+		repository := persis.NewDAGRunRepository(backend, nil, persis.DAGRunRepositoryOptions{})
+
+		admission, err := queue.PrepareRetry(t.Context(), repository, nil, stored, queue.EnqueueRetryOptions{AutoRetry: false})
+		require.NoError(t, err)
+		require.NotNil(t, admission)
+		assert.Equal(t, ir.Queued, admission.Status.Status)
+		assert.Zero(t, backend.status.AutoRetryCount)
+	})
 }
 
 func TestRetryAdmissionUsesChildStorageRoot(t *testing.T) {
@@ -716,6 +781,7 @@ type stubDAGRunStore struct {
 	secondErr error
 	casCalls  int
 	lastRoot  ir.DAGRunRef
+	beforeCAS func()
 }
 
 func (s *stubDAGRunStore) CompareAndSwapLatestAttemptStatus(
@@ -724,6 +790,9 @@ func (s *stubDAGRunStore) CompareAndSwapLatestAttemptStatus(
 ) (*ir.DAGRunStatus, bool, error) {
 	s.casCalls++
 	s.lastRoot = req.RootDAGRun
+	if s.beforeCAS != nil {
+		s.beforeCAS()
+	}
 	if s.casCalls == 1 && s.firstErr != nil {
 		return nil, false, s.firstErr
 	}
@@ -735,7 +804,8 @@ func (s *stubDAGRunStore) CompareAndSwapLatestAttemptStatus(
 		return nil, false, nil
 	}
 
-	if req.ExpectedAttemptID != s.status.AttemptID || req.ExpectedStatus != s.status.Status {
+	if req.ExpectedAttemptID != s.status.AttemptID || req.ExpectedStatus != s.status.Status ||
+		(req.ExpectedAttemptKey != "" && req.ExpectedAttemptKey != s.status.AttemptKey) {
 		return s.cloneStatus(), false, nil
 	}
 

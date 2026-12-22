@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import { describe, expect, it } from 'vitest';
@@ -1267,6 +1267,13 @@ describe('opAddDependency', () => {
     expect(failed(add(yamlChain, 'steps[2]', 'steps[0]')).code).toBe(
       'chainType'
     );
+  });
+
+  it('gives chainType for a text that inherits chain', () => {
+    const result = add(GRAPH, 'steps[0]', 'steps[3]', {
+      inheritedType: 'chain',
+    });
+    expect(failed(result).code).toBe('chainType');
   });
 
   it('gives agentType for an agent DAG', () => {

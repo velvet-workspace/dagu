@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package api_test
@@ -425,4 +425,120 @@ func TestDismissDAGMissedSlotsWithoutPeriodStore(t *testing.T) {
 	resp, err := apiImpl.DismissDAGMissedSlots(context.Background(), api.DismissDAGMissedSlotsRequestObject{FileName: "etl"})
 	require.NoError(t, err)
 	assert.IsType(t, api.DismissDAGMissedSlots204Response{}, resp)
+}
+
+// A backfill that omits its profile uses the DAG's saved default. The start
+// dialog sends no profile for "The DAG's default profile", and a schedule
+// that exists only for that profile must still plan. An explicit profile is
+// left as given.
+func TestBackfillAPIUsesDAGDefaultProfile(t *testing.T) {
+	t.Parallel()
+
+	server := test.SetupServer(t)
+	dag := server.DAG(t, `schedule:
+  - expression: "0 2 * * *"
+    profile: prod
+steps:
+  - run: "true"
+`)
+	fileName := strings.TrimSuffix(filepath.Base(dag.Location), filepath.Ext(dag.Location))
+	server.Client().Post("/api/v1/profiles", api.CreateRuntimeProfileJSONRequestBody{
+		Name: "prod",
+	}).ExpectStatus(http.StatusCreated).Send(t)
+	prod := api.RuntimeProfileName("prod")
+	server.Client().Put("/api/v1/dags/"+fileName+"/settings", api.UpdateDAGSettingsJSONRequestBody{
+		Profile: &prod,
+	}).ExpectStatus(http.StatusOK).Send(t)
+
+	var slots struct{ Slots []api.DAGSlot }
+	server.Client().Get("/api/v1/dags/"+fileName+"/slots?from=2026-10-02&to=2026-10-02").
+		ExpectStatus(http.StatusOK).Send(t).Unmarshal(t, &slots)
+	require.Len(t, slots.Slots, 1)
+	assert.Equal(t, api.DAGSlotStatusMissing, slots.Slots[0].Status)
+
+	from, to := "2026-10-02T00:00:00Z", "2026-10-02T23:00:00Z"
+	var submitted api.BackfillSubmitResponse
+	server.Client().Post("/api/v1/dags/"+fileName+"/backfills", api.BackfillRequest{
+		From: &from, To: &to,
+	}).ExpectStatus(http.StatusOK).Send(t).Unmarshal(t, &submitted)
+	require.NotNil(t, submitted.Backfill)
+	require.Len(t, submitted.Plan.Slots, 1)
+	record, err := filebackfill.New(filebackfill.Dir(server.Config.Paths.DataDir)).Get(context.Background(), submitted.Backfill.Id)
+	require.NoError(t, err)
+	assert.Equal(t, "prod", record.Options.Profile)
+
+	staging := "staging"
+	server.Client().Post("/api/v1/dags/"+fileName+"/backfills", api.BackfillRequest{
+		From: &from, To: &to, Profile: &staging,
+	}).ExpectStatus(http.StatusNotFound).Send(t)
+}
+
+func TestDismissBackfill(t *testing.T) {
+	t.Parallel()
+	helper := test.Setup(t)
+	dagFile := helper.CreateDAGFile(t, helper.Config.Paths.DAGsDir, "ops-etl", []byte("labels: [workspace=ops]\nschedule: \"0 2 * * *\"\nsteps:\n  - run: echo ops\n"))
+	store := filebackfill.New(t.TempDir())
+	slot := time.Date(2025, 10, 1, 2, 0, 0, 0, time.UTC)
+	require.NoError(t, store.Create(context.Background(), &backfill.Record{
+		ID: "ops12345", DAGName: "ops-etl", DAGFile: dagFile, Labels: ir.NewLabels([]string{"workspace=ops"}),
+		Options:   backfill.Options{From: slot, Rerun: backfill.RerunNone, MaxConcurrency: 1, OnFailure: backfill.OnFailureStop},
+		CreatedAt: slot, PlannedAt: slot, Slots: []backfill.RecordSlot{{At: slot}},
+	}))
+	apiImpl := newDAGPinAPIWithStore(helper, nil, localapi.WithBackfillStore(store), localapi.WithAuthService(stubAuthService{}))
+	ctx := context.Background()
+	user := func(name, workspace string, role auth.Role) context.Context {
+		return auth.WithUser(ctx, &auth.User{
+			Username: name, Role: auth.RoleViewer,
+			WorkspaceAccess: &auth.WorkspaceAccess{Grants: []auth.WorkspaceGrant{{Workspace: workspace, Role: role}}},
+		})
+	}
+	viewer, operator := user("bob", "ops", auth.RoleViewer), user("alice", "ops", auth.RoleOperator)
+	const id = "ops12345"
+	dismiss := func(ctx context.Context, id string) (api.DismissBackfillResponseObject, error) {
+		return apiImpl.DismissBackfill(ctx, api.DismissBackfillRequestObject{BackfillId: id})
+	}
+	_, err := dismiss(operator, "missing1")
+	requireAPIErrorStatus(t, err, http.StatusNotFound)
+	_, err = dismiss(user("eve", "other", auth.RoleOperator), id)
+	requireAPIErrorStatus(t, err, http.StatusNotFound)
+	_, err = dismiss(viewer, id)
+	requireAPIErrorStatus(t, err, http.StatusForbidden)
+	helper.Config.Server.Permissions[config.PermissionRunDAGs] = false
+	_, err = dismiss(operator, id)
+	requireAPIErrorStatus(t, err, http.StatusForbidden)
+	helper.Config.Server.Permissions[config.PermissionRunDAGs] = true
+	resp, err := dismiss(operator, id)
+	require.NoError(t, err)
+	require.IsType(t, api.DismissBackfill409JSONResponse{}, resp)
+	assert.Equal(t, api.ErrorCodeConflict, resp.(api.DismissBackfill409JSONResponse).Code)
+
+	require.NoError(t, store.Append(ctx, id, backfill.Progress{Slot: slot, Kind: backfill.ProgressFailed, At: slot}))
+	require.NoError(t, store.End(ctx, id, backfill.StatusFailed, slot))
+	checkNotice := func(visible bool) {
+		t.Helper()
+		details, err := apiImpl.GetDAGDetails(viewer, api.GetDAGDetailsRequestObject{FileName: "ops-etl"})
+		require.NoError(t, err)
+		assert.Equal(t, visible, details.(api.GetDAGDetails200JSONResponse).LatestBackfill != nil)
+		list, err := apiImpl.ListDAGs(viewer, api.ListDAGsRequestObject{})
+		require.NoError(t, err)
+		dags := list.(*api.ListDAGs200JSONResponse).Dags
+		require.Len(t, dags, 1)
+		assert.Equal(t, visible, dags[0].Backfill != nil)
+	}
+	checkNotice(true)
+	resp, err = dismiss(operator, id)
+	require.NoError(t, err)
+	assert.IsType(t, api.DismissBackfill204Response{}, resp)
+	checkNotice(false)
+	record, err := store.Get(ctx, id)
+	require.NoError(t, err)
+	assert.Equal(t, "alice", record.Dismissal.By)
+	got, err := apiImpl.GetBackfill(viewer, api.GetBackfillRequestObject{BackfillId: id})
+	require.NoError(t, err)
+	assert.Equal(t, api.BackfillStatusFailed, got.(api.GetBackfill200JSONResponse).Status)
+	list, err := apiImpl.ListBackfills(viewer, api.ListBackfillsRequestObject{})
+	require.NoError(t, err)
+	records := list.(api.ListBackfills200JSONResponse).Backfills
+	require.Len(t, records, 1)
+	assert.Equal(t, api.BackfillStatusFailed, records[0].Status)
 }

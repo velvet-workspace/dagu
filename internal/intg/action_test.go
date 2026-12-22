@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package intg_test
@@ -15,6 +15,8 @@ import (
 )
 
 func TestDaguActionRunsSourceBundleDAG(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	th := test.Setup(t, test.WithBuiltExecutable())
 
 	actionDir := t.TempDir()
@@ -71,6 +73,8 @@ steps:
 }
 
 func TestDaguActionPublishesCallerOutputs(t *testing.T) {
+	parallelUnlessWindows(t)
+
 	th := test.Setup(t, test.WithBuiltExecutable())
 
 	actionDir := t.TempDir()

@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package dag
@@ -224,9 +224,14 @@ func (e *enqueueExecutor) enqueueOne(ctx context.Context, runParams executor.Run
 	if err := validateSubDAG(child.DAG, target, nil); err != nil {
 		return enqueueRunOutput{}, err
 	}
+	if err := child.DAG.DisabledError(); err != nil {
+		return enqueueRunOutput{}, err
+	}
 
 	dagCopy, err := spec.ResolveRuntimeParams(ctx, child.DAG, runParams.Params, spec.ResolveRuntimeParamsOptions{
-		BaseConfig: config.GetConfig(ctx).Paths.BaseConfig,
+		BaseConfig:    config.GetConfig(ctx).Paths.BaseConfig,
+		Skills:        childSkills(ctx, child.DAG),
+		QueueOverride: e.queueOverride(),
 	})
 	if err != nil {
 		return enqueueRunOutput{}, fmt.Errorf("failed to resolve sub DAG params: %w", err)
@@ -241,11 +246,6 @@ func (e *enqueueExecutor) enqueueOne(ctx context.Context, runParams executor.Run
 	}
 
 	queueName := dagCopy.ProcGroup()
-	if queueOverride := e.queueOverride(); queueOverride != "" {
-		dagCopy.Queue = queueOverride
-		queueName = queueOverride
-	}
-
 	result, err := enqueuer.Enqueue(ctx, executor.EnqueueRequest{
 		DAG:            dagCopy,
 		RootDAGRun:     rCtx.RootDAGRun,

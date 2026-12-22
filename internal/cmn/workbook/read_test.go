@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package workbook
@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -333,6 +334,24 @@ func TestReadRangeForms(t *testing.T) {
 	var notFound *SheetNotFoundError
 	require.ErrorAs(t, err, &notFound)
 	assert.Equal(t, `ranges.xlsx: sheet "Order" not found; sheets present: Sheet1, My Sheet`, err.Error())
+}
+
+func TestReadCyclicDefinedNamesReturnError(t *testing.T) {
+	t.Parallel()
+	f := excelize.NewFile()
+	setRow(t, f, "Sheet1", "A1", "k", "v")
+	require.NoError(t, f.SetDefinedName(&excelize.DefinedName{Name: "SelfLoop", RefersTo: "Sheet1!SelfLoop"}))
+	require.NoError(t, f.SetDefinedName(&excelize.DefinedName{Name: "CycleA", RefersTo: "Sheet1!CycleB"}))
+	require.NoError(t, f.SetDefinedName(&excelize.DefinedName{Name: "CycleB", RefersTo: "Sheet1!CycleA"}))
+	path := saveBook(t, f, "cyclic.xlsx")
+
+	_, err := Read(context.Background(), path, ReadOptions{Range: "SelfLoop"})
+	require.Error(t, err)
+	require.ErrorContains(t, err, `named range "SelfLoop"`)
+
+	_, err = Read(context.Background(), path, ReadOptions{Range: "CycleA"})
+	require.Error(t, err)
+	require.ErrorContains(t, err, `named range "CycleA"`)
 }
 
 func TestReadWhereColumnsTypes(t *testing.T) {
@@ -841,17 +860,31 @@ func TestOpenErrors(t *testing.T) {
 	require.ErrorIs(t, err, ErrNotWorkbook)
 }
 
+// protectedWorkbook is built once for the tests that read it: deriving the
+// key that encrypts it takes long under the race detector.
+var protectedWorkbook = sync.OnceValues(func() ([]byte, error) {
+	f := excelize.NewFile()
+	defer func() { _ = f.Close() }()
+	if err := f.SetCellValue("Sheet1", "A1", "Invoice No"); err != nil {
+		return nil, err
+	}
+	if err := f.SetCellValue("Sheet1", "A2", "INV-1"); err != nil {
+		return nil, err
+	}
+	var buf bytes.Buffer
+	if err := f.Write(&buf, excelize.Options{Password: "secret"}); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+})
+
 // protectedWorkbookBytes returns a one-sheet workbook saved with the
-// password "secret".
+// password "secret", a copy the caller may change.
 func protectedWorkbookBytes(t *testing.T) []byte {
 	t.Helper()
-	f := excelize.NewFile()
-	require.NoError(t, f.SetCellValue("Sheet1", "A1", "Invoice No"))
-	require.NoError(t, f.SetCellValue("Sheet1", "A2", "INV-1"))
-	var buf bytes.Buffer
-	require.NoError(t, f.Write(&buf, excelize.Options{Password: "secret"}))
-	require.NoError(t, f.Close())
-	return buf.Bytes()
+	raw, err := protectedWorkbook()
+	require.NoError(t, err)
+	return bytes.Clone(raw)
 }
 
 // renamedEncryptionInfo renames the EncryptionInfo directory entry of an

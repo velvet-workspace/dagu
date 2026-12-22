@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package browser
@@ -39,7 +39,10 @@ const (
 	// conditionPollInterval spaces the retries of a fixed expect check.
 	conditionPollInterval = 250 * time.Millisecond
 	sweepBudget           = 5 * time.Second
-	shutdownTimeout       = 30 * time.Second
+	// shutdownTimeout bounds closing a browser. A launched browser gets
+	// browserExitTimeout to exit on request, and on Windows its processes
+	// can take about half a minute more to be torn down on a loaded host.
+	shutdownTimeout       = time.Minute
 	finalShotLabel        = "final"
 	failureShotLabel      = "failure"
 	foundNothingShotLabel = "found-nothing"
@@ -67,6 +70,8 @@ type run struct {
 	dagRunID  string
 	stepName  string
 	workerID  string
+	project   string
+	library   bool
 	store     *browserhost.Store
 	browser   string
 	secrets   map[string]string
@@ -190,6 +195,8 @@ func newRun(ctx context.Context, e *browserExecutor) (*run, error) {
 		dagRunID:  env.DAGRunID,
 		stepName:  e.step.Name,
 		workerID:  env.WorkerID,
+		project:   env.Project,
+		library:   env.Library,
 		store:     browserhost.NewStore(browserDir),
 		browser:   browserDir,
 		secrets:   secrets,
@@ -673,7 +680,7 @@ func (r *run) keepFormSnapshot(ctx context.Context, index int) (string, error) {
 	}
 	name := fmt.Sprintf("commit-%d.txt", index)
 	text := r.masker.MaskString(snap.URL + "\n" + snap.Title + "\n\n" + snap.Tree)
-	if err := os.MkdirAll(r.artifacts.Dir(), 0o755); err != nil {
+	if err := os.MkdirAll(r.artifacts.Dir(), 0o755); err != nil { //nolint:gosec // a directory for the step's output keeps the usual mode
 		return "", err
 	}
 	if err := os.WriteFile(filepath.Join(r.artifacts.Dir(), name), []byte(text), 0o644); err != nil { //nolint:gosec // run artifacts are readable like the rest
@@ -757,7 +764,7 @@ func (r *run) keepWriteGateReport(stoppedAt *int, write *writegate.Event) {
 	}
 	data, err := encodeReport(report)
 	if err == nil {
-		err = os.MkdirAll(r.artifacts.Dir(), 0o755)
+		err = os.MkdirAll(r.artifacts.Dir(), 0o755) //nolint:gosec // a directory for the step's output keeps the usual mode
 	}
 	if err == nil {
 		err = os.WriteFile(filepath.Join(r.artifacts.Dir(), writeGateFile), data, 0o644) //nolint:gosec // run artifacts are readable like the rest
@@ -922,6 +929,8 @@ func (r *run) launch(ctx context.Context, recordID string, generation int) error
 		DAGName:          r.dagName,
 		DAGRunID:         r.dagRunID,
 		StepName:         r.stepName,
+		Project:          r.project,
+		Library:          r.library,
 		Generation:       generation,
 		State:            browserhost.StateRunning,
 		CDPURL:           handle.CDPURL,
@@ -1117,10 +1126,7 @@ func (r *run) finish(ctx context.Context, summary string, files []string) error 
 	r.exec.setOutputs(r.outputs)
 	encoder := json.NewEncoder(r.exec.stdout)
 	encoder.SetEscapeHTML(false)
-	if err := encoder.Encode(r.outputs); err != nil {
-		return err
-	}
-	return nil
+	return encoder.Encode(r.outputs)
 }
 
 // fail captures the failure, closes the browser, and returns the masked

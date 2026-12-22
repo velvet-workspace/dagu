@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package file
@@ -11,6 +11,7 @@ import (
 	"os"
 	"sync"
 
+	"github.com/dagucloud/dagu/v2/internal/auth"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/crypto"
 	"github.com/dagucloud/dagu/v2/internal/connection"
@@ -23,6 +24,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/persis/file/projectregistry"
 	fileserviceregistry "github.com/dagucloud/dagu/v2/internal/persis/file/serviceregistry"
 	"github.com/dagucloud/dagu/v2/internal/persis/store"
+	"github.com/dagucloud/dagu/v2/internal/project"
 	"github.com/dagucloud/dagu/v2/internal/runtime/workspacebundle"
 	"github.com/dagucloud/dagu/v2/internal/schedulerstate"
 	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
@@ -41,17 +43,25 @@ type ServerStores struct {
 	DispatchTaskStore         dispatch.DispatchTaskStore
 	WorkerHeartbeatStore      dispatch.WorkerHeartbeatStore
 	DAGRunLeaseStore          dispatch.DAGRunLeaseStore
+	LeaseReleases             dispatch.LeaseReleaseWatcher
 	ActiveDistributedRunStore dispatch.ActiveDistributedRunStore
 	SchedulerPauseStore       schedulerstate.PauseStore
-	RestartBackoffStore       schedulerstate.RestartBackoffStore
+	// RestartBackoffStore holds the default project's restart backoff and
+	// gives every other project's.
+	RestartBackoffStore *store.RestartBackoffStore
 	// Calendars is the one source of business calendars for every
 	// project's DAGs.
 	Calendars *spec.CalendarSource
+	// QueueStore holds the queues defined in config.yaml, which every
+	// project shares. It is nil while projects are off.
+	QueueStore *store.ServerQueueStore
 
 	cfg     *config.Config
 	backend *Backend
 	pauses  *store.SchedulerPauseStore
 	owners  *filedag.Owners
+	// inPlace reads the registry's records of the files that run in place.
+	inPlace project.InPlaceRecords
 
 	encryptorMu sync.Mutex
 	encryptor   *crypto.Encryptor
@@ -69,7 +79,14 @@ func NewServerStores(cfg *config.Config) *ServerStores {
 		workspacebundle.DefaultLimits(),
 	)
 	pauses := store.NewSchedulerPauseStore(backend.Collection(persis.CollectionSchedulerProcess))
+	projects := projectregistry.New(cfg.Paths.DataDir)
+	inPlace := projects.InPlace(cfg.Paths.ProjectsDir)
+	var queues *store.ServerQueueStore
+	if cfg.ProjectsEnabled {
+		queues = store.NewServerQueueStore(backend.Collection(persis.CollectionQueue))
+	}
 	return &ServerStores{
+		QueueStore:      queues,
 		ServiceRegistry: registry,
 		ProjectReleases: registry,
 		DispatchTaskStore: store.NewDispatchTaskStore(
@@ -79,6 +96,7 @@ func NewServerStores(cfg *config.Config) *ServerStores {
 		),
 		WorkerHeartbeatStore:      store.NewWorkerHeartbeatStore(backend.Collection(persis.CollectionWorkerHeartbeats)),
 		DAGRunLeaseStore:          leases,
+		LeaseReleases:             leaseReleaseWatcher{dir: backend.specs[persis.CollectionDAGRunLeases].dir},
 		ActiveDistributedRunStore: activeRuns,
 		SchedulerPauseStore:       pauses,
 		RestartBackoffStore:       store.NewRestartBackoffStore(backend.Collection(persis.CollectionSchedulerProcess)),
@@ -86,11 +104,12 @@ func NewServerStores(cfg *config.Config) *ServerStores {
 		cfg:                       cfg,
 		backend:                   backend,
 		pauses:                    pauses,
+		inPlace:                   inPlace,
 		owners: filedag.NewOwners(filedag.OwnerDirs{
 			DAGsDir:     cfg.Paths.DAGsDir,
 			ProjectsDir: cfg.Paths.ProjectsDir,
 			Library:     cfg.Paths.AltDAGsDir,
-		}, projectregistry.New(cfg.Paths.DataDir), nil),
+		}, projects, inPlace),
 	}
 }
 
@@ -132,9 +151,37 @@ func (s *ServerStores) UserStore() (*store.UserStore, error) {
 	return store.NewUserStore(s.backend.Collection(persis.CollectionUsers))
 }
 
+// UserLock returns the lock that serializes changes across the users of
+// builtin authentication, honored by every server sharing the data
+// directory.
+func (s *ServerStores) UserLock() persis.Lock {
+	return s.backend.Lock(persis.CollectionUsers)
+}
+
+// Users reads the users of builtin authentication once, creating nothing.
+func (s *ServerStores) Users(ctx context.Context) ([]*auth.User, error) {
+	return store.ListUsers(ctx, s.backend.Collection(persis.CollectionUsers))
+}
+
+// ConfiguredServiceAccountLock returns the lock under which a server applies
+// the service accounts of its configuration, honored by every server sharing
+// the data directory. Writes of single API keys never take it, so it can be
+// held across them.
+func (s *ServerStores) ConfiguredServiceAccountLock() persis.Lock {
+	return s.backend.Lock(persis.CollectionAPIKeys)
+}
+
 // APIKeyStore opens the API keys.
 func (s *ServerStores) APIKeyStore() (*store.APIKeyStore, error) {
 	return store.NewAPIKeyStore(s.backend.Collection(persis.CollectionAPIKeys))
+}
+
+// ServiceAccountStore opens the service accounts.
+func (s *ServerStores) ServiceAccountStore() *store.ServiceAccountStore {
+	return store.NewServiceAccountStore(
+		s.backend.Collection(persis.CollectionServiceAccounts),
+		s.backend.Lock(persis.CollectionServiceAccounts),
+	)
 }
 
 // PublicWebhookStore opens the relay's status and each public webhook URL's
@@ -200,8 +247,26 @@ func (s *ServerStores) StoredConnectionStore() (connection.Store, error) {
 
 // ConnectionStore opens the store of OAuth apps, connections, their token
 // state, and their tool catalogs, encrypted with the server's key. It
-// creates the store's directories.
+// creates the directories of the apps and the notification connection.
+// While projects are on, each project's connections are in its settings
+// directory, and a connection's owner is its project.
 func (s *ServerStores) ConnectionStore() (connection.Store, error) {
+	var st connection.Store
+	var err error
+	if s.cfg.ProjectsEnabled {
+		st, err = s.projectConnectionStore(projectregistry.New(s.cfg.Paths.DataDir))
+	} else {
+		st, err = s.serverConnectionStore()
+	}
+	if err != nil {
+		return nil, err
+	}
+	return st, nil
+}
+
+// serverConnectionStore opens the store of the connections in
+// paths.data_dir.
+func (s *ServerStores) serverConnectionStore() (*store.ConnectionStore, error) {
 	enc, err := s.Encryptor()
 	if err != nil {
 		return nil, err
@@ -214,4 +279,25 @@ func (s *ServerStores) ConnectionStore() (connection.Store, error) {
 		s.backend.Lock(persis.CollectionConnections),
 		enc,
 	)
+}
+
+// projectConnectionStore opens the store of the connections while projects
+// are on, with the projects that registry holds.
+func (s *ServerStores) projectConnectionStore(registry project.Registry) (*projectConnections, error) {
+	server, err := s.serverConnectionStore()
+	if err != nil {
+		return nil, err
+	}
+	enc, err := s.Encryptor()
+	if err != nil {
+		return nil, err
+	}
+	return &projectConnections{
+		server:   server,
+		apps:     s.backend.Collection(persis.CollectionOAuthApps),
+		cfg:      s.cfg,
+		registry: registry,
+		enc:      enc,
+		projects: make(map[string]*store.ConnectionStore),
+	}, nil
 }

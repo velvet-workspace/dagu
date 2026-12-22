@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 package cmd
@@ -60,6 +60,9 @@ type connectOptions struct {
 	// expectedAccount is the email address expected to sign in. A session
 	// that the provider vouches for with it is confirmed without asking.
 	expectedAccount string
+	// registered is the app that the command registered for the new
+	// connection, which stays when the sign-in fails.
+	registered *api.OAuthApp
 }
 
 // signedIn is a session whose tokens went live, with what to report.
@@ -96,25 +99,33 @@ func (c *connectionCLI) connect(ctx context.Context, conn *api.Connection, app *
 		body.ExpectedAccount = &opts.expectedAccount
 	}
 	var listener *loopbackListener
-	if app.ClientType == api.OAuthClientTypeDesktop {
+	switch clientTypeOf(app) {
+	case api.OAuthClientTypePublic:
+		// A public client signs in only with a code entered on another
+		// device, which the server polls for.
+		mode := api.ConnectionRedirectModeDeviceCode
+		body.Mode = &mode
+	case api.OAuthClientTypeDesktop:
 		// Only the CLI knows whether a browser opens on its host, which
 		// loopback needs. The server picks the mode of other clients.
 		mode := api.ConnectionRedirectModePaste
 		if !opts.noBrowser && c.term.openBrowser != nil {
 			l, err := listenLoopback()
 			if err != nil {
-				return c.notConnected(conn, err)
+				return c.withRegistered(opts, conn, c.notConnected(conn, err))
 			}
 			defer l.close()
 			listener, mode = l, api.ConnectionRedirectModeLoopback
 			body.LoopbackRedirectUri = &l.uri
 		}
 		body.Mode = &mode
+	case api.OAuthClientTypeWeb:
+		// The server picks the mode.
 	}
 	begun := time.Now()
-	started, err := c.client.startAuthorization(ctx, c.workspace, conn.Name, body)
+	started, err := c.client.startAuthorization(ctx, c.owner, conn.Name, body)
 	if err != nil {
-		return c.notConnected(conn, err)
+		return c.withRegistered(opts, conn, c.notConnected(conn, err))
 	}
 	start := &signIn{ConnectionAuthorizationStart: started, expires: begun.Add(c.sessionLifetime)}
 
@@ -137,10 +148,21 @@ func (c *connectionCLI) connect(ctx context.Context, conn *api.Connection, app *
 		}
 		// A second interrupt during the cancel ends the process.
 		stop()
-		return c.unsettled(conn, start, err)
+		return c.withRegistered(opts, conn, c.unsettled(conn, start, err))
 	}
 	stop()
 	return c.report(ctx, in, app)
+}
+
+// withRegistered adds to err, from a sign-in whose tokens did not go live,
+// how to remove the app that the command registered for conn, which
+// removing conn leaves.
+func (c *connectionCLI) withRegistered(opts connectOptions, conn *api.Connection, err error) error {
+	if opts.registered == nil {
+		return err
+	}
+	return fmt.Errorf("%w\nOAuth app %s (%s), which this command registered, stays for connection %s. After '%s', remove the app with 'dagu connection apps remove %s%s'",
+		err, opts.registered.Name, opts.registered.Id, conn.Name, c.command("remove", conn.Name), opts.registered.Id, c.contextFlag())
 }
 
 // unsettled cancels the session of a sign-in that ended with err before
@@ -176,6 +198,11 @@ func isRemoteStatus(err error, statuses ...int) bool {
 // awaitSession shows what to set up before consent and how to sign in, and
 // waits until the session no longer waits for consent.
 func (c *connectionCLI) awaitSession(ctx context.Context, conn *api.Connection, start *signIn, listener *loopbackListener, opts connectOptions) (*api.ConnectionAuthorization, error) {
+	if start.Mode == api.ConnectionRedirectModeDeviceCode {
+		c.showDeviceCode(start.ConnectionAuthorizationStart)
+		c.term.printf("Waiting for the sign-in (Ctrl-C to cancel)...\n")
+		return c.awaitConsent(ctx, conn.Name, start, nil)
+	}
 	paste := start.Mode == api.ConnectionRedirectModePaste
 	var redirects chan consentRedirect
 	if listener != nil {
@@ -203,11 +230,12 @@ func (c *connectionCLI) awaitSession(ctx context.Context, conn *api.Connection, 
 // page, and then the sign-in URL.
 func (c *connectionCLI) showBeforeConsent(ctx context.Context, conn *api.Connection, start *api.ConnectionAuthorizationStart, paste, open bool) {
 	c.term.printf("Register this redirect URI in the client: %s\n", start.RedirectUri)
-	trust := "the admin trusts it under API controls"
+	c.term.printf("Client ID: %s\n", printable(start.ClientId))
+	// Only a provider whose organizations trust clients, such as Google
+	// Workspace, has a page for it.
 	if links := c.setupLinks(ctx, conn.Provider); links != nil && links.AdminTrust != nil {
-		trust += ": " + *links.AdminTrust
+		c.term.printf("  If a Workspace admin's policy blocks this client, the admin trusts it under API controls: %s\n", *links.AdminTrust)
 	}
-	c.term.printf("Client ID: %s\n  If a Workspace admin's policy blocks this client, %s\n", start.ClientId, trust)
 
 	opened := false
 	if open && c.term.openBrowser != nil && safeBrowserURL(start.AuthorizationUrl) {
@@ -227,6 +255,17 @@ func (c *connectionCLI) showBeforeConsent(ctx context.Context, conn *api.Connect
 		// The redirect reaches only a browser on this host.
 		c.term.printf("Sign in from a browser on this host. To sign in from another one, cancel and run '%s --no-browser'.\n",
 			c.command("reconnect", conn.Name))
+	}
+}
+
+// showDeviceCode prints where to sign in on another device and the code to
+// enter there. Both come from the provider, so control characters are
+// escaped.
+func (c *connectionCLI) showDeviceCode(start *api.ConnectionAuthorizationStart) {
+	uri := derefString(start.VerificationUri)
+	c.term.printf("On any device, open %s and enter the code %s\n", printable(uri), printable(derefString(start.UserCode)))
+	if start.AuthorizationUrl != uri {
+		c.term.printf("Or open this URL, which holds the code:\n%s\n", printable(start.AuthorizationUrl))
 	}
 }
 
@@ -311,7 +350,7 @@ func (c *connectionCLI) awaitConsent(ctx context.Context, name string, start *si
 		case <-ctx.Done():
 			return nil, ctx.Err()
 		case r := <-redirects:
-			err := c.client.completeAuthorization(ctx, c.workspace, name, r.url)
+			err := c.client.completeAuthorization(ctx, c.owner, name, r.url)
 			r.done(err)
 			if err != nil && ctx.Err() == nil && !retry(err) {
 				// The server refused the redirect, or failed the session
@@ -323,7 +362,7 @@ func (c *connectionCLI) awaitConsent(ctx context.Context, name string, start *si
 			}
 		case <-ticker.C:
 		}
-		status, err := c.client.authorization(ctx, c.workspace, name, start.Session)
+		status, err := c.client.authorization(ctx, c.owner, name, start.Session)
 		switch {
 		case err == nil && status.Phase != api.ConnectionAuthorizationPhaseWaiting:
 			return status, nil
@@ -353,18 +392,30 @@ func transient(err error) bool {
 func (c *connectionCLI) settle(ctx context.Context, conn *api.Connection, session string, status *api.ConnectionAuthorization) (*signedIn, error) {
 	switch status.Phase {
 	case api.ConnectionAuthorizationPhaseConfirm:
-		account := derefString(status.Account)
-		ok, err := c.term.confirm(ctx, fmt.Sprintf("Signed in as %s. Is this the right account?", account), true)
+		// The account comes from the provider, which may be any OAuth server.
+		account := printable(derefString(status.Account))
+		question := fmt.Sprintf("Signed in as %s. Is this the right account?", account)
+		if account == "" {
+			// A server without OpenID Connect names no account.
+			account = "the sign-in"
+			question = "Signed in. The server names no account. Keep this sign-in?"
+		}
+		ok, err := c.term.confirm(ctx, question, true)
 		if err == nil && !ok {
 			err = fmt.Errorf("%s was not confirmed", account)
 		}
 		if err != nil {
 			return nil, err
 		}
-		for _, dup := range derefStringSlice(status.Duplicates) {
-			c.term.printf("Warning: %s in %s already holds %s on this client.\n", dup, conn.Workspace, account)
+		// The API reports a project's connection under the workspace global.
+		owner := conn.Workspace
+		if c.owner.project != "" {
+			owner = c.owner.project
 		}
-		live, err := c.client.confirmAuthorization(ctx, c.workspace, conn.Name, session)
+		for _, dup := range derefStringSlice(status.Duplicates) {
+			c.term.printf("Warning: %s in %s already holds %s on this client.\n", dup, owner, account)
+		}
+		live, err := c.client.confirmAuthorization(ctx, c.owner, conn.Name, session)
 		if err != nil {
 			return nil, err
 		}
@@ -379,13 +430,13 @@ func (c *connectionCLI) settle(ctx context.Context, conn *api.Connection, sessio
 		// checks of its own, so its results come from a test, and its
 		// duplicates warning is not shown (Spec 107 §Confirmation).
 		in := &signedIn{conn: conn}
-		live, err := c.client.connection(ctx, c.workspace, conn.Name)
+		live, err := c.client.connection(ctx, c.owner, conn.Name)
 		if err != nil {
 			return in, fmt.Errorf("connection %s is connected, but reading it failed: %w", conn.Name, err)
 		}
 		in.conn, in.refreshTokenExpiresAt = live, live.RefreshTokenExpiresAt
-		c.term.printf("Signed in as %s, the expected account.\n", derefString(live.Account))
-		if in.probes, err = c.client.testConnection(ctx, c.workspace, conn.Name); err != nil {
+		c.term.printf("Signed in as %s, the expected account.\n", printable(derefString(live.Account)))
+		if in.probes, err = c.client.testConnection(ctx, c.owner, conn.Name); err != nil {
 			return in, fmt.Errorf("connection %s is connected, but its test failed: %w", conn.Name, err)
 		}
 		return in, nil
@@ -426,7 +477,7 @@ func (c *connectionCLI) toolCounts(ctx context.Context, name string, app *api.OA
 	if !app.Agent {
 		return nil
 	}
-	resp, _, err := c.client.connectionTools(ctx, c.workspace, name, "")
+	resp, _, err := c.client.connectionTools(ctx, c.owner, name, "")
 	if err != nil {
 		return nil
 	}
@@ -455,7 +506,16 @@ func (c *connectionCLI) notConnected(conn *api.Connection, err error) error {
 func (c *connectionCLI) cancelSession(name, session string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
 	defer cancel()
-	return c.client.cancelAuthorization(ctx, c.workspace, name, session)
+	return c.client.cancelAuthorization(ctx, c.owner, name, session)
+}
+
+// clientTypeOf returns app's client type, or "" for a shared key, which has
+// none.
+func clientTypeOf(app *api.OAuthApp) api.OAuthClientType {
+	if app.ClientType == nil {
+		return ""
+	}
+	return *app.ClientType
 }
 
 func derefProbes(v *[]api.ConnectionProbe) []api.ConnectionProbe {

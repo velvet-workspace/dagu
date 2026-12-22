@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -10,6 +10,7 @@ import {
   Send,
   Building2,
   CheckCircle2,
+  Folders,
   Globe2,
   Info,
   Loader2,
@@ -54,11 +55,15 @@ import {
   DropdownMenuContent,
   DropdownMenuItem,
 } from '@/components/ui/dropdown-menu';
-import { MonitoringOffer } from '@/components/MonitoringOffer';
+import { CloudAlerts } from '@/components/CloudAlerts';
 import { AppBarContext } from '@/contexts/AppBarContext';
+import { useCanChangeNotificationChannels } from '@/contexts/AuthContext';
 import { useConfig } from '@/contexts/ConfigContext';
+import { useProjectLabel } from '@/contexts/ProjectContext';
 import { useClient, useQuery } from '@/hooks/api';
 import { whenEnabled } from '@/hooks/queryUtils';
+import { useHoldUnsavedEdits } from '@/lib/unsavedEdits';
+import { useProjectSwitchGuard } from '@/components/project/useProjectSwitchGuard';
 import { cn } from '@/lib/utils';
 import { WorkspaceKind, workspaceNameForSelection } from '@/lib/workspace';
 import {
@@ -81,6 +86,7 @@ import {
 } from '@/api/v1/schema';
 import { Link } from 'react-router-dom';
 import { I18nText } from '@/i18n/I18nText';
+import { NotificationConnectionPanel } from './NotificationConnection';
 import { I18nProps } from '@/i18n/I18nProps';
 import { useI18n } from '@/i18n/I18nProvider';
 
@@ -91,7 +97,8 @@ type NotificationRouteSetInput =
   components['schemas']['NotificationRouteSetInput'];
 
 type SMTPDraft = {
-  mode: 'password' | 'oauth';
+  // connection signs in through the notification connection.
+  mode: 'password' | 'oauth' | 'connection';
   host: string;
   port: string;
   username: string;
@@ -238,7 +245,7 @@ function smtpDraftFromAPI(settings: NotificationWorkspaceSettings): SMTPDraft {
     return { ...blankSMTPDraft };
   }
   return {
-    mode: smtp.oauth ? 'oauth' : 'password',
+    mode: smtp.connection ? 'connection' : smtp.oauth ? 'oauth' : 'password',
     host: smtp.host || '',
     port: smtp.port || '',
     username: smtp.username || '',
@@ -290,7 +297,7 @@ function routeSetInput(draft: DraftRouteSet): NotificationRouteSetInput {
 function smtpInput(draft: SMTPDraft) {
   const oauthDestination = smtpOAuthDestinations[draft.oauthProvider];
   const hasSMTP =
-    draft.mode === 'oauth' ||
+    draft.mode !== 'password' ||
     draft.host.trim() ||
     draft.port.trim() ||
     draft.username.trim() ||
@@ -322,6 +329,17 @@ function smtpInput(draft: SMTPDraft) {
           refreshToken: draft.refreshToken || undefined,
           serviceAccountJson: draft.serviceAccountJson || undefined,
         },
+      },
+    };
+  }
+  if (draft.mode === 'connection') {
+    return {
+      smtp: {
+        host: draft.host.trim() || undefined,
+        port: draft.port.trim() || undefined,
+        username: draft.username.trim() || undefined,
+        from: draft.from.trim() || undefined,
+        connection: true,
       },
     };
   }
@@ -390,6 +408,8 @@ function NotificationHomeSectionLinks({
 
 export default function NotificationsPage(): ReactElement {
   const { setTitle } = useContext(AppBarContext);
+  const canChangeChannels = useCanChangeNotificationChannels();
+  const projectLabel = useProjectLabel();
 
   useEffect(() => {
     setTitle('Notifications');
@@ -402,14 +422,20 @@ export default function NotificationsPage(): ReactElement {
         {
           to: '/notification-rules',
           label: 'Rules',
-          description: 'Set Global defaults and workspace overrides.',
+          description: projectLabel
+            ? 'Set the rules of the selected project.'
+            : 'Set Global defaults and workspace overrides.',
         },
-        {
-          to: '/notification-channels',
-          label: 'Channels',
-          description:
-            'Manage Slack, email, webhook, Telegram, and local command destinations.',
-        },
+        ...(canChangeChannels
+          ? [
+              {
+                to: '/notification-channels',
+                label: 'Channels',
+                description:
+                  'Manage Slack, email, webhook, Telegram, and local command destinations.',
+              },
+            ]
+          : []),
       ],
     },
   ];
@@ -419,6 +445,7 @@ export default function NotificationsPage(): ReactElement {
       <Title>
         <I18nText text={'Notifications'} />
       </Title>
+      <CloudAlerts />
 
       {sections.map((section) => (
         <NotificationHomeSectionLinks key={section.title} section={section} />
@@ -458,6 +485,10 @@ function NotificationHeader({
 }: {
   activeTab?: 'rules' | 'channels';
 }) {
+  const canChangeChannels = useCanChangeNotificationChannels();
+  // Rules belong to the selected project while projects are on; channels
+  // serve every project.
+  const projectLabel = useProjectLabel();
   return (
     <header className="flex flex-col gap-4">
       <div className="flex flex-wrap items-start justify-between gap-4">
@@ -466,12 +497,21 @@ function NotificationHeader({
             <I18nText text={'Notifications'} />
           </h1>
           <p className="text-sm text-muted-foreground">
-            <I18nText
-              text={'Choose where workflow updates go and when they are sent.'}
-            />
+            {activeTab === 'rules' && projectLabel ? (
+              <I18nText
+                text="Choose where the {project} project sends workflow updates, and when."
+                values={{ project: projectLabel }}
+              />
+            ) : (
+              <I18nText
+                text={
+                  'Choose where this server sends workflow updates, and when.'
+                }
+              />
+            )}
           </p>
         </div>
-        {activeTab === 'rules' && (
+        {activeTab === 'rules' && canChangeChannels && (
           <Button asChild variant="outline">
             <Link to="/notification-channels">
               <Mail className="size-4" />
@@ -480,11 +520,15 @@ function NotificationHeader({
           </Button>
         )}
       </div>
+      <CloudAlerts />
       <nav
         aria-label="Notifications"
         className="inline-flex items-center border-b border-border"
       >
-        {(['rules', 'channels'] as const).map((tab) => {
+        {(canChangeChannels
+          ? (['rules', 'channels'] as const)
+          : (['rules'] as const)
+        ).map((tab) => {
           const Icon = tab === 'rules' ? Bell : Mail;
           return (
             <Link
@@ -515,11 +559,15 @@ function NotificationHeader({
 function ScopeSelector({
   activeScope,
   workspaceName,
+  projectLabel,
   disabled,
   onChange,
 }: {
   activeScope: RouteScopeKey;
   workspaceName: string;
+  // Names the selected project while projects are on, whose rules stand in
+  // for Global ones.
+  projectLabel: string;
   disabled: boolean;
   onChange: (scope: RouteScopeKey) => void;
 }) {
@@ -541,8 +589,17 @@ function ScopeSelector({
           </SelectTrigger>
           <SelectContent>
             <SelectItem value="global">
-              <Globe2 className="size-4" />
-              <I18nText text={'Global defaults'} />
+              {projectLabel ? (
+                <>
+                  <Folders className="size-4" />
+                  {ts('{project} project', { project: projectLabel })}
+                </>
+              ) : (
+                <>
+                  <Globe2 className="size-4" />
+                  <I18nText text={'Global defaults'} />
+                </>
+              )}
             </SelectItem>
             {workspaceName && (
               <SelectItem value="workspace">
@@ -555,9 +612,11 @@ function ScopeSelector({
         <p className="text-sm text-muted-foreground">
           <I18nText
             text={
-              activeScope === 'global'
-                ? 'Used unless a workspace or workflow has its own rules.'
-                : 'Workspace rules apply unless a workflow has its own rules.'
+              activeScope === 'workspace'
+                ? 'Workspace rules apply unless a workflow has its own rules.'
+                : projectLabel
+                  ? 'Used unless a workflow has its own rules.'
+                  : 'Used unless a workspace or workflow has its own rules.'
             }
           />
         </p>
@@ -579,6 +638,7 @@ function AddRuleDialog({
   onOpenChange: (open: boolean) => void;
   onAdd: (channelId: string) => void;
 }) {
+  const canChangeChannels = useCanChangeNotificationChannels();
   const availableChannels = channels.filter(
     (channel) =>
       channel.id && !routes.some((route) => route.channelId === channel.id)
@@ -633,14 +693,16 @@ function AddRuleDialog({
             </p>
           )}
         </div>
-        <DialogFooter className="border-t border-border">
-          <Button asChild variant="outline">
-            <Link to="/notification-channels">
-              <Plus className="size-4" />
-              <I18nText text={'Add channel'} />
-            </Link>
-          </Button>
-        </DialogFooter>
+        {canChangeChannels && (
+          <DialogFooter className="border-t border-border">
+            <Button asChild variant="outline">
+              <Link to="/notification-channels">
+                <Plus className="size-4" />
+                <I18nText text={'Add channel'} />
+              </Link>
+            </Button>
+          </DialogFooter>
+        )}
       </DialogContent>
     </Dialog>
   );
@@ -702,6 +764,7 @@ function RouteRuleCard({
     channel?.type === NotificationProviderType.command
       ? commandLockReason
       : undefined;
+  const canChangeChannels = useCanChangeNotificationChannels();
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState<{
     delivered: boolean;
@@ -932,18 +995,22 @@ function RouteRuleCard({
         </p>
       )}
       <div className="mt-5 flex flex-wrap items-center gap-3 border-t border-border pt-4">
-        <Button
-          variant="outline"
-          onClick={testChannel}
-          disabled={disabled || testing || !channel || lockReason !== undefined}
-        >
-          {testing ? (
-            <Loader2 className="size-4 animate-spin" />
-          ) : (
-            <Send className="size-4" />
-          )}
-          <I18nText text={testing ? 'Sending...' : 'Test channel'} />
-        </Button>
+        {canChangeChannels && (
+          <Button
+            variant="outline"
+            onClick={testChannel}
+            disabled={
+              disabled || testing || !channel || lockReason !== undefined
+            }
+          >
+            {testing ? (
+              <Loader2 className="size-4 animate-spin" />
+            ) : (
+              <Send className="size-4" />
+            )}
+            <I18nText text={testing ? 'Sending...' : 'Test channel'} />
+          </Button>
+        )}
         {testResult ? (
           <p
             role={testResult.delivered ? 'status' : 'alert'}
@@ -1037,6 +1104,7 @@ function NotificationRulesContent() {
   const appBarContext = useContext(AppBarContext);
   const workspaceSelection = appBarContext.workspaceSelection;
   const selectedWorkspaceName = workspaceNameForSelection(workspaceSelection);
+  const projectLabel = useProjectLabel();
   const canConfigureWorkspaceRoutes =
     workspaceSelection?.kind === WorkspaceKind.workspace &&
     !!selectedWorkspaceName;
@@ -1153,8 +1221,39 @@ function NotificationRulesContent() {
     }
   }, [canConfigureWorkspaceRoutes, workspaceRoutesData]);
 
+  // Each scope keeps its draft while the other is shown.
+  const draftUnsaved =
+    !sameRouteSet(globalRoutes, routeSetDraftFromAPI(globalRoutesData)) ||
+    (canConfigureWorkspaceRoutes &&
+      !sameRouteSet(
+        workspaceRoutes,
+        routeSetDraftFromAPI(workspaceRoutesData)
+      ));
+  useHoldUnsavedEdits(draftUnsaved);
+  const switchGuard = useProjectSwitchGuard(draftUnsaved);
+
+  const isWorkspaceScope =
+    activeScope === 'workspace' && canConfigureWorkspaceRoutes;
+  const activeDraft = isWorkspaceScope ? workspaceRoutes : globalRoutes;
+  const savedDraft = routeSetDraftFromAPI(
+    isWorkspaceScope ? workspaceRoutesData : globalRoutesData
+  );
+  const hasUnsavedChanges = !sameRouteSet(activeDraft, savedDraft);
+  // The save bar appears with the first edit and then keeps reporting state.
+  const [hasEdited, setHasEdited] = useState(false);
+  useEffect(() => {
+    if (hasUnsavedChanges) {
+      setHasEdited(true);
+    }
+  }, [hasUnsavedChanges]);
+
   if (loadError && !isLoading) {
-    return <StatusCard error={loadError} notice={null} />;
+    return (
+      <>
+        <StatusCard error={loadError} notice={null} />
+        {switchGuard}
+      </>
+    );
   }
 
   const saveGlobalRoutes = async () => {
@@ -1178,7 +1277,7 @@ function NotificationRulesContent() {
         setGlobalRoutes(routeSetDraftFromAPI(routeSet));
         mutateGlobalRoutes(routeSet, { revalidate: false });
       }
-      setNotice('Global rules saved');
+      setNotice(projectLabel ? 'Project rules saved' : 'Global rules saved');
     } catch (err) {
       setError(
         err instanceof Error ? err.message : 'Failed to save Global rules'
@@ -1229,20 +1328,6 @@ function NotificationRulesContent() {
     }
   };
 
-  const isWorkspaceScope =
-    activeScope === 'workspace' && canConfigureWorkspaceRoutes;
-  const activeDraft = isWorkspaceScope ? workspaceRoutes : globalRoutes;
-  const savedDraft = routeSetDraftFromAPI(
-    isWorkspaceScope ? workspaceRoutesData : globalRoutesData
-  );
-  const hasUnsavedChanges = !sameRouteSet(activeDraft, savedDraft);
-  // The save bar appears with the first edit and then keeps reporting state.
-  const [hasEdited, setHasEdited] = useState(false);
-  useEffect(() => {
-    if (hasUnsavedChanges) {
-      setHasEdited(true);
-    }
-  }, [hasUnsavedChanges]);
   const activeSaving = isSavingGlobalRoutes || isSavingWorkspaceRoutes;
   const inherited = isWorkspaceScope && workspaceRoutes.inheritGlobal;
   const displayedDraft = inherited ? globalRoutes : activeDraft;
@@ -1325,6 +1410,7 @@ function NotificationRulesContent() {
           <ScopeSelector
             activeScope={activeScope}
             workspaceName={selectedWorkspaceName}
+            projectLabel={projectLabel}
             disabled={activeSaving}
             onChange={(scope) => {
               setActiveScope(scope);
@@ -1475,7 +1561,6 @@ function NotificationRulesContent() {
                     }
                   />
                 </p>
-                <MonitoringOffer className="mx-auto mt-6 max-w-xl" />
               </div>
             )}
             <p className="flex items-start gap-2 text-sm text-muted-foreground">
@@ -1538,6 +1623,7 @@ function NotificationRulesContent() {
         routes={activeDraft.routes}
         onAdd={addRoute}
       />
+      {switchGuard}
     </div>
   );
 }
@@ -1554,6 +1640,7 @@ function NotificationChannelsContent({ remoteNode }: { remoteNode: string }) {
   const client = useClient();
   const { ts } = useI18n();
   const appBarContext = useContext(AppBarContext);
+  const connectionsEnabled = useConfig().connectionsEnabled === true;
   const [smtpDraft, setSMTPDraft] = useState<SMTPDraft>(blankSMTPDraft);
   const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [channels, setChannels] = useState<DraftChannel[]>([]);
@@ -1601,6 +1688,13 @@ function NotificationChannelsContent({ remoteNode }: { remoteNode: string }) {
   const oauthDestination = smtpOAuthDestinations[smtpDraft.oauthProvider];
   const savedSMTP = settingsData?.smtp;
   const emailConfigured = !!(savedSMTP?.host || savedSMTP?.oauth);
+  const smtpDropsSavedPassword =
+    smtpDraft.passwordConfigured &&
+    !smtpDraft.password.trim() &&
+    !smtpDraft.clearPassword &&
+    (smtpDraft.host.trim().toLowerCase() !==
+      (savedSMTP?.host || '').trim().toLowerCase() ||
+      smtpDraft.port.trim() !== (savedSMTP?.port || '').trim());
   const loadError =
     apiErrorMessage(settingsLoadError, 'Failed to load email delivery') ??
     apiErrorMessage(channelsLoadError, 'Failed to load channels');
@@ -1757,7 +1851,7 @@ function NotificationChannelsContent({ remoteNode }: { remoteNode: string }) {
                 </p>
                 <p className="break-all text-sm text-muted-foreground">
                   {emailConfigured
-                    ? `${savedSMTP?.oauth ? 'OAuth 2.0' : 'SMTP'} · ${savedSMTP?.host || ''} · ${ts('Port')} ${savedSMTP?.port || ''}`
+                    ? `${savedSMTP?.oauth ? 'OAuth 2.0' : savedSMTP?.connection ? ts('Connection') : 'SMTP'} · ${savedSMTP?.host || ''} · ${ts('Port')} ${savedSMTP?.port || ''}`
                     : ts(
                         'Configure email delivery before testing an email channel.'
                       )}
@@ -1769,6 +1863,12 @@ function NotificationChannelsContent({ remoteNode }: { remoteNode: string }) {
               <ChevronRight className="size-4" />
             </Button>
           </section>
+          {connectionsEnabled && remoteNode === 'local' && (
+            <NotificationConnectionPanel
+              smtpHost={savedSMTP?.host || ''}
+              usesConnection={!!savedSMTP?.connection}
+            />
+          )}
           <p className="flex flex-wrap items-start gap-2 text-sm text-muted-foreground">
             <Info className="size-4 shrink-0" />
             <I18nText
@@ -1831,10 +1931,10 @@ function NotificationChannelsContent({ remoteNode }: { remoteNode: string }) {
                       value={smtpDraft.mode}
                       onValueChange={(value) =>
                         setSMTPDraft((current) =>
-                          value === 'oauth'
+                          value === 'oauth' || value === 'connection'
                             ? {
                                 ...current,
-                                mode: 'oauth',
+                                mode: value,
                                 password: '',
                                 clearPassword: false,
                               }
@@ -1859,6 +1959,12 @@ function NotificationChannelsContent({ remoteNode }: { remoteNode: string }) {
                         <SelectItem value="oauth">
                           <I18nText text={'OAuth 2.0'} />
                         </SelectItem>
+                        {((connectionsEnabled && remoteNode === 'local') ||
+                          smtpDraft.mode === 'connection') && (
+                          <SelectItem value="connection">
+                            {ts('Notification connection')}
+                          </SelectItem>
+                        )}
                       </SelectContent>
                     </Select>
                   </div>
@@ -2019,10 +2125,19 @@ function NotificationChannelsContent({ remoteNode }: { remoteNode: string }) {
                             }
                           />
                         </I18nProps>
+                        {smtpDropsSavedPassword && (
+                          <p className="text-xs text-muted-foreground">
+                            <I18nText
+                              text={
+                                'A new host or port drops the saved password. Enter it again to keep it.'
+                              }
+                            />
+                          </p>
+                        )}
                       </label>
                     </I18nProps>
                   )}
-                  {smtpDraft.mode === 'oauth' && (
+                  {smtpDraft.mode !== 'password' && (
                     <I18nProps>
                       <label className="block space-y-2">
                         <span className="text-sm font-medium">

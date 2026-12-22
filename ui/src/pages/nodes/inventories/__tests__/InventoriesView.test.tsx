@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import type { components } from '@/api/v1/schema';
@@ -12,6 +12,7 @@ import {
 } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { InventoriesView } from '../InventoriesView';
+import { loadLazy } from '@/test/loadLazy';
 
 const client = vi.hoisted(() => ({
   GET: vi.fn(),
@@ -380,7 +381,8 @@ describe('InventoriesView', () => {
         screen.getByRole('button', { name: 'Edit JSON Tokyo production' })
       );
     });
-    const text = await screen.findByLabelText('Inventory JSON');
+    await loadLazy(() => import('../InventoryJSONDialog'));
+    const text = screen.getByLabelText('Inventory JSON');
     const record = JSON.parse((text as HTMLTextAreaElement).value);
     expect(record).toEqual({
       name: TOKYO.name,

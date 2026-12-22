@@ -1,4 +1,4 @@
-// Copyright (C) 2026 Yota Hamada
+// Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 import {
@@ -413,7 +413,11 @@ function DAGCard({
 
       {dag.backfill && (
         <div className="mb-1.5">
-          <DAGBackfillChip backfill={dag.backfill} />
+          <DAGBackfillChip
+            backfill={dag.backfill}
+            workspace={dag.dag.workspace}
+            refresh={refreshFn}
+          />
         </div>
       )}
 
@@ -952,7 +956,11 @@ const defaultColumns = [
             )}
 
             {data.dag.backfill && (
-              <DAGBackfillChip backfill={data.dag.backfill} />
+              <DAGBackfillChip
+                backfill={data.dag.backfill}
+                workspace={data.dag.dag.workspace}
+                refresh={table.options.meta?.refreshFn}
+              />
             )}
           </div>
         );

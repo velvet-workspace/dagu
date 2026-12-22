@@ -111,7 +111,11 @@ jobs:
         shell: bash
         run: |
           app_version="$(awk -F': ' '$1=="appVersion"{gsub(/"/,"",$2); print $2; exit}' charts/dagu/Chart.yaml)"
-          latest="$(git tag --list 'v*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sed -n 1p || true)"
+          # The chart defaults to the upstream image, even in a fork.
+          # Resolve stable tags from that image's source, not the fork's tags.
+          set -euo pipefail
+          tags="$(git ls-remote --tags --refs https://github.com/dagucloud/dagu.git 'refs/tags/v*')"
+          latest="$(printf '%s\n' "$tags" | awk '{print $2}' | sed -nE 's#^refs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -n 1)"
           if [[ -z "${latest}" ]]; then
             echo "::error::No Dagu release tag found"
             exit 1
@@ -178,6 +182,8 @@ jobs:
           grep -Fq 'name: dagu-worker-general' /tmp/dagu-distributed-render.yaml
           grep -Fq -- '- ReadWriteMany' /tmp/dagu-distributed-render.yaml
           test "$(grep -Fc 'serviceAccountName: dagu' /tmp/dagu-distributed-render.yaml)" -eq 4
+          # A worker is ready once it reaches a coordinator.
+          test "$(grep -Fc 'path: /ready' /tmp/dagu-distributed-render.yaml)" -eq 1
           # Workers report <pod>@<pid> unless a pool sets a stable workerId.
           if grep -Fq 'name: DAGU_WORKER_ID' /tmp/dagu-distributed-render.yaml; then
             echo "::error::Workers without workerId must not set DAGU_WORKER_ID"
@@ -197,6 +203,25 @@ jobs:
 
           grep -Fq 'value: "general-01"' /tmp/dagu-worker-id-render.yaml
           grep -Fq 'type: Recreate' /tmp/dagu-worker-id-render.yaml
+
+          # An image before 2.28.0, or a prerelease of it, may serve no
+          # /ready, so its workers keep the /health readiness probe.
+          for tag in 2.27.0 2.28.0-rc.1; do
+            helm template dagu ./charts/dagu \
+              --namespace dagu \
+              --kube-version 1.35.0 \
+              --set deploymentMode=distributed \
+              --set persistence.accessMode=ReadWriteMany \
+              --set persistence.storageClass=nfs-client \
+              --set-string image.tag="${tag}" \
+              --show-only templates/worker-deployment.yaml \
+              >/tmp/dagu-worker-old-image-render.yaml
+
+            if ! grep -A3 'readinessProbe:' /tmp/dagu-worker-old-image-render.yaml | grep -Fq 'path: /health'; then
+              echo "::error::A worker image tagged ${tag} must keep the /health readiness probe"
+              exit 1
+            fi
+          done
 
           # One ID names one worker, so a pool with more replicas is refused.
           if output="$(helm template dagu ./charts/dagu \
@@ -322,6 +347,47 @@ jobs:
             printf '%s\n' "${output}"
             exit 1
           fi
+
+          # worker.inviteSecret gives each worker pod the invite from the
+          # Secret, and only worker pods.
+          invite_values=(--set-string worker.inviteSecret=dagu-worker-invite)
+          helm template dagu ./charts/dagu "${distributed[@]}" "${invite_values[@]}" \
+            --show-only templates/worker-deployment.yaml >/tmp/dagu-invite-worker-render.yaml
+          grep -A4 -F 'name: DAGU_WORKER_INVITE' /tmp/dagu-invite-worker-render.yaml | grep -Fq 'name: "dagu-worker-invite"'
+          grep -A4 -F 'name: DAGU_WORKER_INVITE' /tmp/dagu-invite-worker-render.yaml | grep -Fq 'key: invite'
+          if grep -Fq 'DAGU_WORKER_INVITE' /tmp/dagu-peer-default-render.yaml; then
+            echo "::error::Without worker.inviteSecret, no pod may set DAGU_WORKER_INVITE"
+            exit 1
+          fi
+          for component in coordinator scheduler ui; do
+            if helm template dagu ./charts/dagu "${distributed[@]}" "${invite_values[@]}" \
+              --show-only "templates/${component}-deployment.yaml" | grep -Fq 'DAGU_WORKER_INVITE'; then
+              echo "::error::Only worker pods may take the invite"
+              exit 1
+            fi
+          done
+
+          # Dagu refuses an invite beside own certificates or forced h2c at
+          # start, so the render fails instead.
+          for entry in DAGU_PEER_CERT_FILE=/etc/peer-tls/tls.crt DAGU_PEER_INSECURE=true \
+            DAGU_PEER_INSECURE=1 DAGU_PEER_SKIP_TLS_VERIFY=TRUE; do
+            name="${entry%%=*}"
+            if output="$(helm template dagu ./charts/dagu "${distributed[@]}" "${invite_values[@]}" \
+              --set-string "extraEnv[0].name=${name}" --set-string "extraEnv[0].value=${entry#*=}" 2>&1)"; then
+              echo "::error::Expected worker.inviteSecret with ${name} to be refused"
+              exit 1
+            fi
+            if [[ "${output}" != *"extraEnv entry \"${name}\" must not"*"when worker.inviteSecret is set"* ]]; then
+              echo "::error::Invite rendering failed for an unexpected reason"
+              printf '%s\n' "${output}"
+              exit 1
+            fi
+          done
+          for name in DAGU_PEER_INSECURE DAGU_PEER_SKIP_TLS_VERIFY; do
+            helm template dagu ./charts/dagu "${distributed[@]}" "${invite_values[@]}" \
+              --set-string "extraEnv[0].name=${name}" \
+              --set-string 'extraEnv[0].value=false' >/dev/null
+          done
 
           # start-all runs no coordinator, so standalone mode mounts no CA.
           helm template dagu ./charts/dagu --namespace dagu "${ca_values[@]}" \
