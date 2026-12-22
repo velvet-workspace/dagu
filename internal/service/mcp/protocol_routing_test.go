@@ -138,9 +138,9 @@ func readProtocolRoutingResponse(t *testing.T, response *http.Response) map[stri
 	body, err := io.ReadAll(response.Body)
 	require.NoError(t, err)
 	if strings.HasPrefix(response.Header.Get("Content-Type"), "text/event-stream") {
-		for _, line := range strings.Split(string(body), "\n") {
-			if strings.HasPrefix(line, "data: ") {
-				body = []byte(strings.TrimSpace(strings.TrimPrefix(line, "data: ")))
+		for line := range strings.SplitSeq(string(body), "\n") {
+			if after, ok := strings.CutPrefix(line, "data: "); ok {
+				body = []byte(strings.TrimSpace(after))
 				break
 			}
 		}
