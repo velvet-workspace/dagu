@@ -215,21 +215,29 @@ func TestCancelDuringDiscovery(t *testing.T) {
 
 // A body that stalls after the headers is bounded by the step deadline.
 func TestDeadlineDuringStalledBody(t *testing.T) {
-	t.Parallel()
 	f := newFixture(t)
+	responseStarted := make(chan struct{})
 	f.rpc = func(w http.ResponseWriter, r *http.Request, _ string, _ obj) bool {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","result":{"task":`))
 		w.(http.Flusher).Flush()
+		close(responseStarted)
 		<-r.Context().Done()
 		return true
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	// Allow TLS discovery and RPC setup on loaded CI runners. The assertion
+	// below proves this timeout occurred after response headers, not in discovery.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 
 	out, err := run(ctx, t, f, opSend, sendWith(nil))
 
 	require.Error(t, err)
+	select {
+	case <-responseStarted:
+	default:
+		t.Fatal("deadline expired before the stalled RPC response started")
+	}
 	body := errBody(t, out)
 	assert.Equal(t, kindTimeout, body["kind"])
 	assert.Contains(t, body["message"], "Outcome unknown")
