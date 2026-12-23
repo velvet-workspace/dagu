@@ -1,0 +1,39 @@
+name: Public isolated runner canary
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-canary:
+    if: github.ref == 'refs/heads/main'
+    runs-on:
+      group: velvet-public-isolated
+      labels: vf-public-linux-x64-dagu
+    timeout-minutes: 10
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - name: Verify unprivileged runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_OS" = Linux
+          test "$RUNNER_ARCH" = X64
+          test "$(id -u)" -ne 0
+          if sudo -n true 2>/dev/null; then exit 1; fi
+          if findmnt -rn -o FSTYPE | grep -Eq '^(9p|virtiofs|cifs|nfs|fuse.sshfs)$'; then exit 1; fi
+      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Legacy JSON backend regression
+        env:
+          GOEXPERIMENT: nojsonv2
+        run: go test ./internal/ir/... ./internal/persis/...
+      - name: jq 386 regression
+        env:
+          GOARCH: '386'
+        run: go test ./internal/runtime/builtin/jq
