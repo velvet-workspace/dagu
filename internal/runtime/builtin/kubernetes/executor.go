@@ -72,6 +72,7 @@ type kubernetesExecutor struct {
 	mu       sync.Mutex
 	exitCode int
 	cancel   func()
+	killed   bool
 }
 
 func (e *kubernetesExecutor) SetStdout(out io.Writer) {
@@ -101,13 +102,14 @@ func (e *kubernetesExecutor) Run(ctx context.Context) error {
 	)
 
 	ctx, cancelFunc := context.WithCancel(ctx)
-	e.setCancel(cancelFunc)
 	defer cancelFunc()
+	if !e.startExecution(cancelFunc) {
+		return context.Canceled
+	}
 	defer e.clearCancel()
 
 	// Wrap stderr with a tail writer for error messages
-	env := runtime.GetEnv(ctx)
-	tw := executor.NewTailWriterWithEncoding(e.stderr, 0, env.LogEncodingCharset)
+	tw := runtime.NewOutputTail(ctx, e.stderr)
 	e.stderr = tw
 
 	// Initialize Kubernetes client
@@ -221,10 +223,14 @@ func (e *kubernetesExecutor) setExitCode(code int) {
 	e.mu.Unlock()
 }
 
-func (e *kubernetesExecutor) setCancel(cancel func()) {
+func (e *kubernetesExecutor) startExecution(cancel func()) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if e.killed {
+		return false
+	}
 	e.cancel = cancel
+	return true
 }
 
 func (e *kubernetesExecutor) clearCancel() {
@@ -248,6 +254,7 @@ func (e *kubernetesExecutor) getClient() jobClient {
 func (e *kubernetesExecutor) stopExecution() (func(), jobClient) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	e.killed = true
 	cancel := e.cancel
 	e.cancel = nil
 	return cancel, e.client

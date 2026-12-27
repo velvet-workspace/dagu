@@ -5,7 +5,6 @@ package dag
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"maps"
@@ -16,7 +15,6 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
-	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/executor/registry"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/runctx"
@@ -45,9 +43,9 @@ type dagExecutor struct {
 }
 
 // declaredChildOutputs returns the outputs a child run published explicitly,
-// through `outputs.write` or `stdout.outputs`. It returns nil when the child
-// published nothing that way, so a step whose child only sets flat `output:`
-// variables keeps reporting through the child run itself.
+// through `outputs.write`, `stdout.outputs`, or the root `outputs` of its DAG. It
+// returns nil when the child published nothing that way, so a step whose child
+// only sets flat `output:` variables keeps reporting through the child run itself.
 func declaredChildOutputs(result *ir.RunStatus) map[string]any {
 	if result == nil || len(result.OutputValues) == 0 {
 		return nil
@@ -86,7 +84,6 @@ func (e *dagExecutor) GetOutputs() map[string]any {
 var (
 	ErrWorkingDirNotExist      = fmt.Errorf("working directory does not exist")
 	ErrApprovalStepsWithWorker = fmt.Errorf("sub-DAG with approval steps cannot be dispatched to workers")
-	errChatStepsWithWorker     = fmt.Errorf("sub-DAG with chat steps cannot be dispatched to workers")
 	ErrHumanTaskStepsInSubDAG  = fmt.Errorf("human task steps are not allowed in sub-DAGs")
 )
 
@@ -96,27 +93,21 @@ func errTargetRunMissing(runID, stepName string) error {
 	return fmt.Errorf("target child DAG run %s is not present in step %s", runID, stepName)
 }
 
+// retriedChild returns the call on path that an attempt of the step stepName makes
+// again, if any. When a person retried a step of its child run while the root run
+// was running, only the first attempt is about that. One that a retry_policy
+// starts runs every failed child run again, like any other.
+func retriedChild(path dagrun.RetryPath, stepName string, params executor.RunParams) (dagrun.RetryHop, bool) {
+	hop, ok := path.Current()
+	return hop, ok && hop.Step == stepName && (!path.Live || !params.Retried)
+}
+
 func validateSubDAG(childDAG *ir.DAG, name string, workerSelector map[string]string) error {
 	if len(workerSelector) > 0 && childDAG.HasApprovalSteps() {
 		return fmt.Errorf("%w: %s", ErrApprovalStepsWithWorker, name)
 	}
-	if len(workerSelector) > 0 && childDAG.HasChatSteps() {
-		return fmt.Errorf("%w: %s", errChatStepsWithWorker, name)
-	}
 	if childDAG.HasHumanTaskSteps() {
 		return fmt.Errorf("%w: %s", ErrHumanTaskStepsInSubDAG, name)
-	}
-	return nil
-}
-
-// validateChatHost refuses a sub-DAG with chat steps that would run on a
-// worker: the one it is bound to, or the one that runs its parent.
-func validateChatHost(ctx context.Context, childDAG *ir.DAG, name string, runParams executor.RunParams) error {
-	if !childDAG.HasChatSteps() {
-		return nil
-	}
-	if runParams.TargetWorkerID != "" || dispatch.IsRemoteWorkerID(runctx.GetContext(ctx).WorkerID) {
-		return fmt.Errorf("%w: %s", errChatStepsWithWorker, name)
 	}
 	return nil
 }
@@ -162,14 +153,11 @@ func (e *dagExecutor) Run(ctx context.Context) error {
 		}
 	}()
 
-	runParams, err := resolveChildRunParams(ctx, e.child.DAG, e.runParams)
+	runParams, err := e.child.ResolvePlacement(ctx, e.runParams)
 	if err != nil {
 		return err
 	}
 	if err := validateSubDAG(e.child.DAG, e.child.DAG.Name, runParams.WorkerSelector); err != nil {
-		return err
-	}
-	if err := validateChatHost(ctx, e.child.DAG, e.child.DAG.Name, runParams); err != nil {
 		return err
 	}
 	e.runParams = runParams
@@ -178,10 +166,11 @@ func (e *dagExecutor) Run(ctx context.Context) error {
 	var result *ir.RunStatus
 	var execErr error
 	path := runctx.GetContext(ctx).RetryPath
-	if hop, ok := path.Current(); ok && hop.Step == e.step.Name {
+	if hop, ok := retriedChild(path, e.step.Name, e.runParams); ok {
 		if hop.RunID != e.runParams.RunID {
 			return errTargetRunMissing(hop.RunID, e.step.Name)
 		}
+		e.runParams.ContinuesRun = path.ContinuesRuns() && !e.runParams.Retried
 		switch path.NextLeaf() {
 		case dagrun.RetryLeafResume:
 			// Executing an existing child run continues it from its checkpoint.
@@ -202,7 +191,7 @@ func (e *dagExecutor) Run(ctx context.Context) error {
 
 	e.setOutputs(declaredChildOutputs(result))
 
-	jsonData, err := json.MarshalIndent(result, "", "  ")
+	jsonData, err := marshalOutput(result)
 	if err != nil {
 		return fmt.Errorf("failed to marshal outputs: %w", execErr)
 	}
@@ -220,17 +209,25 @@ func (e *dagExecutor) Run(ctx context.Context) error {
 }
 
 // unsettledFailure marks err as unsettled when one of the child runs has an
-// unsettled failure: running the step again would run that child again.
+// unsettled failure, or was rejected by a person: running the step again would run
+// that child again.
 func unsettledFailure(err error, results ...*ir.RunStatus) error {
 	if err == nil || executor.IsUnsettled(err) {
 		return err
 	}
 	for _, result := range results {
-		if result != nil && result.Unsettled {
+		if result != nil && (result.Unsettled || result.Status == ir.Rejected) {
 			return executor.Unsettled(err)
 		}
 	}
 	return err
+}
+
+// isIncomplete reports whether a retry left steps of the child run aborted,
+// although nothing failed or stopped it. The step is then aborted too: as a
+// failure, it would start an automatic retry of the step or of the root.
+func isIncomplete(result *ir.RunStatus) bool {
+	return result != nil && result.Incomplete
 }
 
 // ConnectionCause implements executor.ConnectionCauseProvider.
@@ -248,6 +245,9 @@ func (e *dagExecutor) DetermineNodeStatus() (ir.NodeStatus, error) {
 
 	// Check if the status is partial success or success
 	// For error cases, we return an error with the status
+	if isIncomplete(e.result) {
+		return ir.NodeAborted, nil
+	}
 	switch e.result.Status {
 	case ir.Succeeded:
 		return ir.NodeSucceeded, nil

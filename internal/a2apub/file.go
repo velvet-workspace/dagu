@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/yamlutil"
 	"github.com/goccy/go-yaml"
 	"github.com/goccy/go-yaml/parser"
 )
@@ -32,6 +33,7 @@ type fields struct {
 	Description    string   `yaml:"description"`
 	Tags           []string `yaml:"tags"`
 	TextParam      string   `yaml:"text_param"`
+	TextOutput     string   `yaml:"text_output"`
 	Retired        bool     `yaml:"retired"`
 	StreamProgress bool     `yaml:"stream_progress"`
 }
@@ -59,6 +61,7 @@ func idOf(name string) (string, bool) {
 // parse decodes one publishing file strictly: an unknown or duplicate key,
 // a wrong type, or a second document is an error.
 func parse(data []byte) (fields, error) {
+	data = yamlutil.TrimByteOrderMark(data)
 	var f fields
 	dec := yaml.NewDecoder(bytes.NewReader(data), yaml.Strict())
 	if err := dec.Decode(&f); err != nil && !errors.Is(err, io.EOF) {
@@ -85,7 +88,7 @@ func checkTypes(data []byte) error {
 	if err := yaml.Unmarshal(data, &raw); err != nil {
 		return err
 	}
-	for _, key := range []string{"dag", "name", "description", "text_param"} {
+	for _, key := range []string{"dag", "name", "description", "text_param", "text_output"} {
 		if v, ok := raw[key]; ok && v != nil {
 			if _, isString := v.(string); !isString {
 				return fmt.Errorf("%s must be a string", key)

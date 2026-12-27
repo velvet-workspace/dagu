@@ -24,8 +24,8 @@ import (
 func init() {
 	define(CLI{
 		Name:       "claude",
-		Harness:    Invocation{Binary: "claude", Prompt: Prompt{Mode: ir.HarnessPromptModeFlag, Flag: "-p"}},
-		SkillAgent: &SkillAgent{ID: "claude-code", Root: ".claude"},
+		Harness:    claudeHarness,
+		SkillAgent: &SkillAgent{ID: "claude-code", Root: ".claude", DirOption: "--add-dir"},
 		Model: &ModelAdapter{
 			Protocols: []connection.Protocol{connection.ProtocolAnthropicMessages},
 			Aliases:   []string{"fable", "haiku", "opus", "sonnet"},
@@ -34,6 +34,12 @@ func init() {
 			Environ:   claudeEnvironment,
 		},
 		Telemetry: &Telemetry{Environ: claudeTelemetryEnviron, Usage: claudeRequestUsage},
+		Live: &Live{
+			Args:       claudeStreamArgs,
+			Format:     Refusal{"outputformat"},
+			Activities: claudeActivities,
+			Text:       claudeText,
+		},
 		MCP: &MCP{
 			Prefix:      mcpToolPrefix,
 			MaxToolName: 64,
@@ -44,6 +50,8 @@ func init() {
 			},
 		},
 		Agent: &Driver{
+			// The managed settings, MCP servers and memory of the system.
+			SystemDir:     "/etc/claude-code",
 			Build:         claudeCommand,
 			Read:          parseClaudeStream,
 			Watch:         claudeWatch,
@@ -57,10 +65,12 @@ func init() {
 			ToolCalls:     streamCalls,
 		},
 		Conversation: &Conversation{
-			NewID: derivedConversationID,
-			Place: claudeConversationPlace,
-			Files: claudeConversationFiles,
-			Args:  claudeTurnArgs,
+			NewID:       derivedConversationID,
+			Place:       claudeConversationPlace,
+			RealWorkDir: true,
+			Files:       claudeConversationFiles,
+			Discard:     claudeSessionState,
+			Args:        claudeTurnArgs,
 			// --resume-session-at rewinds the session, --from-pr and
 			// --teleport resume another one, and --cloud,
 			// --environment, and --bg run one away from the files of the
@@ -69,11 +79,116 @@ func init() {
 				"resume", "resumesessionat", "continue", "sessionid", "forksession", "nosessionpersistence", "worktree",
 				"frompr", "teleport", "cloud", "environment", "bg", "background",
 			},
+			Env: claudeSessionEnv,
+		},
+		Sandbox: &Sandbox{
+			// Claude Code takes the option as root only beside IS_SANDBOX=1,
+			// which each command of a sandbox has. --restricted refuses
+			// it, and --settings can set the permission mode, which it
+			// would replace.
+			Unattended: map[string]any{"dangerously-skip-permissions": true},
+			Permission: Refusal{
+				"dangerouslyskippermissions", "allowdangerouslyskippermissions", "permissionmode", "allowedtools",
+				"restricted", "permissionprompts", "permissionprompttool", "settings",
+			},
+			Release:     &claudeRelease,
+			NotSignedIn: "Not logged in · Please run /login",
+			KeyEnv:      "ANTHROPIC_API_KEY",
+			// Each wins over a sign-in in the order of credentials of
+			// Claude Code: a token, a profile, workload identity
+			// federation, or another provider.
+			CredentialEnv: []string{
+				"ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_PROFILE", "ANTHROPIC_FEDERATION_RULE_ID",
+				"CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY",
+				"CLAUDE_CODE_USE_MANTLE", "CLAUDE_CODE_USE_ANTHROPIC_AWS", "CLAUDE_CODE_USE_ANTHROPIC_GOOGLE_CLOUD",
+			},
+			// Claude Code 2.1.144 and later find the credential store in
+			// the folder of this variable, and the rest in
+			// CLAUDE_CONFIG_DIR. An earlier one ignores it.
+			SignIn: &SignIn{
+				Files: []string{".credentials.json"},
+				Env:   "CLAUDE_SECURESTORAGE_CONFIG_DIR",
+				Args:  []string{"auth", "login"},
+			},
 		},
 	})
 }
 
+// claudeRelease is the native Linux build of Claude Code that Anthropic
+// publishes, with the digests of its manifest.
+var claudeRelease = Release{
+	Version: claudeVersion,
+	Builds: []Build{
+		{Arch: "amd64", Libc: LibcGNU, URL: claudeBuildURL + "linux-x64/claude", SHA256: "6c8bbf41f69362e84ab62bfc261cd6d191de8c8c004fe4c4a93774e4c08df399"},
+		{Arch: "amd64", Libc: LibcMusl, URL: claudeBuildURL + "linux-x64-musl/claude", SHA256: "c9d8ec0b92b337fa34e2ee6a4baebb2f4bef29b0f9ba414ae0257765842a4482"},
+		{Arch: "arm64", Libc: LibcGNU, URL: claudeBuildURL + "linux-arm64/claude", SHA256: "c0a351036fc325af165946ea617f801764388bfa24adf211f778fcbcefb5b75c"},
+		{Arch: "arm64", Libc: LibcMusl, URL: claudeBuildURL + "linux-arm64-musl/claude", SHA256: "1a7a3e4d4031ab7509dc022bb997682e517eb7ec98ea66e5bfc78ef7c63f8e49"},
+	},
+}
+
 const (
+	// claudeVersion is the version of claudeRelease.
+	claudeVersion = "2.1.353"
+	// claudeBuildURL is the address of the folder of the builds of
+	// claudeRelease, by platform.
+	claudeBuildURL = "https://downloads.claude.ai/claude-code-releases/" + claudeVersion + "/"
+)
+
+// claudeHarness is how harness.run runs claude. The prompt goes on stdin,
+// where claude -p reads it to its end, so a prompt is never read as an
+// option or a subcommand.
+var claudeHarness = Invocation{
+	Binary:   "claude",
+	Prompt:   claudeStdinPrompt,
+	promptOf: claudePrompt,
+}
+
+// claudeStdinPrompt is the prompt of claude on stdin, after -p.
+var claudeStdinPrompt = Prompt{Mode: ir.HarnessPromptModeStdin, Flag: "-p"}
+
+// claudePrompt is where claude, which inv runs, takes the prompt of
+// attempt a. With --input-format other than text among the flags of the
+// attempt, claude reads stdin as stream-json messages and ignores the
+// prompt, so the prompt follows -p and the script of the step is the stdin,
+// as the messages.
+func claudePrompt(inv Invocation, a Attempt) Prompt {
+	option := claudeInputOption(inv.Flags(a.Options))
+	if option == "" {
+		return claudeStdinPrompt
+	}
+	return Prompt{Mode: ir.HarnessPromptModeFlag, Flag: "-p", NotText: option}
+}
+
+// claudeInputOption returns the option among flags, the arguments of the
+// options of an attempt, whose last value sets --input-format to other than
+// text, or "".
+func claudeInputOption(flags []string) string {
+	var option, format string
+	for i, arg := range flags {
+		name, ok := argOption(arg)
+		if !ok || isShortOption(name) || optionKey(name) != claudeInputFormatOption {
+			continue
+		}
+		option, format = name, ""
+		if _, value, joined := strings.Cut(arg, "="); joined {
+			format = value
+		} else if i+1 < len(flags) {
+			format = flags[i+1]
+		}
+	}
+	if option == "" || format == claudeTextInput {
+		return ""
+	}
+	return option
+}
+
+const (
+	// claudeInputFormatOption is the option that sets the format of the
+	// stdin of claude -p, as optionKey names it.
+	claudeInputFormatOption = "inputformat"
+	// claudeTextInput is the input format in which claude reads its stdin
+	// as the text of the prompt.
+	claudeTextInput = "text"
 	// claudeConfigDirEnv names the config directory of Claude Code, which
 	// holds its settings, its login, and its state.
 	claudeConfigDirEnv = "CLAUDE_CONFIG_DIR"
@@ -179,11 +294,11 @@ func claudeRequestUsage(event TelemetryEvent) (ir.ModelUsage, bool) {
 	if event.Name != "api_request" {
 		return ir.ModelUsage{}, false
 	}
-	read, written := event.Int("cache_read_tokens"), event.Int("cache_creation_tokens")
+	read, written := event.Tokens("cache_read_tokens"), event.Tokens("cache_creation_tokens")
 	return ir.ModelUsage{
 		Model: event.Attrs["model"], Calls: 1,
-		InputTokens: event.Int("input_tokens") + read + written, CachedInputTokens: read, CacheWriteTokens: written,
-		OutputTokens: event.Int("output_tokens"),
+		InputTokens: event.Tokens("input_tokens") + read + written, CachedInputTokens: read, CacheWriteTokens: written,
+		OutputTokens: event.Tokens("output_tokens"),
 	}, true
 }
 
@@ -258,11 +373,12 @@ const claudeSkillsDir = "skills"
 // absent when its key is absent, and no key of the step becomes a free
 // flag. The CLI gets only the built-in tools of the step, and loads only the
 // settings of the empty config directory of its attempt (Spec 093, "CLIs"),
-// or of the agent directory when a skill is mounted. It needs no stdin. An
-// attempt of a conversation keeps its session, with the arguments of its
-// turn in place of --no-session-persistence.
+// or of the agent directory when a skill is mounted. The prompt is the whole
+// stdin, so a prompt is never read as an option or a subcommand. An attempt
+// of a conversation keeps its session, with the arguments of its turn in
+// place of --no-session-persistence.
 func claudeCommand(in Input) (Command, error) {
-	args := []string{"-p", in.Prompt, "--output-format", "stream-json", "--verbose"}
+	args := slices.Concat(in.Args, []string{"-p"}, claudeStreamArgs)
 	if in.Turn != nil {
 		args = append(args, claudeTurnArgs(*in.Turn)...)
 	} else {
@@ -286,7 +402,7 @@ func claudeCommand(in Input) (Command, error) {
 	if in.SchemaJSON != "" {
 		args = append(args, "--json-schema", in.SchemaJSON)
 	}
-	command := Command{Args: append(args, "--"+claudeSettingSourcesFlag, "user")}
+	command := Command{Args: append(args, "--"+claudeSettingSourcesFlag, "user"), Stdin: []byte(in.Prompt)}
 	if in.AgentDir != "" {
 		command.Env = []string{claudeConfigDirEnv + "=" + in.AgentDir}
 	}
@@ -357,6 +473,37 @@ const (
 	claudeMaxProjectFolder = 200
 )
 
+// claudeSessionEnv are the variables of Claude Code 2.1.353 that, by their
+// names, resume another session, its transcript, or its interrupted turn,
+// fork each message into a new session, keep the task list in a shared
+// list, run the session remotely, or move it to another working directory.
+// The list is best-effort: Claude Code does not document them.
+var claudeSessionEnv = []string{
+	"CLAUDE_CODE_RESUME_FROM_SESSION", "CLAUDE_CODE_RESUME_TRANSCRIPT_PATH", "CLAUDE_CODE_RESUME_INTERRUPTED_TURN",
+	"CLAUDE_CODE_FORK_EACH_MESSAGE", "CLAUDE_CODE_TASK_LIST_ID",
+	"CLAUDE_CODE_REMOTE", "CLAUDE_CODE_REMOTE_SESSION_ID", "CLAUDE_CODE_TELEPORT_MOVE",
+	"CLAUDE_CODE_HOST_WORKTREE", "CLAUDE_CODE_LAZY_WORKTREE",
+}
+
+// claudeSessionStateDirs are the folders of the config directory in which
+// Claude Code keeps state of a session outside its transcript, each in a
+// folder named by the session ID: the environment that hooks give the
+// session, the copies of files from before the agent edited them, and the
+// task list. A resumed session needs none of them: the transcript holds
+// every message, and the copies serve only an interactive rewind. They hold
+// content of the working directory, so no turn keeps them.
+var claudeSessionStateDirs = []string{"session-env", "file-history", "tasks"}
+
+// claudeSessionState returns the folders of the state of session id that
+// no turn keeps.
+func claudeSessionState(id string) []string {
+	dirs := make([]string, len(claudeSessionStateDirs))
+	for i, dir := range claudeSessionStateDirs {
+		dirs[i] = dir + "/" + id
+	}
+	return dirs
+}
+
 // claudeTurnArgs returns the arguments of turn: --session-id for the turn
 // that starts the conversation, and --resume for one that continues it.
 func claudeTurnArgs(turn Turn) []string {
@@ -369,26 +516,17 @@ func claudeTurnArgs(turn Turn) []string {
 // claudeConversationPlace places the sessions in the config directory that
 // env gives claude, CLAUDE_CONFIG_DIR or .claude in the home directory,
 // under projects/ in the folder that CLAUDE_CODE_PROJECT_DIR_NAME of env
-// names, or else in the folder of workDir. The CLI runs in workDir with
-// every symbolic link resolved, the form after which claude names the
-// folder, so the name does not depend on how claude resolves a path.
+// names, or else in the folder of workDir.
 func claudeConversationPlace(env []string, workDir string) (Placement, error) {
 	config, err := configDir(env, claudeConfigDirEnv, claudeHomeConfigDir)
 	if err != nil {
 		return Placement{}, fmt.Errorf("find the config directory of claude: %w", err)
 	}
-	dir, err := filepath.Abs(workDir)
-	if err != nil {
-		return Placement{}, err
-	}
-	if dir, err = filepath.EvalSymlinks(dir); err != nil {
-		return Placement{}, fmt.Errorf("resolve the working directory of claude: %w", err)
-	}
 	folder := envValue(env, claudeProjectDirNameEnv)
 	if !claudeProjectDirName(folder) {
-		folder = claudeProjectFolder(dir)
+		folder = claudeProjectFolder(workDir)
 	}
-	return Placement{Dir: filepath.Join(config, claudeProjectsDir, folder), WorkDir: dir}, nil
+	return Placement{Dir: filepath.Join(config, claudeProjectsDir, folder), StateDir: config}, nil
 }
 
 // claudeProjectDirName reports whether claude takes name, the value of

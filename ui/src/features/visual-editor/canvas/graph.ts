@@ -15,6 +15,7 @@ import type {
   ValidationIssue,
 } from '../contracts';
 import { NodeStatus } from '@/api/v1/schema';
+import { isUnstartedNodeStatus } from '@/lib/status-utils';
 import { previousOfExecuted } from '../run/upstreamSteps';
 import { readAgentHeader } from './agentHeader';
 import { readAiFacts } from './aiFacts';
@@ -441,7 +442,7 @@ function routeEdges(
 }
 
 /**
- * Project the document model to the graph that the canvas draws. Nodes follow
+ * Namespace the document model to the graph that the canvas draws. Nodes follow
  * the YAML order: main steps first, then handlers.
  */
 /** The step that stands for the agent in the runs of an agent DAG. */
@@ -520,7 +521,7 @@ function markReuseOutlines(
       (node) =>
         !node.run?.reused &&
         node.run?.status !== NodeStatus.Skipped &&
-        node.run?.status !== NodeStatus.NotStarted
+        !isUnstartedNodeStatus(node.run?.status)
     )
     .map((node) => node.key);
   if (

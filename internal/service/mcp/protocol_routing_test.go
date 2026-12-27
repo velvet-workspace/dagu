@@ -37,8 +37,6 @@ func TestHTTPHandlerModernDiscoveryAndToolsListAreStateless(t *testing.T) {
 	tools := postProtocolRoutingRequest(t, server.URL, version, "", "tools/list", nil)
 	require.Equal(t, http.StatusOK, tools.StatusCode)
 	require.Empty(t, tools.Header.Get("Mcp-Session-Id"))
-	// The current MCP SDK does not echo the session header on every response;
-	// successful tools/list with the original session ID proves continuity.
 	toolsResult := readProtocolRoutingResponse(t, tools)
 	require.Equal(t, "2.0", toolsResult["jsonrpc"])
 	require.Equal(t, "tools/list", toolsResult["id"])
@@ -46,16 +44,7 @@ func TestHTTPHandlerModernDiscoveryAndToolsListAreStateless(t *testing.T) {
 	require.True(t, ok)
 	listedTools, ok := toolsPayload["tools"].([]any)
 	require.True(t, ok)
-	require.Len(t, listedTools, 3)
-	names := make([]string, 0, len(listedTools))
-	for _, tool := range listedTools {
-		toolObject, ok := tool.(map[string]any)
-		require.True(t, ok)
-		name, ok := toolObject["name"].(string)
-		require.True(t, ok)
-		names = append(names, name)
-	}
-	require.ElementsMatch(t, []string{"dagu_read", "dagu_execute", "dagu_change"}, names)
+	requireRoutingTools(t, listedTools)
 }
 
 func TestHTTPHandlerPreservesLegacyStatefulSession(t *testing.T) {
@@ -88,7 +77,21 @@ func TestHTTPHandlerPreservesLegacyStatefulSession(t *testing.T) {
 	require.True(t, ok)
 	listedTools, ok := payload["tools"].([]any)
 	require.True(t, ok)
-	require.Len(t, listedTools, 3)
+	requireRoutingTools(t, listedTools)
+}
+
+func requireRoutingTools(t *testing.T, listedTools []any) {
+	t.Helper()
+	require.Len(t, listedTools, 4)
+	names := make([]string, 0, len(listedTools))
+	for _, tool := range listedTools {
+		toolObject, ok := tool.(map[string]any)
+		require.True(t, ok)
+		name, ok := toolObject["name"].(string)
+		require.True(t, ok)
+		names = append(names, name)
+	}
+	require.ElementsMatch(t, []string{"dagu_read", "dagu_execute", "dagu_change", "dagu_sync"}, names)
 }
 
 type protocolRoutingResponse struct {

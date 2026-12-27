@@ -10,8 +10,8 @@ import {
 import { Button } from '@/components/ui/button';
 import { useIsAdmin } from '@/contexts/AuthContext';
 import { useConfig } from '@/contexts/ConfigContext';
-import { useProjects } from '@/contexts/ProjectContext';
-import { PROJECT_PARAM, projectLink } from '@/lib/project';
+import { useNamespaces } from '@/contexts/NamespaceContext';
+import { linkedNamespace, namespaceLink } from '@/lib/namespace';
 import { cn } from '@/lib/utils';
 import { useI18n } from '@/i18n/I18nProvider';
 import { translate, type TranslationKey } from '@/i18n/messages';
@@ -40,6 +40,7 @@ const STATIC_ROUTE_LABELS: Record<string, TranslationKey> = {
   '/dags': 'navigation.workflows',
   '/library': 'navigation.library',
   '/skills': 'navigation.skills',
+  '/sandboxes': 'navigation.sandboxes',
   '/search': 'navigation.search',
   '/base-config': 'navigation.baseConfig',
   '/calendars': 'navigation.calendars',
@@ -50,8 +51,9 @@ const STATIC_ROUTE_LABELS: Record<string, TranslationKey> = {
   '/dag-runs': 'navigation.executions',
   '/artifacts': 'navigation.artifacts',
   '/system-status': 'navigation.systemStatus',
+  '/screens': 'navigation.screens',
   '/users': 'navigation.users',
-  '/projects': 'navigation.projects',
+  '/namespaces': 'navigation.namespaces',
   '/administration': 'navigation.administration',
   '/remote-nodes': 'navigation.remoteNodes',
   '/api-keys': 'navigation.apiKeys',
@@ -91,6 +93,12 @@ function decodePathSegment(segment: string): string {
   }
 }
 
+// The query that keeps the remote node that a page's link names, or none.
+function remoteNodeQuery(search: string): string {
+  const remoteNode = new URLSearchParams(search).get('remoteNode');
+  return remoteNode ? `?remoteNode=${encodeURIComponent(remoteNode)}` : '';
+}
+
 function humanizePathSegment(segment: string): string {
   return decodePathSegment(segment)
     .replace(/[-_]+/g, ' ')
@@ -112,7 +120,7 @@ export function getBreadcrumbItems(
   t: Translate = (key) => translate('en', key),
   search = '',
   connectionsEnabled = false,
-  projectsEnabled = false,
+  namespacesEnabled = false,
   isAdmin = true
 ): BreadcrumbItemData[] {
   const normalized = pathname.replace(/\/+$/, '') || '/';
@@ -149,10 +157,7 @@ export function getBreadcrumbItems(
 
   if (segments[0] === 'calendars') {
     // A calendar page on another node keeps that node in its crumbs.
-    const remoteNode = new URLSearchParams(search).get('remoteNode');
-    const query = remoteNode
-      ? `?remoteNode=${encodeURIComponent(remoteNode)}`
-      : '';
+    const query = remoteNodeQuery(search);
     items.push({ label: t('navigation.calendars'), to: `/calendars${query}` });
     if (segments[1]) {
       items.push({
@@ -169,19 +174,19 @@ export function getBreadcrumbItems(
     return items;
   }
 
-  // While projects are off, their pages do not exist.
+  // While namespaces are off, their pages do not exist.
   if (
-    (segments[0] === 'projects' || segments[0] === 'library') &&
-    !projectsEnabled
+    (segments[0] === 'namespaces' || segments[0] === 'library') &&
+    !namespacesEnabled
   ) {
     items.push({ label: t('navigation.pageNotFound'), to: normalized });
     return items;
   }
 
-  if (normalized === '/projects/migration-report') {
+  if (normalized === '/namespaces/migration-report') {
     items.push(
       { label: t('navigation.administration'), to: '/administration' },
-      { label: t('navigation.projects'), to: '/projects' },
+      { label: t('navigation.namespaces'), to: '/namespaces' },
       { label: t('navigation.migrationReport'), to: normalized }
     );
     return items;
@@ -199,16 +204,32 @@ export function getBreadcrumbItems(
   }
 
   if (segments[0] === 'skills') {
-    // A skill's name is unique only in its project.
-    const project = new URLSearchParams(search).get(PROJECT_PARAM) ?? '';
+    // A skill's name is unique only in its namespace.
+    const namespace = linkedNamespace(new URLSearchParams(search)) ?? '';
     items.push({
       label: t('navigation.skills'),
-      to: projectLink('/skills', project),
+      to: namespaceLink('/skills', namespace),
     });
     if (segments[1]) {
       items.push({
         label: decodePathSegment(segments[1]),
-        to: projectLink(`/skills/${segments[1]}`, project),
+        to: namespaceLink(`/skills/${segments[1]}`, namespace),
+      });
+    }
+    return items;
+  }
+
+  if (segments[0] === 'sandboxes') {
+    // The list holds the sandboxes of every namespace of a node. The query
+    // of a sandbox's page names its node and namespace.
+    items.push({
+      label: t('navigation.sandboxes'),
+      to: `/sandboxes${remoteNodeQuery(search)}`,
+    });
+    if (segments[1]) {
+      items.push({
+        label: decodePathSegment(segments[1]),
+        to: `/sandboxes/${segments[1]}${search}`,
       });
     }
     return items;
@@ -280,7 +301,7 @@ export function getBreadcrumbItems(
   if (
     [
       'users',
-      'projects',
+      'namespaces',
       'administration',
       'remote-nodes',
       'api-keys',
@@ -310,7 +331,9 @@ export function getBreadcrumbItems(
   }
 
   if (
-    ['system-status', 'event-logs', 'audit-logs'].includes(segments[0] ?? '')
+    ['system-status', 'screens', 'event-logs', 'audit-logs'].includes(
+      segments[0] ?? ''
+    )
   ) {
     items.push({ label: t('navigation.monitor'), to: '/system-status' });
     items.push({
@@ -423,14 +446,14 @@ export function ContentNavigation({
   const { t } = useI18n();
   const { search } = useLocation();
   const connectionsEnabled = useConfig().connectionsEnabled === true;
-  const { enabled: projectsEnabled } = useProjects();
+  const { enabled: namespacesEnabled } = useNamespaces();
   const isAdmin = useIsAdmin();
   const items = getBreadcrumbItems(
     pathname,
     t,
     search,
     connectionsEnabled,
-    projectsEnabled,
+    namespacesEnabled,
     isAdmin
   );
 

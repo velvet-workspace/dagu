@@ -403,7 +403,7 @@ func TestCalendarWriteLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "holidays: [2027-01-11]\n", pullExternalFileContent(t, env.remoteRepo, "calendars/ops.yaml"))
 
-	require.NoError(t, env.svc.Move(env.ctx, "calendars/ops", "calendars/ops-v2", "rename calendar", false))
+	require.NoError(t, moveError(env.svc.Move(env.ctx, "calendars/ops", "calendars/ops-v2", "rename calendar", false)))
 	assertPullExternalHeadFileMissing(t, env.remoteRepo, "calendars/ops.yaml")
 	assert.Equal(t, "holidays: [2027-01-11]\n", readPullExternalTestFile(t, filepath.Join(env.calendarsDir, "ops-v2.yaml")))
 
@@ -948,7 +948,7 @@ func TestRejectedPushPreservesDestructiveTargets(t *testing.T) {
 				{path: "scripts/run.sh", content: "echo run\n"},
 			},
 			run: func(t *testing.T, env *pullExternalPushTest) {
-				err := env.svc.Move(env.ctx, "scripts/run.sh", "scripts/job.sh", "move script", false)
+				_, err := env.svc.Move(env.ctx, "scripts/run.sh", "scripts/job.sh", "move script", false)
 				require.Error(t, err)
 				assert.Equal(t, "echo run\n", pullExternalFileContent(t, env.remoteRepo, "scripts/run.sh"))
 				assertPullExternalHeadFileMissing(t, env.remoteRepo, "scripts/job.sh")
@@ -1226,7 +1226,7 @@ func TestSupportingFileNamedBaseOperations(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "edited\n", pullExternalFileContent(t, env.remoteRepo, "base"))
 
-	require.NoError(t, env.svc.Move(env.ctx, "base", "renamed", "move base", false))
+	require.NoError(t, moveError(env.svc.Move(env.ctx, "base", "renamed", "move base", false)))
 	assertPullExternalHeadFileMissing(t, env.remoteRepo, "base")
 	assert.Equal(t, "edited\n", pullExternalFileContent(t, env.remoteRepo, "renamed"))
 	assert.NoFileExists(t, localPath)
@@ -1356,7 +1356,7 @@ func TestSupportingFileWriteLifecycle(t *testing.T) {
 	linkPath := filepath.Join(dagsDir, "scripts", "leak.sh")
 	require.NoError(t, os.Symlink(secretPath, linkPath))
 
-	err = svc.Move(ctx, "scripts/missing.sh", "scripts/leak.sh", "reject symlink", false)
+	_, err = svc.Move(ctx, "scripts/missing.sh", "scripts/leak.sh", "reject symlink", false)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "symlink")
 	assert.Equal(t, "echo missing\n", pullExternalFileContent(t, remoteRepo, "scripts/missing.sh"))
@@ -1383,13 +1383,13 @@ func TestSupportingFileWriteLifecycle(t *testing.T) {
 	require.NoError(t, os.WriteFile(existingPath, []byte("keep local\n"), 0600))
 	_, err = svc.GetStatus(ctx)
 	require.NoError(t, err)
-	err = svc.Move(ctx, "scripts/run.sh", "scripts/existing.sh", "reject existing destination", false)
+	_, err = svc.Move(ctx, "scripts/run.sh", "scripts/existing.sh", "reject existing destination", false)
 	require.Error(t, err)
 	assert.Equal(t, "keep local\n", readPullExternalTestFile(t, existingPath))
 	assert.Equal(t, "echo published\n", readPullExternalTestFile(t, localPath))
 	assertPullExternalHeadFileMissing(t, remoteRepo, "scripts/existing.sh")
 
-	require.NoError(t, svc.Move(ctx, "scripts/run.sh", "scripts/job.sh", "move script", false))
+	require.NoError(t, moveError(svc.Move(ctx, "scripts/run.sh", "scripts/job.sh", "move script", false)))
 	assertPullExternalHeadFileMissing(t, remoteRepo, "scripts/run.sh")
 	file = pullExternalHeadFile(t, remoteRepo, "scripts/job.sh")
 	assert.Equal(t, filemode.Executable, file.Mode)
@@ -1433,13 +1433,13 @@ func TestSupportingFileExecutableModePreserved(t *testing.T) {
 	assert.Equal(t, filemode.Executable, pullExternalHeadFile(t, env.remoteRepo, "scripts/single.sh").Mode)
 	assert.Equal(t, filemode.Executable, pullExternalHeadFile(t, env.remoteRepo, "scripts/batch.sh").Mode)
 
-	require.NoError(t, env.svc.Move(
+	require.NoError(t, moveError(env.svc.Move(
 		env.ctx,
 		"scripts/single.sh",
 		"scripts/moved.sh",
 		"move executable",
 		false,
-	))
+	)))
 	assertPullExternalHeadFileMissing(t, env.remoteRepo, "scripts/single.sh")
 	assert.Equal(t, filemode.Executable, pullExternalHeadFile(t, env.remoteRepo, "scripts/moved.sh").Mode)
 }
@@ -1587,8 +1587,12 @@ func TestPullSyncsWikiPageAttachments(t *testing.T) {
 	require.True(t, result.Success)
 
 	// Local modification surfaces as modified, and the diff withholds the
-	// binary content while reporting sizes.
+	// binary content while reporting sizes. An edit older than the stat
+	// cache's racy window lets the status record the file's stat, and the
+	// diff then reads no byte of it, which it could not.
 	require.NoError(t, os.WriteFile(localAsset, []byte("changed-bytes"), 0600))
+	edited := time.Now().Add(-time.Minute)
+	require.NoError(t, os.Chtimes(localAsset, edited, edited))
 	status, err = svc.GetStatus(ctx)
 	require.NoError(t, err)
 	assert.Equal(t, gitsync.StatusModified, status.Items[assetID].Status)
@@ -1601,6 +1605,7 @@ func TestPullSyncsWikiPageAttachments(t *testing.T) {
 
 	diff, err := svc.GetSyncItemDiff(ctx, assetID)
 	require.NoError(t, err)
+	assert.Equal(t, gitsync.ComputeContentHash([]byte("changed-bytes")), diff.Revision)
 	assert.True(t, diff.Binary)
 	assert.Empty(t, diff.LocalContent)
 	assert.Empty(t, diff.RemoteContent)
@@ -1725,6 +1730,83 @@ func assertPullExternalCloneAt(t *testing.T, dataDir string, want plumbing.Hash)
 	assert.True(t, status.IsClean(), status.String())
 }
 
+func TestPullReturnsErrorWhenStateCannotBeRead(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	remotePath := filepath.Join(root, "remote")
+	remoteRepo := initPullExternalTestRepo(t, remotePath)
+	commitPullExternalTestFile(t, remoteRepo, remotePath, "initial.yaml", "steps: []\n", "initial")
+
+	dataDir := filepath.Join(root, "data")
+	clonePullExternalTestRepo(ctx, t, dataDir, remotePath)
+	require.NoError(t, os.WriteFile(filepath.Join(dataDir, "gitsync", "state.json"), []byte("{"), 0600))
+
+	dagsDir := filepath.Join(root, "dags")
+	svc := gitsync.NewService(&gitsync.Config{
+		Enabled:    true,
+		Repository: remotePath,
+		Branch:     "main",
+	}, dagsDir, filepath.Join(dagsDir, "docs"), "", dataDir)
+
+	result, err := svc.Pull(ctx)
+
+	require.Error(t, err)
+	require.NotNil(t, result)
+	assert.False(t, result.Success)
+	assert.Contains(t, err.Error(), "failed to parse state file")
+}
+
+func TestStatusKeepsPullErrorWhenStateCouldNotBeRead(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	root := t.TempDir()
+	remotePath := filepath.Join(root, "remote")
+	remoteRepo := initPullExternalTestRepo(t, remotePath)
+	commitPullExternalTestFile(t, remoteRepo, remotePath, "initial.yaml", "steps: []\n", "initial")
+
+	dataDir := filepath.Join(root, "data")
+	clonePullExternalTestRepo(ctx, t, dataDir, remotePath)
+	statePath := filepath.Join(dataDir, "gitsync", "state.json")
+
+	dagsDir := filepath.Join(root, "dags")
+	cfg := &gitsync.Config{Enabled: true, Repository: remotePath, Branch: "main"}
+	svc := gitsync.NewService(cfg, dagsDir, filepath.Join(dagsDir, "docs"), "", dataDir)
+
+	_, err := svc.Pull(ctx)
+	require.NoError(t, err)
+	before, err := svc.GetStatus(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "success", before.LastSyncStatus)
+	good, err := os.ReadFile(statePath)
+	require.NoError(t, err)
+
+	// A fresh service has no cached state, so the broken file is read.
+	svc = gitsync.NewService(cfg, dagsDir, filepath.Join(dagsDir, "docs"), "", dataDir)
+	require.NoError(t, os.WriteFile(statePath, []byte("{"), 0600))
+	_, err = svc.Pull(ctx)
+	require.Error(t, err)
+
+	// Once the file is readable again, the status still reports the failure.
+	require.NoError(t, os.WriteFile(statePath, good, 0600))
+	status, err := svc.GetStatus(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, gitsync.SummaryError, status.Summary)
+	assert.Equal(t, "error", status.LastSyncStatus)
+	require.NotNil(t, status.LastError)
+	assert.Contains(t, *status.LastError, "failed to parse state file")
+
+	// A successful pull clears it.
+	_, err = svc.Pull(ctx)
+	require.NoError(t, err)
+	status, err = svc.GetStatus(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "success", status.LastSyncStatus)
+	assert.Nil(t, status.LastError)
+}
+
 func initPullExternalTestRepo(t *testing.T, repoPath string) *git.Repository {
 	t.Helper()
 
@@ -1749,6 +1831,11 @@ func clonePullExternalTestRepo(ctx context.Context, t *testing.T, dataDir, remot
 		Depth:         1,
 	})
 	require.NoError(t, err)
+}
+
+// moveError returns the error of a move whose result does not matter.
+func moveError(_ *gitsync.SyncResult, err error) error {
+	return err
 }
 
 func commitPullExternalTestFile(t *testing.T, repo *git.Repository, repoPath, filePath, content, message string) plumbing.Hash {
@@ -2005,16 +2092,16 @@ func TestWritesWaitForPathPull(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "new", status.PendingPath)
 	_, err = svc.Publish(env.ctx, "kept", "", false)
-	require.ErrorIs(t, err, gitsync.ErrPathPullPending)
+	require.ErrorIs(t, err, gitsync.ErrPullPending)
 	assert.EqualError(t, err, `the sync path changed to "new" and no pull of it has finished; pull, then retry`)
-	require.ErrorIs(t, svc.Delete(env.ctx, "kept", "", false), gitsync.ErrPathPullPending)
-	require.ErrorIs(t, svc.Move(env.ctx, "kept", "moved", "", false), gitsync.ErrPathPullPending)
+	require.ErrorIs(t, svc.Delete(env.ctx, "kept", "", false), gitsync.ErrPullPending)
+	require.ErrorIs(t, moveError(svc.Move(env.ctx, "kept", "moved", "", false)), gitsync.ErrPullPending)
 	// The item still lies under "old", so "new" cannot be handed over.
 	_, err = svc.Release(env.ctx, []string{"new"}, func() error {
 		t.Error("commit ran while the path waits for a pull")
 		return nil
 	})
-	require.ErrorIs(t, err, gitsync.ErrPathPullPending)
+	require.ErrorIs(t, err, gitsync.ErrPullPending)
 	assert.FileExists(t, filepath.Join(env.dagsDir, "kept.yaml"))
 
 	require.NoError(t, svc.Start(env.ctx))
@@ -2080,39 +2167,130 @@ func TestPathChangeIntoExcludedPath(t *testing.T) {
 	assert.Nil(t, status.LastError)
 }
 
-// A publish before any pull records the path its item was synced at, so a
-// later change of path still waits for a pull of the new one.
-func TestPublishBeforePullRecordsPath(t *testing.T) {
+// A write to a state that names no path, as an earlier version saved it,
+// records the path it synced, so a later change of path is seen.
+func TestPublishRecordsPath(t *testing.T) {
 	t.Parallel()
 
-	env := newPullExternalPushTest(t, []pullExternalTestFile{
-		{path: "new/etl.yaml", content: "steps: [remote]\n"},
-	})
+	env := newPullExternalPushTestAt(t, "old", []pullExternalTestFile{{path: "old/etl.yaml", content: "steps: []\n"}})
 	cfg, err := env.svc.GetConfig(env.ctx)
 	require.NoError(t, err)
-	withPath := func(path string) *gitsync.Config {
+	service := func(path string) gitsync.Service {
 		copied := *cfg
 		copied.Path = path
-		return &copied
+		return gitsync.NewService(&copied, env.dagsDir, filepath.Join(env.dagsDir, "wiki"), env.calendarsDir, env.dataDir)
 	}
-	// A sync of its own that has a clone and has never pulled.
-	root := t.TempDir()
-	dataDir, dagsDir := filepath.Join(root, "data"), filepath.Join(root, "dags")
-	clonePullExternalTestRepo(env.ctx, t, dataDir, cfg.Repository)
-	require.NoError(t, os.MkdirAll(dagsDir, 0750))
-	require.NoError(t, os.WriteFile(filepath.Join(dagsDir, "etl.yaml"), []byte("steps: [local]\n"), 0600))
-	old := gitsync.NewService(withPath("old"), dagsDir, filepath.Join(dagsDir, "wiki"), "", dataDir)
+	removeStatePath(t, env.dataDir, "old")
+	require.NoError(t, os.WriteFile(filepath.Join(env.dagsDir, "etl.yaml"), []byte("steps: [edited]\n"), 0600))
+	old := service("old")
 	_, err = old.GetStatus(env.ctx)
 	require.NoError(t, err)
 	_, err = old.Publish(env.ctx, "etl", "", false)
 	require.NoError(t, err)
 
-	svc := gitsync.NewService(withPath("new"), dagsDir, filepath.Join(dagsDir, "wiki"), "", dataDir)
+	svc := service("new")
 	status, err := svc.GetStatus(env.ctx)
 	require.NoError(t, err)
 	assert.Equal(t, "new", status.PendingPath)
 	_, err = svc.Publish(env.ctx, "etl", "", false)
-	require.ErrorIs(t, err, gitsync.ErrPathPullPending)
+	require.ErrorIs(t, err, gitsync.ErrPullPending)
+}
+
+// A pull follows a branch whose history was rewritten, which leaves the
+// clone's commit out.
+func TestPullFollowsRewrittenBranch(t *testing.T) {
+	t.Parallel()
+
+	env := newPullExternalPushTest(t, []pullExternalTestFile{{path: "etl.yaml", content: "steps: []\n"}})
+	rewrittenPath := filepath.Join(t.TempDir(), "rewritten")
+	rewritten := initPullExternalTestRepo(t, rewrittenPath)
+	want := commitPullExternalTestFile(t, rewritten, rewrittenPath, "etl.yaml", "steps: [rewritten]\n", "rewrite")
+	cfg, err := env.svc.GetConfig(env.ctx)
+	require.NoError(t, err)
+	_, err = rewritten.CreateRemote(&gitconfig.RemoteConfig{Name: "upstream", URLs: []string{cfg.Repository}})
+	require.NoError(t, err)
+	require.NoError(t, rewritten.Push(&git.PushOptions{
+		RemoteName: "upstream",
+		RefSpecs:   []gitconfig.RefSpec{"+refs/heads/main:refs/heads/main"},
+	}))
+
+	_, err = env.svc.Pull(env.ctx)
+
+	require.NoError(t, err)
+	assertPullExternalCloneAt(t, env.dataDir, want)
+	assert.Equal(t, "steps: [rewritten]\n", readPullExternalTestFile(t, filepath.Join(env.dagsDir, "etl.yaml")))
+}
+
+// A branch that held both Wiki folders fails the pull of that commit alone.
+func TestPullAfterBothWikiFolders(t *testing.T) {
+	t.Parallel()
+
+	env := newPullExternalPushTest(t, []pullExternalTestFile{{path: "wiki/home.md", content: "# Home\n"}})
+	push := func() {
+		require.NoError(t, env.seedRepo.Push(&git.PushOptions{
+			RemoteName: "upstream",
+			RefSpecs:   []gitconfig.RefSpec{"refs/heads/main:refs/heads/main"},
+		}))
+	}
+	commitPullExternalTestFile(t, env.seedRepo, env.seedPath, "docs/home.md", "# Home\n", "add docs")
+	push()
+	_, err := env.svc.Pull(env.ctx)
+	require.ErrorContains(t, err, "Wiki directories")
+	removePullExternalTestFile(t, env.seedRepo, "docs/home.md", "remove docs")
+	push()
+
+	_, err = env.svc.Pull(env.ctx)
+
+	require.NoError(t, err)
+}
+
+// A pull into a new clone keeps a pending deletion, which a discard still
+// undoes: the new clone may lack the commit that the item was synced at.
+func TestDiscardDeletionAfterNewClone(t *testing.T) {
+	t.Parallel()
+
+	env := newPullExternalPushTest(t, []pullExternalTestFile{
+		{path: "etl.yaml", content: "steps: []\n"},
+		{path: "kept.yaml", content: "steps: []\n"},
+	})
+	dagPath := filepath.Join(env.dagsDir, "etl.yaml")
+	require.NoError(t, os.Remove(dagPath))
+	env.advanceRemote(t)
+	require.NoError(t, os.RemoveAll(filepath.Join(env.dataDir, "gitsync", "repo")))
+	_, err := env.svc.Pull(env.ctx)
+	require.NoError(t, err)
+	require.NoFileExists(t, dagPath)
+
+	require.NoError(t, env.svc.Discard(env.ctx, "etl"))
+
+	assert.Equal(t, "steps: []\n", readPullExternalTestFile(t, dagPath))
+}
+
+// A file never synced has no base, so its conflict offers none to merge
+// with: the remote's version as the base would drop the remote's lines.
+func TestConflictOfUnsyncedDAGHasNoBase(t *testing.T) {
+	t.Parallel()
+
+	env := newPullExternalPushTest(t, []pullExternalTestFile{{path: "etl.yaml", content: "steps: [remote]\n"}})
+	cfg, err := env.svc.GetConfig(env.ctx)
+	require.NoError(t, err)
+	dagsDir := filepath.Join(t.TempDir(), "dags")
+	require.NoError(t, os.MkdirAll(dagsDir, 0o750))
+	require.NoError(t, os.WriteFile(filepath.Join(dagsDir, "etl.yaml"), []byte("steps: [local]\n"), 0o600))
+	svc := gitsync.NewService(cfg, dagsDir, filepath.Join(dagsDir, "wiki"), "", filepath.Join(t.TempDir(), "data"))
+	// A pull that finds the remote unchanged changes nothing of that.
+	for range 2 {
+		result, err := svc.Pull(env.ctx)
+		require.NoError(t, err)
+		require.Equal(t, []string{"etl"}, result.Conflicts)
+
+		diff, err := svc.GetSyncItemDiff(env.ctx, "etl")
+
+		require.NoError(t, err)
+		assert.True(t, diff.Conflict)
+		assert.Equal(t, "steps: [remote]\n", diff.RemoteContent)
+		assert.Nil(t, diff.BaseContent)
+	}
 }
 
 // A process stopped right after a handoff's commit, before it removed the
@@ -2287,8 +2465,8 @@ func TestA2APublishingLifecycle(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "dag: workflow\nretired: true\n", pullExternalFileContent(t, env.remoteRepo, "a2a/ops.yaml"))
 
-	require.Error(t, env.svc.Move(env.ctx, "a2a/ops", "a2a/nested/ops", "bad move", false))
-	require.NoError(t, env.svc.Move(env.ctx, "a2a/ops", "a2a/ops-v2", "rename agent", false))
+	require.Error(t, moveError(env.svc.Move(env.ctx, "a2a/ops", "a2a/nested/ops", "bad move", false)))
+	require.NoError(t, moveError(env.svc.Move(env.ctx, "a2a/ops", "a2a/ops-v2", "rename agent", false)))
 	assertPullExternalHeadFileMissing(t, env.remoteRepo, "a2a/ops.yaml")
 	assert.Equal(t, "dag: workflow\nretired: true\n", readPullExternalTestFile(t, filepath.Join(a2aDir, "ops-v2.yaml")))
 
@@ -2458,7 +2636,7 @@ func TestMoveRefusesDestinationInPublishingDirectory(t *testing.T) {
 	_, err := svc.Pull(ctx)
 	require.NoError(t, err)
 
-	err = svc.Move(ctx, "workflow", "team/agents/workflow", "move", false)
+	_, err = svc.Move(ctx, "workflow", "team/agents/workflow", "move", false)
 	var invalid *gitsync.ValidationError
 	require.ErrorAs(t, err, &invalid)
 	assert.Equal(t, "newItemId", invalid.Field)
@@ -2483,7 +2661,7 @@ func TestMoveYMLDAGWithinA2AFolder(t *testing.T) {
 	require.NoError(t, err)
 	require.FileExists(t, filepath.Join(env.dagsDir, "a2a", "ops.yml"))
 
-	require.NoError(t, svc.Move(env.ctx, "a2a/ops", "a2a/ops-v2", "rename", false))
+	require.NoError(t, moveError(svc.Move(env.ctx, "a2a/ops", "a2a/ops-v2", "rename", false)))
 	assert.Equal(t, "steps: []\n", pullExternalFileContent(t, env.remoteRepo, "a2a/ops-v2.yml"))
 	assertPullExternalHeadFileMissing(t, env.remoteRepo, "a2a/ops.yml")
 	assert.FileExists(t, filepath.Join(env.dagsDir, "a2a", "ops-v2.yml"))
@@ -2556,8 +2734,8 @@ func TestSkillSyncLifecycle(t *testing.T) {
 		assert.Equal(t, filemode.Executable, pullExternalHeadFile(t, env.remoteRepo, "skills/tone/scripts/greet.sh").Mode)
 	}
 
-	require.Error(t, env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "scripts/greet.sh", "move out", false))
-	require.NoError(t, env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "skills/tone/scripts/hello.sh", "rename", false))
+	require.Error(t, moveError(env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "scripts/greet.sh", "move out", false)))
+	require.NoError(t, moveError(env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "skills/tone/scripts/hello.sh", "rename", false)))
 	assertPullExternalHeadFileMissing(t, env.remoteRepo, "skills/tone/scripts/greet.sh")
 	assert.FileExists(t, filepath.Join(skillsDir, "tone", "scripts", "hello.sh"))
 }
@@ -2599,8 +2777,8 @@ func TestSkillMoveUnderSyncPath(t *testing.T) {
 		{path: "skills/skills/tone/SKILL.md", content: "---\nname: tone\ndescription: How to talk.\n---\n"},
 		{path: "skills/skills/tone/scripts/greet.sh", content: "#!/bin/sh\necho hi\n", executable: true},
 	})
-	require.Error(t, env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "scripts/greet.sh", "move out", false))
-	require.NoError(t, env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "skills/tone/scripts/hello.sh", "rename", false))
+	require.Error(t, moveError(env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "scripts/greet.sh", "move out", false)))
+	require.NoError(t, moveError(env.svc.Move(env.ctx, "skills/tone/scripts/greet.sh", "skills/tone/scripts/hello.sh", "rename", false)))
 	assert.Equal(t, "#!/bin/sh\necho hi\n", pullExternalFileContent(t, env.remoteRepo, "skills/skills/tone/scripts/hello.sh"))
 	assertPullExternalHeadFileMissing(t, env.remoteRepo, "skills/skills/tone/scripts/greet.sh")
 }

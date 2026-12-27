@@ -130,6 +130,11 @@ type DAGRunCompareAndSwapStatusRequest struct {
 	ExpectedAttemptKey string
 	ExpectedStatus     ir.Status
 	Mutate             func(*ir.DAGRunStatus) error
+	// Answer, when set, gets the commands that the owner of a parked run left
+	// unanswered, before Mutate. When it returns true, the store writes the
+	// status without calling Mutate and reports no swap. For a running run that
+	// Mutate parks, it gets the commands after Mutate.
+	Answer func(*ir.DAGRunStatus, []dagrun.Command) bool
 }
 
 // DAGRunRetentionRequest describes normalized DAG-run cleanup policy.
@@ -289,6 +294,14 @@ type DAGRunRepositoryOptions struct {
 	// EphemeralStore holds ephemeral runs apart from the history. Without it
 	// the repository cannot create an ephemeral run.
 	EphemeralStore DAGRunStore
+	// Conversations and EphemeralConversations keep the agent conversations
+	// of the root runs of the store and of the ephemeral store. Without
+	// them the repository keeps no conversation.
+	Conversations          dagrun.ConversationStore
+	EphemeralConversations dagrun.ConversationStore
+	// ResumeWatches keeps the watches of manual actions whose runs are about
+	// to resume. Without it such a resume is not watched.
+	ResumeWatches dagrun.ResumeWatchStore
 	// SlotIndex records the runs of each schedule slot. Without it no slot
 	// is recorded.
 	SlotIndex SlotIndex
@@ -321,6 +334,12 @@ type DAGRunCreateAttemptOptions struct {
 	// Ephemeral creates the run in the ephemeral store, where no listing,
 	// retention pass or event reaches it. It applies only to a new root run.
 	Ephemeral bool
+}
+
+// newRoot reports whether the options create a new root run, rather than a
+// retry or a child run, which follow a root that already exists.
+func (o DAGRunCreateAttemptOptions) newRoot() bool {
+	return !o.Retry && o.RootDAGRun.Zero()
 }
 
 // DAGRunLatestAttemptOptions configures a latest-attempt lookup.
@@ -367,6 +386,12 @@ type DAGRunCompareAndSwapOptions struct {
 	RootDAGRun ir.DAGRunRef
 	// ExpectedAttemptKey rejects an update when the persisted key differs.
 	ExpectedAttemptKey string
+	// FromRetriedOutcome makes the update count as a change from the outcome
+	// that a queued retry replaced, as ir.DAGRunStatus.Retried holds it, rather
+	// than from the expected status. So its event does not announce that
+	// outcome again, and a root that it ends from a wait has the sub-DAG-runs
+	// that wait with it ended, as a stop of the wait ends them.
+	FromRetriedOutcome bool
 }
 
 // DAGRunRetentionOptions configures retention cleanup.

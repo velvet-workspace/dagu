@@ -5,7 +5,6 @@ package dag
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"time"
 
@@ -99,6 +98,7 @@ func newNodesExecutor(ctx context.Context, step ir.Step) (executor.Executor, err
 		results:       make(map[string]*ir.RunStatus),
 		children:      make(map[string]*executor.SubDAGExecutor),
 		cancel:        make(chan struct{}),
+		runDone:       make(chan struct{}),
 		workspace:     runCauseWorkspace(ctx),
 		nodes: &nodeDispatch{
 			keepGoing:     step.Nodes.KeepGoing,
@@ -325,7 +325,7 @@ func (e *parallelExecutor) outputNodeResults() error {
 		Outputs []map[string]string `json:"outputs"`
 	}{summary, entries, outputs}
 
-	data, err := json.MarshalIndent(aggregate, "", "  ")
+	data, err := marshalOutput(aggregate)
 	if err != nil {
 		return fmt.Errorf("failed to marshal outputs: %w", err)
 	}
@@ -334,7 +334,7 @@ func (e *parallelExecutor) outputNodeResults() error {
 			aggregate.Results[i].Outputs, aggregate.Results[i].OutputValues = nil, nil
 		}
 		aggregate.Outputs = []map[string]string{}
-		if data, err = json.MarshalIndent(aggregate, "", "  "); err != nil {
+		if data, err = marshalOutput(aggregate); err != nil {
 			return fmt.Errorf("failed to marshal outputs: %w", err)
 		}
 	}

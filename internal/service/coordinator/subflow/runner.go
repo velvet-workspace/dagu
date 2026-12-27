@@ -24,6 +24,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/runtime"
 	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
 	"github.com/dagucloud/dagu/v2/internal/runtime/modelusage"
 	"github.com/dagucloud/dagu/v2/internal/runtime/workspacebundle"
@@ -148,7 +149,7 @@ func (r *Runner) ShouldRun(_ context.Context, req executor.SubWorkflowRequest) b
 	if req.TargetWorkerID != "" {
 		return true
 	}
-	if req.DAG.ForceLocal || req.DAG.HasChatSteps() {
+	if req.DAG.ForceLocal {
 		return false
 	}
 	// A run bound to an SSH node runs on the host that runs its parent.
@@ -274,15 +275,25 @@ func (r *Runner) validate(req executor.SubWorkflowRequest) error {
 	return nil
 }
 
+// uploadWorkspace gives the coordinator the workspace that a task of the child
+// refers to. A nil workspace has nothing to upload.
+func (r *Runner) uploadWorkspace(ctx context.Context, workspace *executor.SubWorkflowWorkspace) error {
+	if workspace == nil {
+		return nil
+	}
+	client, ok := r.dispatcher.(workspacebundle.Client)
+	if !ok {
+		return fmt.Errorf("dispatcher does not support workspace bundles")
+	}
+	if err := client.PutWorkspaceBundle(ctx, workspace.Descriptor, workspace.Archive); err != nil {
+		return fmt.Errorf("upload workspace bundle: %w", err)
+	}
+	return nil
+}
+
 func (r *Runner) dispatchStart(ctx context.Context, req executor.SubWorkflowRequest) error {
-	if req.Workspace != nil {
-		client, ok := r.dispatcher.(workspacebundle.Client)
-		if !ok {
-			return fmt.Errorf("dispatcher does not support workspace bundles")
-		}
-		if err := client.PutWorkspaceBundle(ctx, req.Workspace.Descriptor, req.Workspace.Archive); err != nil {
-			return fmt.Errorf("upload workspace bundle: %w", err)
-		}
+	if err := r.uploadWorkspace(ctx, req.Workspace); err != nil {
+		return err
 	}
 
 	task, err := r.buildStartTask(req)
@@ -320,6 +331,10 @@ func (r *Runner) dispatchRetryWithStatus(
 	includeDownstream bool,
 	bypassPreconditions bool,
 ) error {
+	if err := r.uploadWorkspace(ctx, req.Workspace); err != nil {
+		return err
+	}
+
 	task, err := r.buildRetryTask(req, stepName, previousStatus, includeDownstream, bypassPreconditions)
 	if err != nil {
 		return fmt.Errorf("failed to build retry coordinator task: %w", err)
@@ -368,6 +383,11 @@ func (r *Runner) buildRetryTask(
 	bypassPreconditions bool,
 ) (*dispatch.DispatchTask, error) {
 	extra := []executor.TaskOption{executor.WithPreviousStatus(previousStatus)}
+	// The agent sessions that the retry resumes live on the worker that
+	// started them.
+	if owner := ir.RetryAgentOwnerWorkerID(previousStatus, stepName, includeDownstream); owner != "" && req.TargetWorkerID == "" {
+		extra = append(extra, executor.WithTargetWorkerID(owner))
+	}
 	if stepName != "" {
 		extra = append(extra, executor.WithStep(stepName))
 	}
@@ -440,6 +460,7 @@ func (r *Runner) taskOptions(
 	options := []executor.TaskOption{
 		executor.WithRootDagRun(req.RootDAGRun),
 		executor.WithParentDagRun(req.ParentDAGRun),
+		executor.WithCallPath(req.CallPath),
 		executor.WithWorkerSelector(cloneMap(req.WorkerSelector)),
 		executor.WithSkills(childSkills(req)),
 	}
@@ -464,12 +485,12 @@ func (r *Runner) taskOptions(
 		options = append(options, executor.WithBaseConfig(string(baseConfig), subWorkflowBaseWorkspace(req)))
 	}
 	if req.DAG.SourceFile != "" {
-		options = append(options, executor.WithSourceFile(req.DAG.SourceFile))
+		options = append(options, executor.WithSourceFile(req.DAG.SourceFile, req.DAG.IdentityFile))
 	}
 	if req.ExternalStepRetry {
 		options = append(options, executor.WithExternalStepRetry(true))
 	}
-	if len(req.RetryPath.Hops) > 0 {
+	if len(req.RetryPath.Hops) > 0 || req.RetryPath.Live {
 		options = append(options, executor.WithRetryPath(req.RetryPath))
 	}
 	if req.ProfileName != "" {
@@ -564,7 +585,7 @@ func (r *Runner) waitCompletion(ctx context.Context, req executor.SubWorkflowReq
 				// The child's outcome is unknown, not failed, so the wait
 				// outlasts a coordinator restart. An outage past the limit
 				// has made the child's worker cancel it, or has a lasting
-				// cause, such as a project the coordinator never opens, so
+				// cause, such as a namespace the coordinator never opens, so
 				// it ends the wait. A child whose worker still reaches a
 				// coordinator may run on, which the error reports. Each
 				// poll that reaches no coordinator logs in the client, so
@@ -603,6 +624,14 @@ func (r *Runner) waitCompletion(ctx context.Context, req executor.SubWorkflowReq
 
 			if len(result.PendingStepRetries) > 0 {
 				logger.Info(waitCtx, "Distributed child workflow returned pending step retry")
+				return result, nil
+			}
+
+			// A child that waits for a person may wait for days, so the
+			// parent waits as well, with no process to follow it. The action
+			// that ends the wait resumes the parent, which continues the child.
+			if result.Status == ir.Waiting {
+				logger.Info(waitCtx, "Distributed child workflow waits for a person", tag.SubDAG(result.Name))
 				return result, nil
 			}
 
@@ -712,10 +741,11 @@ func statusToRunStatus(status *ir.DAGRunStatus, runID string) *ir.RunStatus {
 		Name:               status.Name,
 		DAGRunID:           runID,
 		Params:             status.Params,
-		Outputs:            outputVariablesFromNodes(nodes),
-		OutputValues:       outputValuesFromNodes(nodes),
+		Outputs:            outputVariables(status, nodes),
+		OutputValues:       outputValues(status, nodes),
 		Status:             status.Status,
 		PreconditionNotMet: preconditionNotMet(status),
+		Incomplete:         status.Status == ir.Aborted && status.Incomplete,
 		PendingStepRetries: ir.PendingStepRetriesFromStatus(status),
 		ModelUsage:         status.ModelUsageTotal(),
 		ConnectionCause:    status.ConnectionCause(),
@@ -749,8 +779,12 @@ func stepProgress(status *ir.DAGRunStatus) *ir.StepProgress {
 
 // childFailure returns the error of a failed child run: the error of the step
 // that failed last, which is what a child run in the parent's process returns,
-// so the parent step gets the same exit code either way.
+// so the parent step gets the same exit code either way. An incomplete child run
+// returns its own error for the same reason.
 func childFailure(status *ir.DAGRunStatus, runID string) error {
+	if status.Status == ir.Aborted && status.Incomplete {
+		return errors.New(status.Error)
+	}
 	if status.Status != ir.Failed {
 		return nil
 	}
@@ -790,7 +824,10 @@ func preconditionNotMet(status *ir.DAGRunStatus) bool {
 	return false
 }
 
-func outputVariablesFromNodes(nodes []*ir.Node) map[string]string {
+// outputVariables merges the output variables of nodes, those of the run of status
+// in run order. It leaves out a name that the DAG declares when the run has no
+// result for it, so that no reader takes the variable for the result.
+func outputVariables(status *ir.DAGRunStatus, nodes []*ir.Node) map[string]string {
 	outputs := make(map[string]string)
 	for _, node := range nodes {
 		if node == nil || node.OutputVariables == nil {
@@ -813,13 +850,22 @@ func outputVariablesFromNodes(nodes []*ir.Node) map[string]string {
 			return true
 		})
 	}
+	if status.Status.IsSuccess() {
+		results := status.Results()
+		for name := range status.DAGOutputs {
+			if _, ok := results[name]; !ok {
+				delete(outputs, name)
+			}
+		}
+	}
 	return outputs
 }
 
-// outputValuesFromNodes merges every node's published outputs into the run's
-// outputs. A payload that is not an object, such as the array a parallel step
-// publishes, has no names to merge under and does not reach the parent run.
-func outputValuesFromNodes(nodes []*ir.Node) map[string]any {
+// outputValues merges the published outputs of nodes, those of the run of status
+// in run order, and the results that its DAG declares into the run's outputs. A
+// payload that is not an object, such as the array a parallel step publishes,
+// has no names to merge under and does not reach the parent run.
+func outputValues(status *ir.DAGRunStatus, nodes []*ir.Node) map[string]any {
 	outputs := make(map[string]any)
 	for _, node := range nodes {
 		if node == nil || node.OutputsValue == nil {
@@ -831,6 +877,7 @@ func outputValuesFromNodes(nodes []*ir.Node) map[string]any {
 		}
 		maps.Copy(outputs, values)
 	}
+	runtime.SetResults(outputs, status)
 	if len(outputs) == 0 {
 		return nil
 	}

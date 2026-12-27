@@ -22,6 +22,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logpath"
+	"github.com/dagucloud/dagu/v2/internal/connection/identity"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
@@ -434,7 +435,7 @@ func (e *Engine) runLocal(ctx context.Context, dag *ir.DAG, runID string, opts R
 		return nil, err
 	}
 	dagRepository, err := e.dagRepositoryFactory(ctx, e.cfg, DAGRepositoryFactoryOptions{
-		SearchPaths: []string{filepath.Dir(dag.Location)},
+		SearchPaths: dag.ChildDirs(),
 	})
 	if err != nil {
 		_ = logFile.Close()
@@ -460,6 +461,14 @@ func (e *Engine) runLocal(ctx context.Context, dag *ir.DAG, runID string, opts R
 	if attempt != nil {
 		attemptID = attempt.ID()
 	}
+	var conversations dagrun.ConversationStore
+	if e.dagRunRepository != nil {
+		conversations = e.dagRunRepository.Conversations()
+	}
+	var identitySource identity.Source
+	if stores.NewIdentitySource != nil {
+		identitySource = stores.NewIdentitySource(identity.Run{DAG: dag, ID: runID})
+	}
 	agentInstance := rtagent.New(
 		runID,
 		dag,
@@ -473,11 +482,13 @@ func (e *Engine) runLocal(ctx context.Context, dag *ir.DAG, runID string, opts R
 			AttemptID:                attemptID,
 			RunStateStore:            runStateStore,
 			StateStore:               e.stateStore,
+			Conversations:            conversations,
 			MaterializationStore:     stores.MaterializationStore,
 			NoReuse:                  opts.NoReuse,
 			SecretStore:              stores.SecretStore,
 			SecretReferenceResolver:  stores.secretResolver,
 			ConnectionChecker:        stores.connectionChecker,
+			IdentitySource:           identitySource,
 			ProfileStore:             stores.ProfileStore,
 			ProfileResolver:          stores.profileResolver,
 			ServiceRegistry:          e.serviceRegistry,
@@ -530,11 +541,12 @@ func (e *Engine) runDistributed(ctx context.Context, dag *ir.DAG, runID string, 
 	if dag.Type == ir.TypeBuild {
 		return nil, dispatch.ErrBuildRequiresLocal
 	}
-	dist := e.distributed
-	if len(opts.WorkerSelector) > 0 {
-		dist.WorkerSelector = cloneStringMap(opts.WorkerSelector)
+	// The load put the selector of the run's options, when it has one, in the DAG.
+	selector := dag.WorkerSelector
+	if len(opts.WorkerSelector) == 0 && len(e.distributed.WorkerSelector) > 0 {
+		selector = e.distributed.WorkerSelector
 	}
-	client, err := e.coordinatorClient(dist)
+	client, err := e.coordinatorClient(e.distributed)
 	if err != nil {
 		return nil, err
 	}
@@ -542,15 +554,16 @@ func (e *Engine) runDistributed(ctx context.Context, dag *ir.DAG, runID string, 
 		runtimeexec.WithBaseConfig(runtimeexec.ResolveBaseConfig(dag.BaseConfigData, e.cfg.Paths.BaseConfig), dag.BaseConfigWorkspace),
 		runtimeexec.WithTriggerType(ir.TriggerTypeManual),
 		runtimeexec.WithSkills(ir.SkillEntries(dag)),
-	}
-	if len(dist.WorkerSelector) > 0 {
-		taskOpts = append(taskOpts, runtimeexec.WithWorkerSelector(dist.WorkerSelector))
+		// The worker loads the definition again, so the task carries the params
+		// that the run was given.
+		runtimeexec.WithTaskParams(spec.StartParams(dag)),
+		runtimeexec.WithWorkerSelector(selector),
 	}
 	if len(dag.Labels) > 0 {
 		taskOpts = append(taskOpts, runtimeexec.WithLabels(strings.Join(dag.Labels.Strings(), ",")))
 	}
 	if dag.SourceFile != "" {
-		taskOpts = append(taskOpts, runtimeexec.WithSourceFile(dag.SourceFile))
+		taskOpts = append(taskOpts, runtimeexec.WithSourceFile(dag.SourceFile, dag.IdentityFile))
 	} else if dag.WorkingDir != "" {
 		taskOpts = append(taskOpts, runtimeexec.WithSourceWorkDir(dag.WorkingDir))
 	}
@@ -561,9 +574,6 @@ func (e *Engine) runDistributed(ctx context.Context, dag *ir.DAG, runID string, 
 		runID,
 		taskOpts...,
 	)
-	if len(dag.Params) > 0 {
-		task.Params = strings.Join(dag.Params, " ")
-	}
 	if err := client.Dispatch(ctx, dispatch.DispatchRequest{Task: task}); err != nil {
 		_ = client.Cleanup(ctx)
 		return nil, fmt.Errorf("dispatch DAG run: %w", err)
@@ -740,12 +750,12 @@ func (e *Engine) runtimeStores(ctx context.Context) RuntimeStores {
 		// record no event, as its runs record none.
 		stores.connectionChecker = rtagent.NewStoreConnectionChecker(stores.OpenConnectionStore, stores.ConnectionLocks, stores.ConnectionCatalogLocks, nil)
 	}
-	if e.cfg.ProjectsEnabled {
+	if e.cfg.NamespacesEnabled {
 		if stores.SecretStore != nil {
-			stores.secretResolver = secret.NewProjectReferenceResolver(stores.SecretStore)
+			stores.secretResolver = secret.NewNamespaceReferenceResolver(stores.SecretStore)
 		}
 		if stores.ProfileStore != nil {
-			stores.profileResolver = profile.NewProjectResolver(stores.ProfileStore, stores.SecretStore)
+			stores.profileResolver = profile.NewNamespaceResolver(stores.ProfileStore, stores.SecretStore)
 		}
 	}
 	return stores
@@ -769,7 +779,7 @@ func paramsMapToList(params map[string]string) []string {
 	sort.Strings(keys)
 	out := make([]string, 0, len(params))
 	for _, key := range keys {
-		out = append(out, key+"="+params[key])
+		out = append(out, key+"="+spec.QuoteParamValue(params[key]))
 	}
 	return out
 }

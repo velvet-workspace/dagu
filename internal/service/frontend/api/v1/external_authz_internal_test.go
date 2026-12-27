@@ -10,12 +10,14 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -23,12 +25,19 @@ import (
 
 	generatedapi "github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
+	"github.com/dagucloud/dagu/v2/internal/connection"
+	"github.com/dagucloud/dagu/v2/internal/connection/connect"
+	"github.com/dagucloud/dagu/v2/internal/connection/identity"
+	"github.com/dagucloud/dagu/v2/internal/connection/identity/identitytest"
+	"github.com/dagucloud/dagu/v2/internal/connection/identity/probe"
 	"github.com/dagucloud/dagu/v2/internal/ir"
-	"github.com/dagucloud/dagu/v2/internal/persis/file/projectregistry"
-	"github.com/dagucloud/dagu/v2/internal/project"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
+	"github.com/dagucloud/dagu/v2/internal/persis/file/namespaceregistry"
 	frontendauth "github.com/dagucloud/dagu/v2/internal/service/frontend/auth"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend/extauthz"
-	"github.com/dagucloud/dagu/v2/internal/service/projectaccess"
+	"github.com/dagucloud/dagu/v2/internal/service/namespaceaccess"
+	"github.com/dagucloud/dagu/v2/internal/testutil"
 	"github.com/go-chi/chi/v5"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
@@ -44,6 +53,8 @@ type externalTestPDP struct {
 	mu    sync.Mutex
 	allow map[string]bool
 	asked []string
+	// props holds the resource properties of the last question.
+	props map[string]any
 	// down makes the PDP answer every question with 500.
 	down bool
 }
@@ -80,10 +91,17 @@ func (p *externalTestPDP) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p.mu.Lock()
 	p.asked = append(p.asked, question)
+	p.props = req.Resource.Properties
 	decision := p.allow[question]
 	p.mu.Unlock()
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]bool{"decision": decision})
+}
+
+func (p *externalTestPDP) lastProperties() map[string]any {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.props
 }
 
 func (p *externalTestPDP) questions() []string {
@@ -128,6 +146,7 @@ func newExternalTestEnv(t *testing.T, allowed ...string) externalTestEnv {
 
 	cfg := &config.Config{}
 	cfg.Server.Auth.Mode = config.AuthModeNone
+	cfg.NamespacesEnabled = true
 	return externalTestEnv{api: &API{config: cfg, externalAuthz: authz}, pdp: pdp, priv: priv}
 }
 
@@ -145,9 +164,9 @@ func (e externalTestEnv) token(t *testing.T, sub string) string {
 // externalRoute is one strict operation mounted for a test.
 type externalRoute struct {
 	method, pattern, operationID string
-	// takesProject tells that the operation takes the project parameter.
-	takesProject bool
-	// scope, when set, decorates the request context as the project
+	// takesNamespace tells that the operation takes the namespace parameter.
+	takesNamespace bool
+	// scope, when set, decorates the request context as the namespace
 	// dispatch does before the operation runs.
 	scope func(context.Context) context.Context
 	// request is the decoded request object the operation receives.
@@ -168,7 +187,7 @@ func (e externalTestEnv) serve(t *testing.T, route externalRoute, target, sub st
 		called = true
 		return nil, nil
 	}
-	takes := map[string]bool{route.operationID: route.takesProject}
+	takes := map[string]bool{route.operationID: route.takesNamespace}
 	wrapped := e.api.externalAuthorizationMiddleware(takes, route.derived)(handler, route.operationID)
 
 	r := chi.NewRouter()
@@ -197,14 +216,14 @@ func (e externalTestEnv) serve(t *testing.T, route externalRoute, target, sub st
 	return rec.Code, called
 }
 
-func inProject(name string) func(context.Context) context.Context {
+func inNamespace(name string) func(context.Context) context.Context {
 	return func(ctx context.Context) context.Context {
-		return withProjectScope(ctx, projectaccess.Access{Project: project.Project{Name: name}})
+		return withNamespaceScope(ctx, namespaceaccess.Access{Namespace: namespace.Namespace{Name: name}})
 	}
 }
 
 var startRoute = externalRoute{
-	method: http.MethodPost, pattern: "/api/v1/dags/{fileName}/start", operationID: "ExecuteDAG", takesProject: true,
+	method: http.MethodPost, pattern: "/api/v1/dags/{fileName}/start", operationID: "ExecuteDAG", takesNamespace: true,
 	request: generatedapi.ExecuteDAGRequestObject{Body: &generatedapi.ExecuteDAGJSONRequestBody{}},
 }
 
@@ -257,26 +276,26 @@ func TestExternalAuthzTrimsYAMLExtension(t *testing.T) {
 	}
 }
 
-// The project and library scope of a request are part of the workflow
-// resource, so a grant in one project does not reach a workflow of the
-// same name in another project or in the library.
-func TestExternalAuthzWorkflowProject(t *testing.T) {
+// The namespace and library scope of a request are part of the workflow
+// resource, so a grant in one namespace does not reach a workflow of the
+// same name in another namespace or in the library.
+func TestExternalAuthzWorkflowNamespace(t *testing.T) {
 	t.Parallel()
 	env := newExternalTestEnv(t, "alice runs.start workflow:analytics/daily-report")
 
 	inAnalytics := startRoute
-	inAnalytics.scope = inProject("analytics")
+	inAnalytics.scope = inNamespace("analytics")
 	code, _ := env.serve(t, inAnalytics, "/api/v1/dags/daily-report/start", "alice")
 	require.Equal(t, http.StatusOK, code)
 
 	inBilling := startRoute
-	inBilling.scope = inProject("billing")
+	inBilling.scope = inNamespace("billing")
 	code, _ = env.serve(t, inBilling, "/api/v1/dags/daily-report/start", "alice")
 	require.Equal(t, http.StatusForbidden, code)
 
 	library := startRoute
 	library.scope = func(ctx context.Context) context.Context {
-		return context.WithValue(inProject("analytics")(ctx), libraryScopeKey{}, true)
+		return context.WithValue(inNamespace("analytics")(ctx), libraryScopeKey{}, true)
 	}
 	code, _ = env.serve(t, library, "/api/v1/dags/daily-report/start", "alice")
 	require.Equal(t, http.StatusForbidden, code)
@@ -292,7 +311,7 @@ func TestExternalAuthzRunResource(t *testing.T) {
 	t.Parallel()
 	env := newExternalTestEnv(t, "alice runs.stop workflow:default/etl#r-42")
 	route := externalRoute{
-		method: http.MethodPost, pattern: "/api/v1/dag-runs/{name}/{dagRunId}/stop", operationID: "TerminateDAGRun", takesProject: true,
+		method: http.MethodPost, pattern: "/api/v1/dag-runs/{name}/{dagRunId}/stop", operationID: "TerminateDAGRun", takesNamespace: true,
 	}
 
 	code, called := env.serve(t, route, "/api/v1/dag-runs/etl/r-42/stop", "alice")
@@ -329,7 +348,8 @@ func TestExternalAuthzRunAsName(t *testing.T) {
 	}, env.pdp.questions())
 }
 
-// Creating or renaming a workflow writes the workflow its body names.
+// Creating, renaming, or validating a workflow writes the workflow its body
+// names.
 func TestExternalAuthzBodyNamedWorkflows(t *testing.T) {
 	t.Parallel()
 	env := newExternalTestEnv(t,
@@ -338,23 +358,31 @@ func TestExternalAuthzBodyNamedWorkflows(t *testing.T) {
 	)
 
 	create := externalRoute{
-		method: http.MethodPost, pattern: "/api/v1/dags", operationID: "CreateNewDAG", takesProject: true,
+		method: http.MethodPost, pattern: "/api/v1/dags", operationID: "CreateNewDAG", takesNamespace: true,
 		request: generatedapi.CreateNewDAGRequestObject{Body: &generatedapi.CreateNewDAGJSONRequestBody{Name: "draft"}},
 	}
 	code, _ := env.serve(t, create, "/api/v1/dags", "alice")
 	require.Equal(t, http.StatusOK, code)
 
 	rename := externalRoute{
-		method: http.MethodPost, pattern: "/api/v1/dags/{fileName}/rename", operationID: "RenameDAG", takesProject: true,
+		method: http.MethodPost, pattern: "/api/v1/dags/{fileName}/rename", operationID: "RenameDAG", takesNamespace: true,
 		request: generatedapi.RenameDAGRequestObject{Body: &generatedapi.RenameDAGJSONRequestBody{NewFileName: "deploy"}},
 	}
 	code, _ = env.serve(t, rename, "/api/v1/dags/report/rename", "alice")
+	require.Equal(t, http.StatusForbidden, code)
+
+	validate := externalRoute{
+		method: http.MethodPost, pattern: "/api/v1/dags/validate", operationID: "ValidateDAGSpec", takesNamespace: true,
+		request: generatedapi.ValidateDAGSpecRequestObject{Body: &generatedapi.ValidateDAGSpecJSONRequestBody{Name: new("payroll")}},
+	}
+	code, _ = env.serve(t, validate, "/api/v1/dags/validate", "alice")
 	require.Equal(t, http.StatusForbidden, code)
 
 	require.Equal(t, []string{
 		"alice workflows.write workflow:default/draft",
 		"alice workflows.write workflow:default/report",
 		"alice workflows.write workflow:default/deploy",
+		"alice workflows.write workflow:default/payroll",
 	}, env.pdp.questions())
 }
 
@@ -363,12 +391,12 @@ func TestExternalAuthzBodyNamedWorkflows(t *testing.T) {
 func TestExternalAuthzModelChoices(t *testing.T) {
 	t.Parallel()
 	env := newExternalTestEnv(t,
-		"alice connections.read project:default",
+		"alice connections.read namespace:default",
 		"alice workflows.write workflow:default/forecast",
 	)
 	choices := func(dag string) externalRoute {
 		return externalRoute{
-			method: http.MethodGet, pattern: "/api/v1/model-choices", operationID: "ListModelChoices", takesProject: true,
+			method: http.MethodGet, pattern: "/api/v1/model-choices", operationID: "ListModelChoices", takesNamespace: true,
 			request: generatedapi.ListModelChoicesRequestObject{Params: generatedapi.ListModelChoicesParams{Dag: dag}},
 		}
 	}
@@ -379,26 +407,125 @@ func TestExternalAuthzModelChoices(t *testing.T) {
 	require.False(t, called)
 
 	require.Equal(t, []string{
-		"alice connections.read project:default",
+		"alice connections.read namespace:default",
 		"alice workflows.write workflow:default/forecast",
-		"alice connections.read project:default",
+		"alice connections.read namespace:default",
 		"alice workflows.write workflow:default/payroll",
 	}, env.pdp.questions())
 }
 
-// An operation of a project is asked on the project the request addresses;
-// one that takes no project, or searches every project, is asked on the
+// The setup of an identity asks for the right to read connections, one of which
+// the identity can be, and the DAG that the request names. A test sends a token
+// of the DAG to the target of any connection, so it asks for the right to write
+// connections and the DAG, and to run it. Without a DAG, the token is that of
+// the namespace.
+func TestExternalAuthzIdentity(t *testing.T) {
+	t.Parallel()
+	body := func(dag string) *generatedapi.IdentityRequest {
+		return &generatedapi.IdentityRequest{Identity: new("warehouse"), Dag: &dag}
+	}
+	for name, tc := range map[string]struct {
+		operation string
+		request   any
+		asks      []string
+	}{
+		"setup": {
+			"GetIdentitySetup", generatedapi.GetIdentitySetupRequestObject{Body: body("")},
+			[]string{"alice connections.read namespace:default"},
+		},
+		"setup of DAG": {
+			"GetIdentitySetup", generatedapi.GetIdentitySetupRequestObject{Body: body("forecast.yaml")},
+			[]string{"alice connections.read namespace:default", "alice workflows.read workflow:default/forecast"},
+		},
+		"test": {
+			"TestIdentity", generatedapi.TestIdentityRequestObject{Body: body("")},
+			[]string{"alice connections.write namespace:default", "alice workflows.write namespace:default", "alice runs.start namespace:default"},
+		},
+		"test of DAG": {
+			"TestIdentity", generatedapi.TestIdentityRequestObject{Body: body("forecast")},
+			[]string{"alice connections.write namespace:default", "alice workflows.write workflow:default/forecast", "alice runs.start workflow:default/forecast"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const path = "/api/v1/identity"
+			route := externalRoute{method: http.MethodPost, pattern: path, operationID: tc.operation, takesNamespace: true, request: tc.request}
+			env := newExternalTestEnv(t, tc.asks...)
+			code, _ := env.serve(t, route, path, "alice")
+			require.Equal(t, http.StatusOK, code)
+			require.Equal(t, tc.asks, env.pdp.questions())
+
+			// Each right is needed.
+			for i := range tc.asks {
+				code, called := newExternalTestEnv(t, slices.Delete(slices.Clone(tc.asks), i, i+1)...).serve(t, route, path, "alice")
+				require.Equal(t, http.StatusForbidden, code)
+				require.False(t, called)
+			}
+		})
+	}
+}
+
+// The target of an identity connection gets the tokens of the DAGs that use the
+// connection, so setting one also asks for the right to write every DAG of the
+// namespace. Other connections ask only for the right to write connections.
+func TestExternalAuthzIdentityTarget(t *testing.T) {
+	t.Parallel()
+	const (
+		connections = "alice connections.write namespace:default"
+		workflows   = "alice workflows.write namespace:default"
+	)
+	target := &generatedapi.ConnectionIdentity{Address: new("https://vault.example.com")}
+	for name, tc := range map[string]struct {
+		operation string
+		request   any
+		asks      []string
+	}{
+		"CreateIdentity": {
+			"CreateConnection", generatedapi.CreateConnectionRequestObject{Body: &generatedapi.CreateConnectionRequest{Name: "target", Identity: target}},
+			[]string{connections, workflows},
+		},
+		"CreateOther": {
+			"CreateConnection", generatedapi.CreateConnectionRequestObject{Body: &generatedapi.CreateConnectionRequest{Name: "mail"}},
+			[]string{connections},
+		},
+		"UpdateIdentity": {
+			"UpdateConnection", generatedapi.UpdateConnectionRequestObject{Name: "target", Body: &generatedapi.UpdateConnectionRequest{Identity: target}},
+			[]string{connections, workflows},
+		},
+		"UpdateOther": {
+			"UpdateConnection", generatedapi.UpdateConnectionRequestObject{Name: "mail", Body: &generatedapi.UpdateConnectionRequest{}},
+			[]string{connections},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			const path = "/api/v1/connections"
+			route := externalRoute{method: http.MethodPost, pattern: path, operationID: tc.operation, takesNamespace: true, request: tc.request}
+			env := newExternalTestEnv(t, tc.asks...)
+			code, _ := env.serve(t, route, path, "alice")
+			require.Equal(t, http.StatusOK, code)
+			require.Equal(t, tc.asks, env.pdp.questions())
+
+			code, called := newExternalTestEnv(t, tc.asks[:len(tc.asks)-1]...).serve(t, route, path, "alice")
+			require.Equal(t, http.StatusForbidden, code)
+			require.False(t, called)
+		})
+	}
+}
+
+// An operation of a namespace is asked on the namespace the request addresses;
+// one that takes no namespace, or searches every namespace, is asked on the
 // server.
-func TestExternalAuthzProjectResource(t *testing.T) {
+func TestExternalAuthzNamespaceResource(t *testing.T) {
 	t.Parallel()
 	env := newExternalTestEnv(t,
-		"alice secrets.read project:analytics",
+		"alice secrets.read namespace:analytics",
 		"alice users.read server:dagu",
 	)
 
 	secrets := externalRoute{
-		method: http.MethodGet, pattern: "/api/v1/secrets", operationID: "ListSecrets", takesProject: true,
-		scope: inProject("analytics"),
+		method: http.MethodGet, pattern: "/api/v1/secrets", operationID: "ListSecrets", takesNamespace: true,
+		scope: inNamespace("analytics"),
 	}
 	code, _ := env.serve(t, secrets, "/api/v1/secrets", "alice")
 	require.Equal(t, http.StatusOK, code)
@@ -411,22 +538,97 @@ func TestExternalAuthzProjectResource(t *testing.T) {
 	code, _ = env.serve(t, users, "/api/v1/users", "alice")
 	require.Equal(t, http.StatusOK, code)
 
-	env.api.projectRequests = &projectaccess.Checker{}
+	env.api.namespaceRequests = &namespaceaccess.Checker{}
 	feed := externalRoute{
-		method: http.MethodGet, pattern: "/api/v1/dags/search/feed", operationID: "SearchDAGFeed", takesProject: true,
+		method: http.MethodGet, pattern: "/api/v1/dags/search/feed", operationID: "SearchDAGFeed", takesNamespace: true,
 		scope: func(ctx context.Context) context.Context {
-			return context.WithValue(ctx, allProjectsSearchKey{}, true)
+			return context.WithValue(ctx, allNamespacesSearchKey{}, true)
 		},
 	}
 	code, _ = env.serve(t, feed, "/api/v1/dags/search/feed", "alice")
 	require.Equal(t, http.StatusForbidden, code)
 
 	require.Equal(t, []string{
-		"alice secrets.read project:analytics",
-		"alice secrets.read project:default",
+		"alice secrets.read namespace:analytics",
+		"alice secrets.read namespace:default",
 		"alice users.read server:dagu",
 		"alice workflows.search server:dagu",
 	}, env.pdp.questions())
+}
+
+// An operation whose path names its namespace, as a stop or a deletion of
+// a sandbox, is asked on that namespace by its stored name, and on the ID
+// that the path gives for a namespace that no longer exists. A grant on the
+// server reaches neither.
+func TestExternalAuthzPathNamespace(t *testing.T) {
+	t.Parallel()
+	registry := namespaceregistry.New(t.TempDir())
+	_, err := registry.EnsureDefault(t.Context())
+	require.NoError(t, err)
+	_, err = registry.Create(t.Context(), namespace.CreateInput{Name: "payments"})
+	require.NoError(t, err)
+	swagger, err := loadBaseOpenAPISpec()
+	require.NoError(t, err)
+	derived := derivedExternalChecks(swagger)
+	const deletedID = "0b6d1a3e-5c1f-4e7a-9d0b-2f8c1e6a7b3d"
+
+	env := newExternalTestEnv(t,
+		"alice sandboxes.write namespace:payments",
+		"alice sandboxes.write server:dagu",
+	)
+	env.api.namespaceRequests = namespaceaccess.New(registry)
+	env.api.namespaceAPIs = func(namespace.Namespace) (*API, bool) { return env.api, true }
+
+	stop := externalRoute{method: http.MethodPost, pattern: "/api/v1/sandboxes/{namespace}/{name}/stop", operationID: "StopSandbox", derived: derived}
+	remove := externalRoute{method: http.MethodDelete, pattern: "/api/v1/sandboxes/{namespace}/{name}", operationID: "DeleteSandbox", derived: derived}
+	for _, tt := range []struct {
+		route   externalRoute
+		target  string
+		allowed bool
+	}{
+		{stop, "/api/v1/sandboxes/Payments/dev/stop", true},
+		{remove, "/api/v1/sandboxes/payments/dev", true},
+		{stop, "/api/v1/sandboxes/" + deletedID + "/old/stop", false},
+		{remove, "/api/v1/sandboxes/" + deletedID + "/old", false},
+	} {
+		code, called := env.serve(t, tt.route, tt.target, "alice")
+		if tt.allowed {
+			require.Equal(t, http.StatusOK, code, tt.target)
+		} else {
+			require.Equal(t, http.StatusForbidden, code, tt.target)
+		}
+		require.Equal(t, tt.allowed, called, tt.target)
+	}
+
+	require.Equal(t, []string{
+		"alice sandboxes.write namespace:payments",
+		"alice sandboxes.write namespace:payments",
+		"alice sandboxes.write namespace:" + deletedID,
+		"alice sandboxes.write namespace:" + deletedID,
+	}, env.pdp.questions())
+}
+
+// While namespaces are off, the PDP gets the names of releases before
+// namespaces, which its policies match.
+func TestExternalAuthzNamesProjectsWhileOff(t *testing.T) {
+	t.Parallel()
+	env := newExternalTestEnv(t,
+		"alice secrets.read project:default",
+		"alice workflows.read workflow:default/etl",
+	)
+	env.api.config.NamespacesEnabled = false
+
+	secrets := externalRoute{
+		method: http.MethodGet, pattern: "/api/v1/secrets", operationID: "ListSecrets", takesNamespace: true,
+		scope: inNamespace("default"),
+	}
+	code, _ := env.serve(t, secrets, "/api/v1/secrets", "alice")
+	require.Equal(t, http.StatusOK, code)
+
+	dag := externalRoute{method: http.MethodGet, pattern: "/api/v1/dags/{fileName}", operationID: "GetDAGDetails", takesNamespace: true}
+	code, _ = env.serve(t, dag, "/api/v1/dags/etl", "alice")
+	require.Equal(t, http.StatusOK, code)
+	assert.Equal(t, map[string]any{"project": "default", "name": "etl"}, env.pdp.lastProperties())
 }
 
 // An operation absent from externalOperations is asked as the check derived
@@ -434,8 +636,8 @@ func TestExternalAuthzProjectResource(t *testing.T) {
 // without asking the PDP.
 func TestExternalAuthzUnmappedOperation(t *testing.T) {
 	t.Parallel()
-	env := newExternalTestEnv(t, "alice new_things.write project:default")
-	route := externalRoute{method: http.MethodPost, pattern: "/api/v1/new-things", operationID: "NoSuchOperation", takesProject: true}
+	env := newExternalTestEnv(t, "alice new_things.write namespace:default")
+	route := externalRoute{method: http.MethodPost, pattern: "/api/v1/new-things", operationID: "NoSuchOperation", takesNamespace: true}
 
 	code, called := env.serve(t, route, "/api/v1/new-things", "alice")
 	require.Equal(t, http.StatusForbidden, code)
@@ -463,7 +665,7 @@ func TestExternalAuthzPublicPaths(t *testing.T) {
 	}{
 		{externalRoute{method: http.MethodGet, pattern: "/api/v1/health", operationID: "GetHealthStatus"}, "/api/v1/health"},
 		{externalRoute{method: http.MethodPost, pattern: "/api/v1/webhooks/{fileName}", operationID: "TriggerWebhook"}, "/api/v1/webhooks/daily-report"},
-		{externalRoute{method: http.MethodPost, pattern: "/api/v1/webhooks/{project}/{fileName}", operationID: "TriggerProjectWebhook"}, "/api/v1/webhooks/analytics/daily-report"},
+		{externalRoute{method: http.MethodPost, pattern: "/api/v1/webhooks/{namespace}/{fileName}", operationID: "TriggerNamespaceWebhook"}, "/api/v1/webhooks/analytics/daily-report"},
 	} {
 		code, called := env.serve(t, tc.route, tc.target, "")
 		require.Equal(t, http.StatusOK, code, tc.target)
@@ -475,10 +677,10 @@ func TestExternalAuthzPublicPaths(t *testing.T) {
 func TestExternalAuthzRemoteNode(t *testing.T) {
 	t.Parallel()
 	env := newExternalTestEnv(t,
-		"alice workflows.list project:default",
+		"alice workflows.list namespace:default",
 		"alice remote_nodes.use remote_node:edge",
 	)
-	route := externalRoute{method: http.MethodGet, pattern: "/api/v1/dags", operationID: "ListDAGs", takesProject: true}
+	route := externalRoute{method: http.MethodGet, pattern: "/api/v1/dags", operationID: "ListDAGs", takesNamespace: true}
 
 	code, _ := env.serve(t, route, "/api/v1/dags?remoteNode=local", "alice")
 	require.Equal(t, http.StatusOK, code)
@@ -506,26 +708,26 @@ func (e externalTestEnv) openExternalStream(t *testing.T, query, sub string) (in
 	return rec.Code, streamCtx
 }
 
-// A stream is asked about on the project it names, by the project's stored
+// A stream is asked about on the namespace it names, by the namespace's stored
 // name, and a stream forwarded to a remote node on that node.
 func TestExternalStreamAuthorization(t *testing.T) {
 	t.Parallel()
-	registry := projectregistry.New(t.TempDir())
+	registry := namespaceregistry.New(t.TempDir())
 	_, err := registry.EnsureDefault(t.Context())
 	require.NoError(t, err)
-	_, err = registry.Create(t.Context(), project.CreateInput{Name: "analytics"})
+	_, err = registry.Create(t.Context(), namespace.CreateInput{Name: "analytics"})
 	require.NoError(t, err)
 
 	env := newExternalTestEnv(t,
-		"alice stream.read project:analytics",
+		"alice stream.read namespace:analytics",
 		"alice remote_nodes.use remote_node:edge",
 	)
-	env.api.projectRequests = projectaccess.New(registry)
-	env.api.projectAPIs = func(project.Project) (*API, bool) { return env.api, true }
+	env.api.namespaceRequests = namespaceaccess.New(registry)
+	env.api.namespaceAPIs = func(namespace.Namespace) (*API, bool) { return env.api, true }
 
-	code, _ := env.openExternalStream(t, "?project=analytics", "")
+	code, _ := env.openExternalStream(t, "?namespace=analytics", "")
 	require.Equal(t, http.StatusUnauthorized, code)
-	code, _ = env.openExternalStream(t, "?project=Analytics", "alice")
+	code, _ = env.openExternalStream(t, "?namespace=Analytics", "alice")
 	require.Equal(t, http.StatusOK, code)
 	code, _ = env.openExternalStream(t, "", "alice")
 	require.Equal(t, http.StatusForbidden, code)
@@ -533,8 +735,8 @@ func TestExternalStreamAuthorization(t *testing.T) {
 	require.Equal(t, http.StatusOK, code)
 
 	require.Equal(t, []string{
-		"alice stream.read project:analytics",
-		"alice stream.read project:default",
+		"alice stream.read namespace:analytics",
+		"alice stream.read namespace:default",
 		"alice remote_nodes.use remote_node:edge",
 	}, env.pdp.questions())
 }
@@ -544,7 +746,7 @@ func TestExternalStreamAuthorization(t *testing.T) {
 // that gives no decision ends the stream's access.
 func TestExternalStreamRecheck(t *testing.T) {
 	t.Parallel()
-	env := newExternalTestEnv(t, "alice stream.read project:default")
+	env := newExternalTestEnv(t, "alice stream.read namespace:default")
 	code, streamCtx := env.openExternalStream(t, "", "alice")
 	require.Equal(t, http.StatusOK, code)
 	require.NoError(t, env.api.RecheckExternalStream(streamCtx))
@@ -563,9 +765,9 @@ func TestExternalStreamRecheck(t *testing.T) {
 		"a stream the hook did not admit has nothing to ask again")
 }
 
-// A library workflow's definition is shared by every project, so changing
+// A library workflow's definition is shared by every namespace, so changing
 // it needs a grant on the library workflow itself, not only on the
-// workflow in the project the request addresses.
+// workflow in the namespace the request addresses.
 func TestExternalLibraryWrite(t *testing.T) {
 	t.Parallel()
 	env := newExternalTestEnv(t, "alice workflows.write library_workflow:report")
@@ -573,8 +775,8 @@ func TestExternalLibraryWrite(t *testing.T) {
 	file := filepath.Join(library, "report.yaml")
 	require.NoError(t, os.WriteFile(file, []byte("steps: []\n"), 0o600))
 	env.api.config.Paths.AltDAGsDir = library
-	env.api.projectRequests = &projectaccess.Checker{}
-	env.api.projectAPIs = func(project.Project) (*API, bool) { return env.api, true }
+	env.api.namespaceRequests = &namespaceaccess.Checker{}
+	env.api.namespaceAPIs = func(namespace.Namespace) (*API, bool) { return env.api, true }
 	dag := &ir.DAG{Location: file}
 
 	require.NoError(t, env.api.requireLibraryWrite(asSubject("alice"), "report.yaml", dag))
@@ -589,6 +791,117 @@ func TestExternalLibraryWrite(t *testing.T) {
 // the identity middleware leaves it for the handlers.
 func asSubject(sub string) context.Context {
 	return extauthz.WithSubject(context.Background(), extauthz.Subject{Type: extauthz.SubjectTypeUser, ID: sub})
+}
+
+// oneConnection is a store whose every name finds conn.
+type oneConnection struct {
+	connection.Store
+	conn *connection.Connection
+}
+
+func (s oneConnection) Get(context.Context, connection.Key) (*connection.Connection, error) {
+	return s.conn, nil
+}
+
+// Reading the setup of an identity creates the server's first key only for a
+// caller whom the PDP lets write connections.
+func TestExternalIdentityKey(t *testing.T) {
+	t.Parallel()
+	env := newExternalTestEnv(t, "alice connections.write namespace:default")
+	keys := &identitytest.KeyStore{}
+	env.api.identity = identity.NewPublisher(identity.NewMinter(keys, identity.Server{
+		ID:       identitytest.ServerID("0f9ad1c1-5c8e-4e0b-9d3c-7a1c2b3d4e5f"),
+		Licensed: func(context.Context) (bool, error) { return true, nil },
+	}))
+	env.api.config.ConnectionsEnabled = true
+	env.api.connectEngine = &connect.Engine{}
+	env.api.connectionStore = oneConnection{conn: &connection.Connection{
+		Name: "warehouse", Provider: connection.ProviderVault, Grant: connection.GrantWorkloadIdentity,
+		Identity: &ir.IdentityTarget{
+			Provider: ir.IdentityProviderVault, Audience: "vault", Scope: ir.IdentityScopeNamespace,
+			Vault: &ir.VaultIdentity{Address: "https://vault.example.com", Role: "etl"},
+		},
+	}}
+	request := generatedapi.GetIdentitySetupRequestObject{Body: &generatedapi.IdentityRequest{Identity: new("warehouse")}}
+	setup := func(sub string) generatedapi.GetIdentitySetup200JSONResponse {
+		resp, err := env.api.GetIdentitySetup(asSubject(sub), request)
+		require.NoError(t, err)
+		return resp.(generatedapi.GetIdentitySetup200JSONResponse)
+	}
+
+	// Without a decision nobody was refused, so the request fails.
+	setDown := func(down bool) {
+		env.pdp.mu.Lock()
+		defer env.pdp.mu.Unlock()
+		env.pdp.down = down
+	}
+	setDown(true)
+	_, err := env.api.GetIdentitySetup(asSubject("alice"), request)
+	require.Equal(t, errExternalUnavailable, err)
+	setDown(false)
+
+	// The policy knows no admin, so nobody reads why the server cannot sign.
+	publisher := env.api.identity
+	env.api.identity = identity.NewPublisher(identity.NewMinter(keys, identity.Server{
+		ID:       identitytest.ServerID("0f9ad1c1-5c8e-4e0b-9d3c-7a1c2b3d4e5f"),
+		Licensed: func(context.Context) (bool, error) { return false, errors.New("read license.json") },
+	}))
+	require.NotContains(t, *setup("alice").Error, "license.json")
+	env.api.identity = publisher
+
+	refused := setup("bob")
+	require.Equal(t, new(generatedapi.IdentitySetupErrorCodeNoKey), refused.ErrorCode)
+	require.NotNil(t, refused.Subject)
+	require.Nil(t, refused.Cli)
+	_, err = keys.Keys(t.Context())
+	require.ErrorIs(t, err, identity.ErrNoKeySet)
+
+	require.NotNil(t, setup("alice").Cli)
+	require.NotNil(t, setup("bob").Cli)
+	require.Equal(t, []string{
+		"bob connections.write namespace:default",
+		"alice connections.write namespace:default",
+	}, env.pdp.questions(), "a key that exists needs no right to create one")
+}
+
+// The policy lets a caller read a DAG, and was not asked about connections, which
+// the setup that tells whether the server is connected needs.
+func TestExternalDAGIdentityErrorCode(t *testing.T) {
+	t.Parallel()
+	env := newExternalTestEnv(t, "alice workflows.read workflow:default/nightly")
+	env.api.identityProber = &probe.Prober{Server: identity.Server{
+		Licensed: func(context.Context) (bool, error) { return false, nil },
+	}}
+	codeFor := func(ctx context.Context) *generatedapi.IdentitySetupErrorCode {
+		details := &generatedapi.DAGDetails{Identities: &[]generatedapi.DAGIdentity{{Name: "warehouse"}}}
+		env.api.setIdentityErrorCode(ctx, details)
+		return details.IdentityErrorCode
+	}
+	require.Nil(t, codeFor(asSubject("alice")))
+	require.Equal(t, new(generatedapi.IdentitySetupErrorCodeNotConnected), codeFor(t.Context()))
+	require.Empty(t, env.pdp.questions())
+}
+
+// The policy is asked about a DAG by the name in the request, so a spelling that
+// only a file system without case finds reaches no DAG.
+func TestExternalIdentityDAGSpelling(t *testing.T) {
+	t.Parallel()
+	env := newExternalTestEnv(t)
+	dir := t.TempDir()
+	file := filepath.Join(dir, "nightly.yaml")
+	require.NoError(t, os.WriteFile(file, []byte("steps: [{run: 'true'}]\n"), 0o600))
+	if !fileutil.IsCaseInsensitiveFS(file) {
+		t.Skip("the file system tells names apart by case")
+	}
+	env.api.dagRepository = testutil.NewFileDAGRepository(dir)
+
+	_, err := env.api.identityDAG(asSubject("alice"), "nightly")
+	require.NoError(t, err)
+	_, err = env.api.identityDAG(asSubject("alice"), "Nightly")
+	var refused *Error
+	require.ErrorAs(t, err, &refused)
+	require.Equal(t, http.StatusNotFound, refused.HTTPStatus)
+	require.NotContains(t, refused.Message, "nightly")
 }
 
 // An edit retry records its run under the name its spec or dagName gives,
@@ -640,7 +953,7 @@ func TestExternalOperationsCoverAPI(t *testing.T) {
 	opts, err := (&API{config: cfg}).buildAuthOptions("/api/v1")
 	require.NoError(t, err)
 	isPublic := frontendauth.PublicPathMatcher(opts)
-	takes := newProjectOperations(swagger).takes
+	takes := newNamespaceOperations(swagger).takes
 	derived := derivedExternalChecks(swagger)
 	pathParam := regexp.MustCompile(`\{[^}]+\}`)
 
@@ -660,7 +973,12 @@ func TestExternalOperationsCoverAPI(t *testing.T) {
 			for _, check := range checks {
 				switch check.scope {
 				case scopeServer:
-					require.Falsef(t, takes[id], "%s takes project but is checked on the server", id)
+					require.Falsef(t, takes[id], "%s takes namespace but is checked on the server", id)
+					require.NotContainsf(t, path, "{namespace}", "%s names its namespace in its path but is checked on the server", id)
+				case scopeNamespace:
+					require.NotContainsf(t, path, "{namespace}", "%s names its namespace in its path but is checked on the namespace of its query", id)
+				case scopePathNamespace:
+					require.Containsf(t, path, "{namespace}", "%s is checked on the namespace of a path that names none", id)
 				case scopeWorkflow:
 					require.Containsf(t, path, "{fileName}", "%s is checked on the workflow of a fileName it lacks", id)
 				case scopeRun:
@@ -669,8 +987,12 @@ func TestExternalOperationsCoverAPI(t *testing.T) {
 					requireRunAsName(t, id)
 				case scopeModelChoicesWorkflow:
 					require.Equalf(t, "ListModelChoices", id, "%s is checked on the workflow of a dag query parameter it lacks", id)
-				case scopeProject, scopeNewWorkflow, scopeRenamedWorkflow, scopeValidatedWorkflow:
-					// These fit any path: they read the project or the body.
+				case scopeIdentityWorkflow:
+					require.Containsf(t, []string{"GetIdentitySetup", "TestIdentity"}, id, "%s is checked on the DAG of an identity it does not take", id)
+				case scopeIdentityTarget:
+					require.Containsf(t, []string{"CreateConnection", "UpdateConnection"}, id, "%s is checked on the target of a connection it does not set", id)
+				case scopeNewWorkflow, scopeRenamedWorkflow, scopeValidatedWorkflow:
+					// These fit any path: they read the namespace or the body.
 				}
 			}
 		}

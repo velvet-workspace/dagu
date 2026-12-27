@@ -53,7 +53,7 @@ type Webhooks interface {
 	GetByID(ctx context.Context, id string) (*auth.Webhook, error)
 }
 
-// Runs starts the runs deliveries ask for, in the project of the webhook
+// Runs starts the runs deliveries ask for, in the namespace of the webhook
 // that took the delivery.
 type Runs interface {
 	// DAG loads the DAG wh starts.
@@ -70,9 +70,9 @@ type Runs interface {
 // ErrInvalidRun marks a run the DAG or the delivery cannot start.
 var ErrInvalidRun = errors.New("the run cannot start")
 
-// ErrUnavailable marks a delivery whose webhook's project cannot take it
+// ErrUnavailable marks a delivery whose webhook's namespace cannot take it
 // now; it waits at the relay.
-var ErrUnavailable = errors.New("the webhook's project cannot take the delivery now")
+var ErrUnavailable = errors.New("the webhook's namespace cannot take the delivery now")
 
 // errNoHooksAllowed means the ticket allows none of the public URLs, which
 // connecting again soon does not change.
@@ -87,7 +87,7 @@ type Config struct {
 	Store       Store
 	Runs        Runs
 	// HTTPClient reaches Dagu Cloud; nil means a client with a 30-second
-	// timeout.
+	// timeout that follows no redirect.
 	HTTPClient *http.Client
 	Hello      cloudrelay.Hello
 	// MaxPayloadSize bounds a body that starts a run, as for local webhook
@@ -134,7 +134,7 @@ type Service struct {
 // New creates a Service.
 func New(cfg Config) *Service {
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: requestTimeout}
+		cfg.HTTPClient = license.NewHTTPClient(requestTimeout)
 	}
 	return &Service{cfg: cfg, timing: defaultTiming}
 }

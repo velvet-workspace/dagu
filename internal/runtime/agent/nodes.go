@@ -101,7 +101,7 @@ type nodeBinding struct {
 	connects bool
 }
 
-// lookupBoundNode reads the node a bound run runs on from the project's
+// lookupBoundNode reads the node a bound run runs on from the namespace's
 // nodes. A run bound to a worker node runs only on that worker, and its
 // steps run there, so it reaches no node over SSH. It returns nil for a run
 // that is not bound.
@@ -126,7 +126,7 @@ func (a *Agent) lookupBoundNode(ctx context.Context) (*nodeBinding, error) {
 	node := find(a.boundNode)
 	switch {
 	case node == nil:
-		return nil, fmt.Errorf("node %q is not in the project's inventories", a.boundNode)
+		return nil, fmt.Errorf("node %q is not in the namespace's inventories", a.boundNode)
 	case node.Kind == inventory.NodeKindWorker && !a.runsOnWorker(node.Name):
 		return nil, fmt.Errorf("the run is bound to worker node %q, so it runs only on that worker", node.Name)
 	case node.Kind == inventory.NodeKindWorker:
@@ -137,13 +137,19 @@ func (a *Agent) lookupBoundNode(ctx context.Context) (*nodeBinding, error) {
 	case node.Disabled:
 		return nil, fmt.Errorf("node %q is disabled", node.Name)
 	}
+	if node.Kind == inventory.NodeKindSSH {
+		steps := allSteps(a.dag)
+		if i := slices.IndexFunc(steps, func(step ir.Step) bool { return isCommandStep(step) && step.Sandbox != nil }); i >= 0 {
+			return nil, fmt.Errorf("step %q cannot run in a sandbox: the run is bound to node %q, where its command runs", steps[i].Name, node.Name)
+		}
+	}
 	binding := &nodeBinding{
 		node:     *node,
 		connects: node.Kind == inventory.NodeKindSSH && slices.ContainsFunc(allSteps(a.dag), reachesNode),
 	}
 	if node.Bastion != "" {
 		if binding.bastion = find(node.Bastion); binding.bastion == nil {
-			return nil, fmt.Errorf("bastion %q of node %q is not in the project's inventories", node.Bastion, node.Name)
+			return nil, fmt.Errorf("bastion %q of node %q is not in the namespace's inventories", node.Bastion, node.Name)
 		}
 	}
 	if err := checkNodeReferences(a.dag, binding.valueNode()); err != nil {
@@ -273,7 +279,8 @@ func isCommandStep(step ir.Step) bool {
 }
 
 // onNode returns a copy of dag whose command steps run over SSH, as
-// DAG-level ssh makes them. dag is left unchanged.
+// DAG-level ssh makes them, and so outside the sandbox of the DAG (Spec 117).
+// dag is left unchanged.
 func onNode(dag *ir.DAG) *ir.DAG {
 	bound := dag.Clone()
 	bound.Steps = routeSteps(dag.Steps)
@@ -302,6 +309,7 @@ func routeSteps(steps []ir.Step) []ir.Step {
 func routeStep(step ir.Step) ir.Step {
 	if isCommandStep(step) {
 		step.ExecutorConfig.Type = "ssh"
+		step.InheritsSandbox = false
 	}
 	if step.Foreach != nil {
 		foreach := *step.Foreach

@@ -59,21 +59,30 @@ func (h *Handler) authorizeStepSecretReference(
 	if !attemptMayFetchSecret(runStatus.Status) {
 		return stepSecretDenied(stepName, ref.Name, fmt.Sprintf("the attempt has the final status %s", runStatus.Status))
 	}
-	if final, ended := stepFinalStatus(dag, runStatus, stepName); ended {
+	if final, ended := attemptStepFinalStatus(dag, runStatus, stepName); ended {
 		return stepSecretDenied(stepName, ref.Name, fmt.Sprintf("the step has the final status %s", final))
 	}
 	return nil
 }
 
-// stepFinalStatus returns the final status of the step of dag in the status
-// of its attempt, and whether the step has one that ends its access.
-func stepFinalStatus(dag *ir.DAG, runStatus *ir.DAGRunStatus, stepName string) (ir.NodeStatus, bool) {
+// attemptStepFinalStatus is stepFinalStatus for the status of an attempt, whose
+// process runs dag or its parent.
+func attemptStepFinalStatus(dag *ir.DAG, attemptStatus *ir.DAGRunStatus, stepName string) (ir.NodeStatus, bool) {
 	// The status of the attempt holds the steps of its own DAG only. A step of a
 	// child DAG that runs in the same process has its status in the child run,
 	// which the request does not name, so only the attempt is checked for it.
-	if runStatus.Name != "" && runStatus.Name != dag.Name {
+	if attemptStatus.Name != "" && attemptStatus.Name != dag.Name {
 		return 0, false
 	}
+	if !reportedByWorker(attemptStatus) {
+		return 0, false
+	}
+	return stepFinalStatus(dag, attemptStatus, stepName)
+}
+
+// stepFinalStatus returns the final status of the step of dag in runStatus, the
+// status of a run of dag, and whether the step has one that ends its access.
+func stepFinalStatus(dag *ir.DAG, runStatus *ir.DAGRunStatus, stepName string) (ir.NodeStatus, bool) {
 	// The agent of an agent DAG can run an action, a step of dag.Steps, again
 	// while the attempt runs, and the request comes before the worker reports
 	// the new run, so the last status of an action is not final. A handler
@@ -81,7 +90,9 @@ func stepFinalStatus(dag *ir.DAG, runStatus *ir.DAGRunStatus, stepName string) (
 	if dag.IsAgent() && slices.ContainsFunc(dag.Steps, func(s ir.Step) bool { return s.Name == stepName }) {
 		return 0, false
 	}
-	if node := statusNode(runStatus, stepName); node != nil && !nodeMayFetchSecret(node.Status) {
+	// A step that waits to run again keeps the status of its last execution
+	// until the worker reports the new one, which is after the request.
+	if node := statusNode(runStatus, stepName); node != nil && !node.RetryQueued && !nodeMayFetchSecret(node.Status) {
 		return node.Status, true
 	}
 	return 0, false
@@ -104,7 +115,7 @@ func attemptMayFetchSecret(s ir.Status) bool {
 // as its attempt can. An unknown status is final.
 func nodeMayFetchSecret(s ir.NodeStatus) bool {
 	switch s {
-	case ir.NodeNotStarted, ir.NodeRunning, ir.NodeRetrying, ir.NodeWaiting:
+	case ir.NodeNotStarted, ir.NodeRunning, ir.NodeRetrying, ir.NodeWaiting, ir.NodeOnHold:
 		return true
 	case ir.NodeFailed, ir.NodeAborted, ir.NodeSucceeded, ir.NodeSkipped,
 		ir.NodePartiallySucceeded, ir.NodeRejected:

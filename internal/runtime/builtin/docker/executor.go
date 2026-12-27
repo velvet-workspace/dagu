@@ -184,7 +184,7 @@ func (e *docker) Run(ctx context.Context) error {
 	// Wrap stderr with a tail writer to capture recent output for inclusion in
 	// error messages. Use encoding from DAGContext to properly decode non-UTF-8 output.
 	env := runtime.GetEnv(ctx)
-	tw := executor.NewTailWriterWithEncoding(e.stderr, 0, env.LogEncodingCharset)
+	tw := runtime.NewOutputTail(ctx, e.stderr)
 	e.stderr = tw
 
 	// Only use DAG-level container client if this step does NOT have its own container config.
@@ -240,6 +240,8 @@ func (e *docker) Run(ctx context.Context) error {
 // runInExistingContainer executes commands in an existing container from context.
 func (e *docker) runInExistingContainer(ctx context.Context, cli *Client, tw *executor.TailWriter) error {
 	execOpts := nativeExecOptions()
+	execOpts.Identity = runtime.GetEnv(ctx).Identity
+	defer cli.RemoveIdentityConfig(ctx, execOpts.Identity)
 
 	// If no commands, run with empty command (use image default)
 	if len(e.step.Commands) == 0 {
@@ -253,7 +255,7 @@ func (e *docker) runInExistingContainer(ctx context.Context, cli *Client, tw *ex
 
 	// Execute each command sequentially
 	for i, cmdEntry := range e.step.Commands {
-		cmd := e.buildCommand(cmdEntry)
+		cmd := containerCommand(cli.cfg.Shell, cmdEntry)
 
 		logger.Debug(ctx, "Docker executor: executing command in existing container",
 			slog.Int("commandIndex", i+1),
@@ -299,7 +301,7 @@ func (e *docker) runInNewContainer(ctx context.Context, cli *Client, tw *executo
 
 	// For single command, use the simple Run approach
 	if len(e.step.Commands) == 1 {
-		cmd := e.buildCommand(e.step.Commands[0])
+		cmd := containerCommand(e.cfg.Shell, e.step.Commands[0])
 		cmd = wrapCommandWithShell(e.cfg.Shell, cmd)
 
 		logger.Debug(ctx, "Docker executor: calling container.Run for single command",
@@ -342,7 +344,7 @@ func (e *docker) runInNewContainer(ctx context.Context, cli *Client, tw *executo
 		default:
 		}
 
-		cmd := e.buildCommandRaw(cmdEntry)
+		cmd := containerCommand(e.cfg.Shell, cmdEntry)
 
 		logger.Debug(ctx, "Docker executor: executing command",
 			slog.Int("commandIndex", i+1),
@@ -383,19 +385,14 @@ func (e *docker) setExitCode(code int) {
 	e.mu.Unlock()
 }
 
-// buildCommand builds a command slice from a CommandEntry, applying shell wrapping if configured.
-// This method is used when executing in an existing container where shell wrapping is needed.
-func (e *docker) buildCommand(cmdEntry ir.CommandEntry) []string {
-	// For shell wrapping, use CmdWithArgs (original string) instead of reconstructed array
-	// This preserves quoting and matches command executor behavior
-	if e.cfg != nil && len(e.cfg.Shell) > 0 && cmdEntry.CmdWithArgs != "" {
+// containerCommand returns the command that a container runs for cmdEntry.
+// shell is the shell of that container. With one, the command is a single
+// element, the text as written, because the quotes in it are for the shell.
+// Without one, it is the program and its arguments.
+func containerCommand(shell []string, cmdEntry ir.CommandEntry) []string {
+	if len(shell) > 0 && cmdEntry.CmdWithArgs != "" {
 		return []string{cmdEntry.CmdWithArgs}
 	}
-	return e.buildCommandRaw(cmdEntry)
-}
-
-// buildCommandRaw builds a command slice from a CommandEntry without shell consideration.
-func (e *docker) buildCommandRaw(cmdEntry ir.CommandEntry) []string {
 	if cmdEntry.Command == "" {
 		return nil
 	}
@@ -461,6 +458,7 @@ func newDocker(ctx context.Context, step ir.Step) (executor.Executor, error) {
 
 	if cfg != nil {
 		env := runtime.GetEnv(ctx)
+		cfg.Identity = env.Identity
 		if env.DAG != nil && env.DAG.Resources.HasLimits() &&
 			!ApplyResourceLimitsToConfig(cfg, env.DAG.Resources.Limits) {
 			logger.Warn(ctx, "Resource limits requested but cannot be applied to an existing container")
@@ -650,6 +648,7 @@ func init() {
 		Command:          true,
 		MultipleCommands: true,
 		Container:        true,
+		Identity:         true,
 		CommandContext: func(ctx context.Context, step ir.Step) cmnvalue.CommandContext {
 			return cmnvalue.CommandContext{
 				Target:          cmnvalue.CommandTargetDocker,
@@ -657,6 +656,7 @@ func init() {
 			}
 		},
 		// Env vars are expanded on host before passing to container (default behavior)
+		ConfigWarnings: configWarnings,
 	}
 	executor.RegisterExecutor("docker", newDocker, nil, caps)
 	executor.RegisterExecutor("container", newDocker, nil, caps)

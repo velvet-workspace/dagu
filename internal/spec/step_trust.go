@@ -23,7 +23,14 @@ import (
 
 // stepTrustKeys are the keys that a foreach body step and the block defaults
 // cannot have.
-var stepTrustKeys = []string{"secrets"}
+var stepTrustKeys = []string{"secrets", identityKey}
+
+// defaultsTrustHints tells, for each of stepTrustKeys, where to set the key
+// in place of the block defaults.
+var defaultsTrustHints = map[string]string{ //nolint:gosec // keys of the DAG YAML, not credentials
+	"secrets":   "set it on each step",
+	identityKey: "set it on the DAG",
+}
 
 // buildStepTrust sets the key secrets of the built step.
 func buildStepTrust(s *step, result *ir.Step) ir.ErrorList {
@@ -33,17 +40,23 @@ func buildStepTrust(s *step, result *ir.Step) ir.ErrorList {
 	return nil
 }
 
+// foreachTrustHints tells what to write in place of each of stepTrustKeys on a
+// step of a foreach body.
+var foreachTrustHints = map[string]string{
+	identityKey: foreachIdentityHint + ", or, for no identity, set identity: false on the foreach step",
+}
+
 // rejectStepTrustKeys returns an error when raw, the block at field, has a key
 // of stepTrustKeys in any letter case, as the step decoder matches keys. where
-// names the place for the error, and hint ends it when it is not empty.
-func rejectStepTrustKeys(field string, raw map[string]any, where, hint string) error {
+// names the place for the error, and the hint of the key, if any, ends it.
+func rejectStepTrustKeys(field string, raw map[string]any, where string, hints map[string]string) error {
 	for _, key := range stepTrustKeys {
 		for rawKey, value := range raw {
 			if !strings.EqualFold(rawKey, key) {
 				continue
 			}
 			message := fmt.Sprintf("the key %q is not valid in %s", rawKey, where)
-			if hint != "" {
+			if hint := hints[key]; hint != "" {
 				message += "; " + hint
 			}
 			return ir.NewValidationError(field+"."+rawKey, value, errors.New(message))
@@ -103,8 +116,8 @@ func stepsByPath(steps []trustStep) map[string]*ir.Step {
 	return byPath
 }
 
-// foreachBodyTrustErrors rejects the key secrets on each step of the body of
-// a foreach step, at any depth. A body step can get them from
+// foreachBodyTrustErrors rejects the keys of stepTrustKeys on each step of the
+// body of a foreach step, at any depth. A body step can get them from
 // a custom action template, which the raw key check of the body does not see.
 // It also rejects agent.run in the body: Spec 091 does not define an agent
 // node there.
@@ -120,6 +133,10 @@ func foreachBodyTrustErrors(path string, step *ir.Step) ir.ErrorList {
 			errs = append(errs, ir.NewValidationError(bodyPath+".secrets", body.Secrets,
 				errors.New(`the key "secrets" is not valid in a step of foreach.steps`)))
 		}
+		if body.Identities != nil {
+			errs = append(errs, ir.NewValidationError(bodyPath+"."+identityKey, nil,
+				fmt.Errorf("the key %q is not valid in a step of foreach.steps; %s", identityKey, foreachTrustHints[identityKey])))
+		}
 		if body.AgentRun != nil {
 			errs = append(errs, ir.NewValidationError(bodyPath+".action", nil,
 				errors.New("agent.run is not supported in a step of foreach.steps")))
@@ -130,9 +147,10 @@ func foreachBodyTrustErrors(path string, step *ir.Step) ir.ErrorList {
 }
 
 // validateStepTrust checks the rules of Spec 103 that need the whole DAG and
-// sets dag.SecretStepScope. writtenEnv is the DAG's own env as the YAML writes
-// it.
-func validateStepTrust(dag *ir.DAG, writtenEnv types.EnvValue) ir.ErrorList {
+// sets dag.SecretStepScope. writtenEnv is the env of the base config and then of
+// the DAG, as the YAML writes them. paramDefs are the params of both in the same
+// order; dag.ParamDefs has only those of the DAG when it declares any.
+func validateStepTrust(dag *ir.DAG, writtenEnv types.EnvValue, paramDefs []ir.ParamDef) ir.ErrorList {
 	var errs ir.ErrorList
 	declared := make(map[string]struct{}, len(dag.Secrets))
 	for _, secret := range dag.Secrets {
@@ -186,8 +204,8 @@ func validateStepTrust(dag *ir.DAG, writtenEnv types.EnvValue) ir.ErrorList {
 	if !dag.SharedValuesReadNoSecret() || len(declared) == 0 {
 		return errs
 	}
-	fields := withWrittenEnv(ReferenceFields(dag), dag, writtenEnv)
-	fields = append(fields, paramFields(dag)...)
+	fields := ReferenceFields(withWrittenEnv(dag, writtenEnv))
+	fields = append(fields, paramFields(paramDefs)...)
 	fields = append(fields, taskFields(dag)...)
 	errs = append(errs, validateSecretReferences(dag, fields, steps)...)
 	if dag.SecretStepScope {
@@ -326,33 +344,23 @@ func eachString(v reflect.Value, visit func(string)) {
 	}
 }
 
-// withWrittenEnv returns fields with the DAG's own env entries as written.
-// Loading resolves them from the process environment, which holds the value of
-// an env secret, so a loaded value may no longer name the secret it read.
-func withWrittenEnv(fields []ReferenceField, dag *ir.DAG, writtenEnv types.EnvValue) []ReferenceField {
-	entries := writtenEnv.Entries()
-	span := dag.RootEnvSpan
-	if !dag.EnvEvaluated || span.End-span.Start != len(entries) {
-		return fields
+// withWrittenEnv returns dag with its env as the YAML writes it. Loading
+// resolves the env from the process environment, which holds the value of an
+// env secret, so a loaded value may no longer name the secret it read.
+func withWrittenEnv(dag *ir.DAG, writtenEnv types.EnvValue) *ir.DAG {
+	written := *dag
+	written.Env = make([]string, 0, len(writtenEnv.Entries()))
+	for _, entry := range writtenEnv.Entries() {
+		written.Env = append(written.Env, entry.Key+"="+entry.Value)
 	}
-	for i, entry := range entries {
-		value := entry.Value
-		path := fmt.Sprintf("env[%d]", span.Start+i)
-		at := slices.IndexFunc(fields, func(f ReferenceField) bool { return f.OwnerStepPath == "" && f.Path == path })
-		if at >= 0 {
-			fields[at].Value = value
-		} else if value != "" {
-			fields = append(fields, ReferenceField{Path: path, Value: value, Field: cmnvalue.DAGEnvField(path), topLevelStepIndex: -1})
-		}
-	}
-	return fields
+	return &written
 }
 
-// paramFields returns the default and the eval of each DAG param as DAG-level
-// fields: a param joins the env of every step.
-func paramFields(dag *ir.DAG) []ReferenceField {
+// paramFields returns the default and the eval of each param in defs as
+// DAG-level fields: a param joins the env of every step.
+func paramFields(defs []ir.ParamDef) []ReferenceField {
 	var fields []ReferenceField
-	for i, def := range dag.ParamDefs {
+	for i, def := range defs {
 		value, _ := def.Default.(string)
 		fields = append(fields,
 			ReferenceField{Path: fmt.Sprintf("params[%d]", i), Value: value, topLevelStepIndex: -1},

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/dagucloud/dagu/v2/internal/dagrun"
+	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/google/uuid"
@@ -89,6 +91,80 @@ type EnqueueRetryOptions struct {
 	// the run. User retries wait briefly; automatic retries defer immediately.
 	// Nil skips the check.
 	Processes RunProcesses
+	// Conditions tell from the start what the queued DAG-run waits for.
+	Conditions []ir.DAGRunCondition
+}
+
+// Settle waits until the attempt that recorded a waiting status has
+// finalized it, and returns the status it finalized. A local attempt is
+// finalized once its process has exited. It waits at most timeout, checking
+// every poll.
+func Settle(
+	ctx context.Context,
+	processes RunProcesses,
+	attempt dagrun.Attempt,
+	status *ir.DAGRunStatus,
+	timeout, poll time.Duration,
+) (*ir.DAGRunStatus, error) {
+	if status == nil {
+		return nil, errors.New("status to settle is nil")
+	}
+	if status.Status != ir.Waiting || status.AttemptID == "" {
+		return status, nil
+	}
+	if attempt == nil {
+		return nil, errors.New("attempt to settle is nil")
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(poll)
+	defer ticker.Stop()
+	pause := func() error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-deadline.C:
+			return fmt.Errorf("DAG-run attempt %s did not finish within %s", status.AttemptID, timeout)
+		case <-ticker.C:
+			return nil
+		}
+	}
+	if !dispatch.IsRemoteWorkerID(status.WorkerID) {
+		if processes == nil {
+			return nil, errors.New("process store is unavailable")
+		}
+		dag, err := attempt.ReadDAG(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("read DAG: %w", err)
+		}
+		for {
+			alive, err := processes.IsAttemptAlive(ctx, dag.ProcGroup(), status.DAGRun(), status.AttemptID)
+			if err != nil {
+				return nil, fmt.Errorf("check attempt liveness: %w", err)
+			}
+			if !alive {
+				break
+			}
+			if err := pause(); err != nil {
+				return nil, err
+			}
+		}
+	}
+	for {
+		latest, err := attempt.ReadStatus(ctx)
+		if err != nil {
+			return nil, fmt.Errorf("reload status: %w", err)
+		}
+		if latest == nil {
+			return nil, errors.New("reloaded status is nil")
+		}
+		if latest.Status != ir.Waiting || latest.AttemptID != status.AttemptID || latest.FinishedAt != "" {
+			return latest, nil
+		}
+		if err := pause(); err != nil {
+			return nil, err
+		}
+	}
 }
 
 // awaitSourceRelease reports whether the execution that recorded status has
@@ -279,19 +355,8 @@ func prepareRetry(
 			}
 			snapshot := *latest
 			originalStatus = &snapshot
-			now := time.Now()
-			latest.Status = ir.Queued
-			latest.QueuedAt = nextRetryQueuedAt(latest.QueuedAt, now)
-			latest.Conditions = nil
-			// The queued attempt belongs to no process or worker until the next
-			// execution claims it; a stale owner would make it look abandoned.
-			latest.WorkerID = ""
-			latest.PID = 0
-			latest.PIDStartedAt = 0
-			latest.LeaseAt = 0
-			latest.TriggerType = ir.TriggerTypeRetry
-			latest.Resume = opts.Resume
-			latest.ResumeAdmission = nil
+			QueueCheckpoint(latest, opts.Resume)
+			latest.Conditions = opts.Conditions
 			if recoverable {
 				latest.ResumeAdmission = &ir.ResumeAdmission{ID: uuid.NewString()}
 			}
@@ -326,6 +391,28 @@ func prepareRetry(
 	}
 	return &RetryAdmission{Status: updatedStatus, repository: dagRunRepository, root: opts.RootDAGRun,
 		original: *originalStatus, queued: *updatedStatus}, nil
+}
+
+// QueueCheckpoint makes status the queued checkpoint of a run, which its next
+// attempt retries, or resumes. The status keeps the outcome that this replaces.
+func QueueCheckpoint(status *ir.DAGRunStatus, resume bool) {
+	status.KeepRetriedOutcome()
+	status.Status = ir.Queued
+	status.QueuedAt = nextRetryQueuedAt(status.QueuedAt, time.Now())
+	status.Conditions = nil
+	if status.Incomplete {
+		status.Incomplete = false
+		status.Error = ""
+	}
+	// The queued attempt belongs to no process or worker until the next
+	// execution claims it; a stale owner would make it look abandoned.
+	status.WorkerID = ""
+	status.PID = 0
+	status.PIDStartedAt = 0
+	status.LeaseAt = 0
+	status.TriggerType = ir.TriggerTypeRetry
+	status.Resume = resume
+	status.ResumeAdmission = nil
 }
 
 func nextRetryQueuedAt(previous string, now time.Time) string {
@@ -367,8 +454,11 @@ func rollbackQueuedRetry(
 				}
 			}
 			latest.Status = original.Status
+			latest.Retried = original.Retried
 			latest.QueuedAt = original.QueuedAt
 			latest.Conditions = original.Conditions
+			latest.Incomplete = original.Incomplete
+			latest.Error = original.Error
 			latest.WorkerID = original.WorkerID
 			latest.PID = original.PID
 			latest.PIDStartedAt = original.PIDStartedAt

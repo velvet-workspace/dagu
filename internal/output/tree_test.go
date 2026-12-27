@@ -397,6 +397,20 @@ func TestRenderDAGStatus_AbortedStatus(t *testing.T) {
 	require.Contains(t, output, "Result: Aborted")
 }
 
+func TestRenderDAGStatus_RunError(t *testing.T) {
+	t.Parallel()
+	dag := &ir.DAG{Name: "test-dag"}
+	status := &ir.DAGRunStatus{
+		Name:   "test-dag",
+		Status: ir.Aborted,
+		Error:  "the run is incomplete, steps not completed: c",
+	}
+
+	output := newTestRenderer().RenderDAGStatus(dag, status)
+
+	require.Contains(t, output, "Result: Aborted\nError: the run is incomplete, steps not completed: c\n")
+}
+
 func TestRenderDAGStatus_PartiallySucceededStatus(t *testing.T) {
 	t.Parallel()
 	dag := &ir.DAG{Name: "partial-dag"}
@@ -1196,6 +1210,7 @@ func TestNodeStatusToStatus(t *testing.T) {
 		{ir.NodeAborted, ir.Aborted},
 		{ir.NodePartiallySucceeded, ir.PartiallySucceeded},
 		{ir.NodeWaiting, ir.Waiting},
+		{ir.NodeOnHold, ir.Waiting},
 		{ir.NodeRejected, ir.Rejected},
 		{ir.NodeSkipped, ir.NotStarted},
 		{ir.NodeNotStarted, ir.NotStarted},

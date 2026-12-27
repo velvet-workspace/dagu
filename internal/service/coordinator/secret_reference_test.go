@@ -164,6 +164,34 @@ steps:
   - name: noop
     run: "true"
 `)))
+	require.NoError(t, dagRepository.Create(ctx, "child-file", []byte(`
+name: own-name
+labels:
+  - workspace=payments
+secrets:
+  - name: MY_SECRET
+    ref: prod/my-secret
+steps:
+  - name: noop
+    run: "true"
+`)))
+	require.NoError(t, dagRepository.Create(ctx, "called-first", []byte(`
+name: another-name
+steps:
+  - name: noop
+    run: "true"
+`)))
+	require.NoError(t, dagRepository.Create(ctx, "other", []byte(`
+name: called-first
+labels:
+  - workspace=payments
+secrets:
+  - name: MY_SECRET
+    ref: prod/my-secret
+steps:
+  - name: noop
+    run: "true"
+`)))
 	require.NoError(t, dagRepository.Create(ctx, "cycle-a", []byte(`
 name: cycle-a
 steps:
@@ -207,6 +235,24 @@ steps:
 						Name: "external",
 						SubDAG: &ir.SubDAG{
 							Name: "external-child",
+						},
+					},
+					{
+						Name: "renamed",
+						SubDAG: &ir.SubDAG{
+							Name: "child-file",
+						},
+					},
+					{
+						Name: "called-first",
+						SubDAG: &ir.SubDAG{
+							Name: "called-first",
+						},
+					},
+					{
+						Name: "other",
+						SubDAG: &ir.SubDAG{
+							Name: "other",
 						},
 					},
 					{
@@ -275,6 +321,24 @@ steps:
 	require.NoError(t, err)
 	assert.Empty(t, checkResp.GetValue())
 
+	// The run of a child file goes by the text of its call on a worker without
+	// the file, and by its DAG's name on one with it. A DAG's name comes before
+	// the text of an earlier call: only other.yaml, called called-first, has the
+	// secret.
+	for _, dagName := range []string{"child-file", "own-name", "called-first"} {
+		renamedResp, err := handler.ResolveSecretReference(ctx, &coordinatorv1.ResolveSecretReferenceRequest{
+			Name:       "MY_SECRET",
+			Ref:        "prod/my-secret",
+			Workspace:  "payments",
+			WorkerId:   "worker-1",
+			AttemptKey: attemptKey,
+			AttemptId:  attempt.ID(),
+			DagName:    dagName,
+		})
+		require.NoError(t, err, dagName)
+		assert.Equal(t, "secret-value", renamedResp.GetValue())
+	}
+
 	nestedResp, err := handler.ResolveSecretReference(ctx, &coordinatorv1.ResolveSecretReferenceRequest{
 		Name:       "MY_SECRET",
 		Ref:        "prod/my-secret",
@@ -333,15 +397,15 @@ steps:
 	require.Error(t, err)
 	assert.Equal(t, codes.PermissionDenied, status.Code(err))
 
-	// While projects are on, the workspace the DAG names adds no layer: a
-	// worker gets the project's own secret of the ref, or none.
-	projectHandler := coordinator.NewHandler(coordinator.HandlerConfig{
+	// While namespaces are on, the workspace the DAG names adds no layer: a
+	// worker gets the namespace's own secret of the ref, or none.
+	namespaceHandler := coordinator.NewHandler(coordinator.HandlerConfig{
 		SecretStore:         secretStore,
 		DAGRepository:       dagRepository,
 		DAGRunRepository:    dagRunRepository,
 		DAGRunLeaseStore:    leaseStore,
 		StaleLeaseThreshold: time.Minute,
-		ProjectsEnabled:     true,
+		NamespacesEnabled:   true,
 	})
 	request := &coordinatorv1.ResolveSecretReferenceRequest{
 		Name:       "MY_SECRET",
@@ -351,22 +415,22 @@ steps:
 		AttemptKey: attemptKey,
 		AttemptId:  attempt.ID(),
 	}
-	_, err = projectHandler.ResolveSecretReference(ctx, request)
+	_, err = namespaceHandler.ResolveSecretReference(ctx, request)
 	assert.Equal(t, codes.NotFound, status.Code(err))
-	projectSec, err := secretpkg.New(secretpkg.CreateInput{
+	namespaceSec, err := secretpkg.New(secretpkg.CreateInput{
 		Ref:          "prod/my-secret",
 		ProviderType: secretpkg.ProviderDaguManaged,
 		CreatedBy:    "test",
 	}, now)
 	require.NoError(t, err)
-	require.NoError(t, secretStore.Create(ctx, projectSec, &secretpkg.WriteValueInput{
-		Value:     "project-value",
+	require.NoError(t, secretStore.Create(ctx, namespaceSec, &secretpkg.WriteValueInput{
+		Value:     "namespace-value",
 		CreatedBy: "test",
 		CreatedAt: now,
 	}))
-	resp, err = projectHandler.ResolveSecretReference(ctx, request)
+	resp, err = namespaceHandler.ResolveSecretReference(ctx, request)
 	require.NoError(t, err)
-	assert.Equal(t, "project-value", resp.GetValue())
+	assert.Equal(t, "namespace-value", resp.GetValue())
 	resp, err = handler.ResolveSecretReference(ctx, request)
 	require.NoError(t, err)
 	assert.Equal(t, "secret-value", resp.GetValue())

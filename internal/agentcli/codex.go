@@ -53,6 +53,7 @@ func init() {
 		},
 		Agent: &Driver{
 			Preflight:     checkCodexSkills,
+			SystemDir:     codexSystemDir,
 			Build:         codexCommand,
 			Read:          parseCodexStream,
 			System:        true,
@@ -68,13 +69,63 @@ func init() {
 		// shared CODEX_HOME does not show which rollout file a turn wrote.
 		Conversation: &Conversation{
 			FindID: codexFindID,
+			IDOf:   codexIDOf,
 			Place:  codexConversationPlace,
 			Files:  codexConversationFiles,
 			// --remote keeps the session in another app server.
 			Refused: Refusal{"ephemeral", "worktree", "cloud", "remote"},
 		},
+		Sandbox: &Sandbox{
+			// The option also turns off the sandbox of codex for its
+			// commands, which OpenAI meant for a sandbox around codex. It
+			// wins over the sandbox and the approvals that --config and
+			// --profile can set.
+			Unattended: map[string]any{"dangerously-bypass-approvals-and-sandbox": true},
+			Permission: Refusal{
+				"dangerouslybypassapprovalsandsandbox", "askforapproval", "sandbox", "approveforme", "approvalsreviewer",
+				"config", "profile",
+			},
+			Release: &codexRelease,
+			// codex exec reads its key from CODEX_API_KEY, not from
+			// OPENAI_API_KEY.
+			NotSignedIn: "Not logged in. Run `codex login`",
+			KeyEnv:      "CODEX_API_KEY",
+			// codex takes the token before auth.json.
+			CredentialEnv: []string{"CODEX_ACCESS_TOKEN"},
+			// codex replaces auth.json under a lock beside the file that
+			// a link leads to, and keeps the link.
+			SignIn: &SignIn{
+				Files:   []string{"auth.json"},
+				Home:    codexHomeEnv,
+				HomeDir: codexHomeDir,
+				Args:    []string{"login", "--device-auth"},
+			},
+		},
 	})
 }
+
+// codexRelease is the static Linux build of codex that OpenAI publishes,
+// with the digests of its release.
+var codexRelease = Release{
+	Version: codexVersion,
+	Builds: []Build{
+		{
+			Arch: "amd64", URL: codexBuildURL + "codex-x86_64-unknown-linux-musl.tar.gz", Program: "codex-x86_64-unknown-linux-musl",
+			SHA256: "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008",
+		},
+		{
+			Arch: "arm64", URL: codexBuildURL + "codex-aarch64-unknown-linux-musl.tar.gz", Program: "codex-aarch64-unknown-linux-musl",
+			SHA256: "4ed8e88d543f90fb5d695303f739f3ec50a515cf1d8cf04f6c24e3d5c9b7409c",
+		},
+	},
+}
+
+const (
+	// codexVersion is the version of codexRelease.
+	codexVersion = "0.180.0"
+	// codexBuildURL is the address of the files of codexRelease.
+	codexBuildURL = "https://github.com/openai/codex/releases/download/rust-v" + codexVersion + "/"
+)
 
 // The codex adapter of Spec 093 "Adapters": an attempt of codex on a model
 // connection uses the model provider dagu, which points at the relay of the
@@ -235,6 +286,10 @@ var codexServerAuthEnv = map[string]string{BridgeServer: "TOOL_BRIDGE_AUTH", Gat
 // of a loopback MCP server with no CallTimeout: one year.
 const codexCallCeilingSec = 365 * 24 * 60 * 60
 
+// codexSystemDir is the folder of the system from which codex loads its
+// configuration, rules, hooks and skills on Linux and macOS.
+const codexSystemDir = "/etc/codex"
+
 // checkCodexHost is the HostCheck of codex: a configuration of the host
 // that codex reads beside its arguments can add an MCP server, a hook or a
 // command rule, change the model route or rank above the settings of the
@@ -257,16 +312,18 @@ func codexTelemetryArgs(endpoint string) []string {
 }
 
 // codexRequestUsage reads the event sse_event of the kind
-// response.completed, which codex exports for each model request.
+// response.completed with token counts, which codex exports for each model
+// request. It exports another one of that kind without them, for the end of
+// the stream.
 func codexRequestUsage(event TelemetryEvent) (ir.ModelUsage, bool) {
-	if event.Name != "codex.sse_event" || event.Attrs["event.kind"] != "response.completed" {
+	if event.Name != "codex.sse_event" || event.Attrs["event.kind"] != "response.completed" || event.Attrs["input_token_count"] == "" {
 		return ir.ModelUsage{}, false
 	}
 	return ir.ModelUsage{
 		Model: event.Attrs["model"], Calls: 1,
-		InputTokens: event.Int("input_token_count"), CachedInputTokens: event.Int("cached_token_count"),
-		CacheWriteTokens: event.Int("cache_write_token_count"),
-		OutputTokens:     event.Int("output_token_count"), ReasoningTokens: event.Int("reasoning_token_count"),
+		InputTokens: event.Tokens("input_token_count"), CachedInputTokens: event.Tokens("cached_token_count"),
+		CacheWriteTokens: event.Tokens("cache_write_token_count"),
+		OutputTokens:     event.Tokens("output_token_count"), ReasoningTokens: event.Tokens("reasoning_token_count"),
 	}, true
 }
 
@@ -326,7 +383,7 @@ func codexCommand(in Input) (Command, error) {
 		return Command{}, fmt.Errorf("write the config profile of codex: %w", err)
 	}
 
-	args := []string{"exec", "--json"}
+	args := slices.Concat([]string{"exec"}, in.Args, []string{"--json"})
 	if in.Turn == nil {
 		args = append(args, "--ephemeral")
 	}
@@ -603,12 +660,12 @@ const (
 
 // codexConversationPlace places the rollout files in sessions/ of the
 // CODEX_HOME that env gives codex, whatever the working directory.
-func codexConversationPlace(env []string, workDir string) (Placement, error) {
+func codexConversationPlace(env []string, _ string) (Placement, error) {
 	home, err := configDir(env, codexHomeEnv, codexHomeDir)
 	if err != nil {
 		return Placement{}, fmt.Errorf("find CODEX_HOME: %w", err)
 	}
-	return Placement{Dir: filepath.Join(home, codexSessionsDir), WorkDir: workDir}, nil
+	return Placement{Dir: filepath.Join(home, codexSessionsDir)}, nil
 }
 
 // codexFindID returns the ID of the one conversation whose rollout file is
@@ -621,9 +678,15 @@ func codexFindID(fsys fs.FS) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return codexIDOf(files)
+}
+
+// codexIDOf returns the ID of the one conversation whose rollout files
+// names holds.
+func codexIDOf(names []string) (string, error) {
 	var ids []string
-	for _, rel := range files {
-		if id, _ := codexRolloutID(rel); !slices.Contains(ids, id) {
+	for _, rel := range names {
+		if id, ok := codexRolloutID(rel); ok && !slices.Contains(ids, id) {
 			ids = append(ids, id)
 		}
 	}

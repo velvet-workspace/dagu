@@ -14,12 +14,13 @@ import React from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { Dialog, DialogContent, DialogTitle } from '@/components/ui/dialog';
 import { AppBarContext } from '@/contexts/AppBarContext';
-import { ProjectContext } from '@/contexts/ProjectContext';
+import { NamespaceContext } from '@/contexts/NamespaceContext';
 import { UserPreferencesProvider } from '@/contexts/UserPreference';
 import type { SSEState } from '@/hooks/useSSE';
 import { DAGContext } from '../../../contexts/DAGContext';
 import { PanelPlacementProvider } from '../../step-details/PanelShell';
 import { NO_ID_MESSAGE } from '@/features/visual-editor/doc/issueMessages';
+import type { VisualEditorValidation } from '@/features/visual-editor';
 import { ConnectionProviderName, ConnectionStatus } from '@/api/v1/schema';
 import { NO_CONNECTIONS, type EditorConnections } from '../connectionSchema';
 import DAGSpec from '../DAGSpec';
@@ -259,7 +260,7 @@ vi.mock('../DAGEditorWithDocs', () => ({
 type VisualProps = {
   text: string;
   onTextChange(text: string): void;
-  validation: unknown;
+  validation: VisualEditorValidation | null;
   editable: boolean;
   isDirty: boolean;
   onRevertToSave?(): void;
@@ -1153,6 +1154,34 @@ describe('DAGSpec visual view', () => {
     });
   });
 
+  // Spec 117: a new step of the visual editor starts in the sandbox that the
+  // validation of the text gives, and in none while the draft has errors,
+  // though the saved spec gave one.
+  it('passes the sandbox of a new step of the validated text', async () => {
+    vi.useFakeTimers();
+    const newStepSandboxes = { 'harness.run': { name: 'example' } };
+    mocks.post.mockResolvedValueOnce({
+      data: { valid: true, errors: [], issues: [], newStepSandboxes },
+    });
+    await renderSpec();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(visual.props?.validation?.newStepSandboxes).toEqual(
+      newStepSandboxes
+    );
+
+    mocks.post.mockResolvedValueOnce({
+      data: { valid: false, errors: ['bad'], issues: [] },
+    });
+    fireEvent.click(screen.getByText('Visual edit'));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(600);
+    });
+    expect(mocks.post).toHaveBeenCalledTimes(2);
+    expect(visual.props?.validation?.newStepSandboxes).toBeUndefined();
+  });
+
   // The type of a built DAG is the type of the base config only when its
   // text has no `type` key. Right after a user removes the key, the last
   // result still has the type that the key set.
@@ -1749,8 +1778,8 @@ describe('DAGSpec draft recovery', () => {
     ).not.toBeInTheDocument();
   });
 
-  // Two projects may each have a workflow of the same file name.
-  it('offers only the draft of the selected project', async () => {
+  // Two namespaces may each have a workflow of the same file name.
+  it('offers only the draft of the selected namespace', async () => {
     const draftText = savedSpec + '# infra draft\n';
     localStorage.setItem(
       draftKey,
@@ -1761,19 +1790,19 @@ describe('DAGSpec draft recovery', () => {
       JSON.stringify({ text: draftText, savedAt: 1 })
     );
     render(
-      <ProjectContext.Provider
+      <NamespaceContext.Provider
         value={{
           enabled: true,
-          projects: [],
+          namespaces: [],
           loaded: true,
           error: null,
-          project: 'infra',
-          selectProject: () => undefined,
+          namespace: 'infra',
+          selectNamespace: () => undefined,
           refresh: () => undefined,
         }}
       >
         {specTree()}
-      </ProjectContext.Provider>
+      </NamespaceContext.Provider>
     );
     await settle();
 

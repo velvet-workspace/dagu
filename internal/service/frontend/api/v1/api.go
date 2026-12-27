@@ -26,6 +26,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/backfill"
 	"github.com/dagucloud/dagu/v2/internal/cloudaccess"
 	"github.com/dagucloud/dagu/v2/internal/cloudconn"
+	"github.com/dagucloud/dagu/v2/internal/cloudidentity"
 	"github.com/dagucloud/dagu/v2/internal/cloudreport"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
@@ -34,6 +35,8 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/connection"
 	"github.com/dagucloud/dagu/v2/internal/connection/broker"
 	"github.com/dagucloud/dagu/v2/internal/connection/connect"
+	"github.com/dagucloud/dagu/v2/internal/connection/identity"
+	"github.com/dagucloud/dagu/v2/internal/connection/identity/probe"
 	"github.com/dagucloud/dagu/v2/internal/connection/modelcatalog"
 	"github.com/dagucloud/dagu/v2/internal/connection/toolcatalog"
 	"github.com/dagucloud/dagu/v2/internal/dagpin"
@@ -47,12 +50,12 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/launcher"
 	"github.com/dagucloud/dagu/v2/internal/license"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
 	notificationmodel "github.com/dagucloud/dagu/v2/internal/notification"
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
 	"github.com/dagucloud/dagu/v2/internal/pagination"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	profilepkg "github.com/dagucloud/dagu/v2/internal/profile"
-	"github.com/dagucloud/dagu/v2/internal/project"
 	"github.com/dagucloud/dagu/v2/internal/publicwebhook"
 	"github.com/dagucloud/dagu/v2/internal/queue"
 	"github.com/dagucloud/dagu/v2/internal/remotenode"
@@ -66,8 +69,8 @@ import (
 	frontendauth "github.com/dagucloud/dagu/v2/internal/service/frontend/auth"
 	"github.com/dagucloud/dagu/v2/internal/service/frontend/extauthz"
 	incidentservice "github.com/dagucloud/dagu/v2/internal/service/incident"
+	"github.com/dagucloud/dagu/v2/internal/service/namespaceaccess"
 	notificationservice "github.com/dagucloud/dagu/v2/internal/service/notification"
-	"github.com/dagucloud/dagu/v2/internal/service/projectaccess"
 	"github.com/dagucloud/dagu/v2/internal/service/resource"
 	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
 	"github.com/dagucloud/dagu/v2/internal/tunnel"
@@ -94,10 +97,11 @@ type API struct {
 	artifactRepository   *persis.ArtifactRepository
 	dagRunMgr            runtime.Manager
 	queueStore           queue.QueueStore
-	sharedQueues         queue.SharedQueues // Queues defined in config.yaml, while projects are on
+	sharedQueues         queue.SharedQueues // Queues defined in config.yaml, while namespaces are on
 	procRepository       processRepository
 	dagRunLeaseStore     dispatch.DAGRunLeaseStore
 	workerHeartbeatStore dispatch.WorkerHeartbeatStore
+	workerCertificates   persis.WorkerCertificateStore
 	remoteNodeResolver   *remotenode.Resolver
 	remoteNodeStore      remotenode.Store
 	logEncodingCharset   string
@@ -128,6 +132,12 @@ type API struct {
 	secretStore          secretpkg.Store
 	connectionStore      connection.Store
 	cloud                *cloudconn.Client
+	identity             *identity.Publisher
+	identityUploader     *cloudidentity.Uploader
+	identityProber       *probe.Prober
+	sandboxes            ServerSandboxHost // nil while the server serves no sandboxes
+	workerSandboxes      WorkerSandboxes   // nil without the sandboxes of workers
+	sandboxEndWait       time.Duration     // how long a stop or a deletion waits for the end
 	storedConnections    func() (connection.Store, error)
 	connectEngine        *connect.Engine
 	toolCatalog          *toolcatalog.Reader
@@ -144,24 +154,24 @@ type API struct {
 	workerNodeStore      inventory.WorkerNodeStore
 	licenseManager       *license.Manager
 	publicWebhookStore   publicwebhook.Store
-	webhookProjects      WebhookProjects
+	webhookNamespaces    WebhookNamespaces
 	cloudReport          CloudReportService
 	cloudAccess          CloudAccessService
 	apiKeyWriteMu        sync.Mutex // Serializes API key writes, so each checks the state it changes
 	workspaceStore       workspace.Store
-	projectAccess        *projectaccess.Checker
-	projectLifecycle     ProjectLifecycle
-	runLogDir            string                 // Logs of the runs that the API queues
-	runArtifactDir       string                 // Artifacts of the runs that the API queues
-	baseConfigFallback   []string               // The base config while paths.base_config does not exist
-	projectRequests      *projectaccess.Checker // Decides the projects a request may name
-	projectAPIs          func(project.Project) (*API, bool)
-	libraryAPIs          func(project.Project) (*API, bool)
-	projectDAGs          func(project.Project) (*persis.DAGRepository, bool)
-	routesOnce           sync.Once // Builds routes, which serve the API while projects are on
+	namespaceAccess      *namespaceaccess.Checker
+	namespaceLifecycle   NamespaceLifecycle
+	runLogDir            string                   // Logs of the runs that the API queues
+	runArtifactDir       string                   // Artifacts of the runs that the API queues
+	baseConfigFallback   []string                 // The base config while paths.base_config does not exist
+	namespaceRequests    *namespaceaccess.Checker // Decides the namespaces a request may name
+	namespaceAPIs        func(namespace.Namespace) (*API, bool)
+	libraryAPIs          func(namespace.Namespace) (*API, bool)
+	namespaceDAGs        func(namespace.Namespace) (*persis.DAGRepository, bool)
+	routesOnce           sync.Once // Builds routes, which serve the API while namespaces are on
 	routes               http.Handler
 	a2aOnce              sync.Once        // Builds a2aAgents on first use
-	a2aAgents            *a2apub.Registry // The A2A publishing files of the API's project
+	a2aAgents            *a2apub.Registry // The A2A publishing files of the API's namespace
 	a2aErr               error            // Why a2aAgents could not be built
 	leaseStaleThreshold  time.Duration
 	runSortDAGLimit      int
@@ -313,7 +323,6 @@ type AuthService interface {
 	HasWebhookStore() bool
 	EnablePublicWebhook(ctx context.Context, dagName string) (*auth.Webhook, error)
 	DisablePublicWebhook(ctx context.Context, dagName string) (*auth.Webhook, error)
-	RenameWebhook(ctx context.Context, oldName, newName string) error
 	RegeneratePublicWebhookToken(ctx context.Context, dagName string) (*auth.Webhook, error)
 	ConfigurePublicWebhookSender(ctx context.Context, dagName string, input authservice.PublicWebhookSenderInput) (*authservice.PublicWebhookSenderResult, error)
 	// Setup
@@ -586,7 +595,7 @@ func WithBaseConfigFallback(files ...string) APIOption {
 }
 
 // WithRunDirs sets the directories of the logs and artifacts of the runs
-// that the API queues, which are the default project's. Without it, they
+// that the API queues, which are the default namespace's. Without it, they
 // are paths.log_dir and paths.artifact_dir.
 func WithRunDirs(logDir, artifactDir string) APIOption {
 	return func(a *API) {
@@ -594,11 +603,11 @@ func WithRunDirs(logDir, artifactDir string) APIOption {
 	}
 }
 
-// WithProjectAccess sets the project access checker. Setting it turns on the
-// API surface of projects, which stays off while projects are off.
-func WithProjectAccess(c *projectaccess.Checker) APIOption {
+// WithNamespaceAccess sets the namespace access checker. Setting it turns on the
+// API surface of namespaces, which stays off while namespaces are off.
+func WithNamespaceAccess(c *namespaceaccess.Checker) APIOption {
 	return func(a *API) {
-		a.projectAccess = c
+		a.namespaceAccess = c
 	}
 }
 
@@ -670,11 +679,19 @@ func WithDAGRunLeaseStore(store dispatch.DAGRunLeaseStore) APIOption {
 }
 
 // WithSharedQueues sets the store of the queues defined in config.yaml,
-// which every project shares while projects are on. The queue paths read
-// those queues' runs of every project the caller can see from it.
+// which every namespace shares while namespaces are on. The queue paths read
+// those queues' runs of every namespace the caller can see from it.
 func WithSharedQueues(store queue.SharedQueues) APIOption {
 	return func(a *API) {
 		a.sharedQueues = store
+	}
+}
+
+// WithWorkerCertificateStore sets the records that tell which workers are in
+// removal, and so take no more runs.
+func WithWorkerCertificateStore(store persis.WorkerCertificateStore) APIOption {
+	return func(a *API) {
+		a.workerCertificates = store
 	}
 }
 
@@ -733,10 +750,16 @@ func New(
 		defaultExecMode:     cfg.DefaultExecMode,
 		leaseStaleThreshold: dagrun.DefaultStaleLeaseThreshold,
 		runSortDAGLimit:     maxRunSortDAGs,
+		sandboxEndWait:      sandboxEndWait,
 	}
-	// Child commands address the project whose runs drm handles.
-	if name := drm.Project(); name != "" {
-		a.subCmdBuilder = a.subCmdBuilder.ForProject(name)
+	if cc != nil {
+		a.dagRunMgr = drm.WithWorkerBell(func(ctx context.Context, run *ir.DAGRunStatus, op string) error {
+			return coordinator.RingRun(ctx, cc, run, op)
+		})
+	}
+	// Child commands address the namespace whose runs drm handles.
+	if name := drm.Namespace(); name != "" {
+		a.subCmdBuilder = a.subCmdBuilder.ForNamespace(name)
 	}
 	// A nil service must leave the field nil, not a typed nil.
 	if rs != nil {
@@ -818,18 +841,20 @@ func (a *API) ConfigureRoutes(ctx context.Context, r chi.Router, writeTimeout ti
 
 	r.Group(func(r chi.Router) {
 		r.Use(a.restAuditSeedMiddleware())
-		r.Use(frontendauth.ClientIPMiddleware())
-		r.Use(frontendauth.LoginRateLimitMiddleware(loginPath))
+		r.Use(frontendauth.LoginRateLimitMiddleware(loginPath, a.tunnelLoginLimit()))
 		r.Use(stepLogDownloadFormAuth(mountedAPIPath))
 		r.Use(frontendauth.Middleware(authOptions))
 		r.Use(a.externalIdentityMiddleware(frontendauth.PublicPathMatcher(authOptions)))
 		r.Use(a.restAuditSubjectMiddleware())
-		r.Use(a.projectsOffMiddleware(mountedAPIPath))
+		r.Use(a.namespacesOffMiddleware(mountedAPIPath))
 		r.Use(a.hideDesktopRoutes(mountedAPIPath))
 		r.Use(remoteNodeAuthorization)
 		r.Use(workerAccessAuthorization)
 		if !a.config.ConnectionsEnabled {
 			r.Use(hideConnectionRoutes(mountedAPIPath))
+		}
+		if !a.sandboxesOn() {
+			r.Use(hideSandboxRoutes(mountedAPIPath))
 		}
 		r.Use(humanTaskInputMiddleware(mountedAPIPath))
 		r.Use(inventoryBodyMiddleware(mountedAPIPath))
@@ -839,7 +864,7 @@ func (a *API) ConfigureRoutes(ctx context.Context, r chi.Router, writeTimeout ti
 			r.Use(a.createValidatorMiddleware(swagger))
 		}
 		r.Use(logDownloadDeadline(mountedAPIPath))
-		if a.projectAPIs != nil {
+		if a.namespaceAPIs != nil {
 			r.Use(refuseRemoteLibrary)
 		}
 		r.Use(withRemoteNode(a.remoteNodeResolver, mountedAPIPath, a.redactRemoteResponse))
@@ -848,13 +873,13 @@ func (a *API) ConfigureRoutes(ctx context.Context, r chi.Router, writeTimeout ti
 		r.Use(WebhookRequestContextMiddleware(a.webhookMaxPayloadSize()))
 
 		// The last middleware runs first, so the external check runs before
-		// name validation and the handler, and after the project scope that
-		// dispatchProjects adds, so it sees the request's project.
+		// name validation and the handler, and after the namespace scope that
+		// dispatchNamespaces adds, so it sees the request's namespace.
 		middlewares := []api.StrictMiddlewareFunc{
 			validateDAGFileNameMiddleware,
 			resetSyncWriteDeadline(writeTimeout),
 			localhostOrigin(a.evaluateBasePath(ctx)),
-			a.externalAuthorizationMiddleware(newProjectOperations(swagger).takes, derivedExternalChecks(swagger)),
+			a.externalAuthorizationMiddleware(newNamespaceOperations(swagger).takes, derivedExternalChecks(swagger)),
 		}
 		options := api.StrictHTTPServerOptions{
 			RequestErrorHandlerFunc: func(w http.ResponseWriter, r *http.Request, _ error) {
@@ -862,8 +887,8 @@ func (a *API) ConfigureRoutes(ctx context.Context, r chi.Router, writeTimeout ti
 			},
 			ResponseErrorHandlerFunc: a.handleError,
 		}
-		if a.projectAPIs != nil {
-			r.Mount("/", a.dispatchProjects(swagger, middlewares, options))
+		if a.namespaceAPIs != nil {
+			r.Mount("/", a.dispatchNamespaces(swagger, middlewares, options))
 			return
 		}
 		handler := api.NewStrictHandlerWithOptions(a, middlewares, options)
@@ -874,10 +899,10 @@ func (a *API) ConfigureRoutes(ctx context.Context, r chi.Router, writeTimeout ti
 }
 
 // syncOperations wait for work that can pass the server's write deadline:
-// ExecuteDAGSync, and the reads of a model catalog, which
-// ai.models_timeout_sec may let run up to 300 seconds.
+// ExecuteDAGSync, the reads of a model catalog, which ai.models_timeout_sec may
+// let run up to 300 seconds, and the login of an identity's test.
 // TODO: Remove ExecuteDAGSync with the deprecated API.
-var syncOperations = []string{"ExecuteDAGSync", "ReloadConnectionModels", "TestConnection"}
+var syncOperations = []string{"ExecuteDAGSync", "ReloadConnectionModels", "TestConnection", "TestIdentity"}
 
 // resetSyncWriteDeadline lifts the write deadline of each operation of
 // syncOperations while its handler runs, since over HTTP/2 a passed deadline
@@ -1200,6 +1225,20 @@ func (a *API) createValidatorMiddleware(swagger *openapi3.T) func(http.Handler) 
 			ErrorHandlerWithOpts: writeValidationError,
 		},
 	)
+}
+
+// tunnelLoginLimit returns the limit of tunnel.rate_limiting on the failed
+// sign-ins of each client of the tunnel, or nil while it is off.
+func (a *API) tunnelLoginLimit() *frontendauth.LoginLimit {
+	rl := a.config.Tunnel.RateLimiting
+	if !a.config.Tunnel.Enabled || !rl.Enabled {
+		return nil
+	}
+	return &frontendauth.LoginLimit{
+		Attempts: rl.LoginAttempts,
+		Window:   time.Duration(rl.WindowSeconds) * time.Second,
+		Block:    time.Duration(rl.BlockDurationSeconds) * time.Second,
+	}
 }
 
 func (a *API) buildAuthOptions(mountedAPIPath string) (frontendauth.Options, error) {

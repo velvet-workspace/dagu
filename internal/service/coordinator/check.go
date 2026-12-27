@@ -296,7 +296,9 @@ func checkAnswer(ctx context.Context, config *Config, plan connectionPlan, host,
 	case h2c:
 		opts = append(opts, grpc.WithTransportCredentials(h2cCredentials{source: h2cSource}))
 	default:
-		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(builtinTLSConfig(plan, host))))
+		// Without a server name in its TLS config, gRPC takes the name from
+		// address and sends the whole address, which a refusal repeats.
+		opts = append(opts, grpc.WithTransportCredentials(credentials.NewTLS(builtinTLSConfig(plan, ""))))
 	}
 	conn, err := grpc.NewClient(address, opts...)
 	if err != nil {
@@ -331,8 +333,8 @@ func checkAnswer(ctx context.Context, config *Config, plan connectionPlan, host,
 		}
 		return fmt.Errorf("serving, but %w", callError(config, err))
 	}
-	if config.Projects && !workers.GetProjects() {
-		return errors.New("serving, but the worker takes no task from it: it " + withoutProjects)
+	if config.Namespaces && !workers.GetNamespaces() {
+		return errors.New("serving, but the worker takes no task from it: it " + withoutNamespaces)
 	}
 	return nil
 }

@@ -2048,6 +2048,55 @@ steps:
 	})
 }
 
+// A DAG that chooses no shell takes the shell of the base config, not the
+// default shell of the host. A DAG that chooses a shell does not get the
+// arguments that the base config gives its own.
+func TestBaseConfigShell(t *testing.T) {
+	const hostShell = "/usr/local/bin/zsh"
+	t.Setenv("DAGU_DEFAULT_SHELL", hostShell)
+
+	for _, tc := range []struct {
+		name, base, dag string
+		noHostShell     bool
+		shell           string
+		args            []string
+		defaulted       bool
+	}{
+		{name: "Inherited", base: "shell: bash", shell: "bash"},
+		{name: "InheritedWithArgs", base: "shell: bash -eo pipefail", shell: "bash", args: []string{"-eo", "pipefail"}},
+		{name: "InheritedArray", base: "shell: [bash, -e]", shell: "bash", args: []string{"-e"}},
+		{name: "InheritedWithShellArgs", base: "shell: bash\nshell_args: [-e]", shell: "bash", args: []string{"-e"}},
+		{name: "OwnArgsExtendInheritedShell", base: "shell: bash -e", dag: "shell_args: [-x]", shell: "bash", args: []string{"-e", "-x"}},
+		{name: "OwnShell", base: "shell: bash -eo pipefail", dag: "shell: sh", shell: "sh"},
+		{name: "OwnShellWithArgs", base: "shell: bash -eo pipefail", dag: "shell: sh -u", shell: "sh", args: []string{"-u"}},
+		{name: "OwnShellEmpty", base: "shell: bash -e", dag: `shell: ""`, shell: hostShell, defaulted: true},
+		// The default shell of a host without one is none, so the DAG has no
+		// shell rather than the one of the base config.
+		{name: "OwnShellEmptyWithoutHostShell", base: "shell: bash -e", dag: `shell: ""`, noHostShell: true, defaulted: true},
+		{name: "BaseHasOnlyArgs", base: "shell_args: [-e]", shell: hostShell, args: []string{"-e"}, defaulted: true},
+		{name: "OwnShellAndBaseHasOnlyArgs", base: "shell_args: [-e]", dag: "shell: bash", shell: "bash", args: []string{"-e"}},
+		{name: "NoShell", base: "env: [{A: b}]", shell: hostShell, defaulted: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.noHostShell {
+				t.Setenv("DAGU_DEFAULT_SHELL", "")
+				t.Setenv("SHELL", "")
+				t.Setenv("PATH", t.TempDir())
+			}
+			dag, err := spec.LoadYAML(t.Context(), []byte(tc.dag+"\nsteps:\n  - run: echo ok\n"),
+				spec.WithBaseConfigContent([]byte(tc.base+"\n")))
+			require.NoError(t, err)
+			assert.Equal(t, tc.shell, dag.Shell)
+			if tc.args == nil {
+				assert.Empty(t, dag.ShellArgs)
+			} else {
+				assert.Equal(t, tc.args, dag.ShellArgs)
+			}
+			assert.Equal(t, tc.defaulted, dag.ShellDefaulted)
+		})
+	}
+}
+
 func TestLoadYAMLWithNameOption(t *testing.T) {
 	t.Parallel()
 	const testDAG = `
@@ -3628,6 +3677,18 @@ steps:
 				errContains: "retry_policy.interval_sec",
 			},
 			{
+				name: "RejectsIntervalPastMaxDuration",
+				spec: `
+name: retryable
+retry_policy:
+  limit: 1
+  interval_sec: 10000000000
+steps:
+  - run: echo hi
+`,
+				errContains: "field 'retry_policy.interval_sec': exceeds the maximum of 9223372036 seconds",
+			},
+			{
 				name: "RejectsBackoffOnePointZero",
 				spec: `
 name: retryable
@@ -3663,6 +3724,18 @@ steps:
   - run: echo hi
 `,
 				errContains: "retry_policy.max_interval_sec",
+			},
+			{
+				name: "RejectsMaxIntervalPastMaxDuration",
+				spec: `
+name: retryable
+retry_policy:
+  limit: 1
+  max_interval_sec: 10000000000
+steps:
+  - run: echo hi
+`,
+				errContains: "field 'retry_policy.max_interval_sec': exceeds the maximum of 9223372036 seconds",
 			},
 		}
 
@@ -4019,4 +4092,43 @@ func TestMetadataBaseValidation(t *testing.T) {
 			require.NotEmpty(t, dag.BuildErrors)
 		})
 	}
+}
+
+func TestLoadYAML_ExponentFloatsInDecimalForm(t *testing.T) {
+	t.Parallel()
+
+	const definition = `
+env:
+  - RATE: 0.00001
+  - BUDGET: 1000000.0
+labels:
+  rate: 0.00001
+  budget: 1000000.0
+params:
+  - LIMIT: 0.00001
+steps:
+  - name: step
+    env:
+      RATE: 0.00001
+    run: echo
+`
+	assertDecimal := func(t *testing.T, dag *ir.DAG) {
+		t.Helper()
+		assert.Contains(t, dag.Env, "RATE=0.00001")
+		assert.Contains(t, dag.Env, "BUDGET=1000000")
+		assert.ElementsMatch(t, []string{"rate=0.00001", "budget=1000000"}, dag.Labels.Strings())
+		assert.Equal(t, []string{"LIMIT=0.00001"}, dag.Params)
+		require.Len(t, dag.Steps, 1)
+		assert.Contains(t, dag.Steps[0].Env, "RATE=0.00001")
+	}
+
+	dag, err := spec.LoadYAML(t.Context(), []byte("name: main"+definition+"---\nname: child"+definition))
+	require.NoError(t, err)
+	assertDecimal(t, dag)
+
+	// The stored YAML of a later document is loaded again when it runs.
+	require.Contains(t, dag.LocalDAGs, "child")
+	child, err := spec.LoadYAML(t.Context(), dag.LocalDAGs["child"].YamlData)
+	require.NoError(t, err)
+	assertDecimal(t, child)
 }

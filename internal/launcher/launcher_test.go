@@ -145,6 +145,27 @@ func TestSubCmdBuilderPropagatesDefinitionID(t *testing.T) {
 	}
 }
 
+// The command of a DAG that is loaded from where the links of its file lead
+// gets the path that names it. A DAG without one adds nothing.
+func TestSubCmdBuilderEntryFile(t *testing.T) {
+	t.Parallel()
+
+	builder := launcher.NewSubCmdBuilder(&config.Config{Paths: config.PathsConfig{Executable: "/path/to/dagu"}})
+	commands := func(dag *ir.DAG) [][]string {
+		return [][]string{
+			builder.Start(dag, launcher.StartOptions{}).Args,
+			builder.Enqueue(dag, launcher.EnqueueOptions{}).Args,
+		}
+	}
+	for _, args := range commands(&ir.DAG{Location: "/dags/..data-v1/etl.yaml", IdentityFile: "/dags/etl.yaml"}) {
+		assert.Contains(t, args, "--entry-file=/dags/etl.yaml")
+		assert.Equal(t, "/dags/..data-v1/etl.yaml", args[len(args)-1])
+	}
+	for _, args := range commands(&ir.DAG{Location: "/dags/etl.yaml"}) {
+		assert.NotContains(t, strings.Join(args, " "), "--entry-file")
+	}
+}
+
 func TestRunRetryWithBuiltExecutable(t *testing.T) {
 	th := test.Setup(t, test.WithBuiltExecutable())
 
@@ -396,16 +417,16 @@ steps:
 	require.Equal(t, masking.DefaultMaskString+"|", test.StatusOutputValue(t, &status, "RESULT"))
 }
 
-// TestSubCmdBuilderProject pins the arguments of every command. With
-// projects off, a builder builds exactly the commands it built before
-// projects. With them on, each command addresses a project with --project,
+// TestSubCmdBuilderNamespace pins the arguments of every command. With
+// namespaces off, a builder builds exactly the commands it built before
+// namespaces. With them on, each command addresses a namespace with --namespace,
 // so a child never addresses one by its working directory.
-func TestSubCmdBuilderProject(t *testing.T) {
+func TestSubCmdBuilderNamespace(t *testing.T) {
 	t.Parallel()
-	newBuilder := func(projects bool) *launcher.SubCmdBuilder {
+	newBuilder := func(namespaces bool) *launcher.SubCmdBuilder {
 		return launcher.NewSubCmdBuilder(&config.Config{
-			ProjectsEnabled: projects,
-			Paths:           config.PathsConfig{Executable: "/usr/bin/dagu", ConfigFileUsed: "/etc/dagu/config.yaml"},
+			NamespacesEnabled: namespaces,
+			Paths:             config.PathsConfig{Executable: "/usr/bin/dagu", ConfigFileUsed: "/etc/dagu/config.yaml"},
 		})
 	}
 	dag := &ir.DAG{Name: "etl", Location: "/dags/etl.yaml"}
@@ -414,9 +435,9 @@ func TestSubCmdBuilderProject(t *testing.T) {
 		builder *launcher.SubCmdBuilder
 		flags   []string
 	}{
-		{name: "ProjectsOff", builder: newBuilder(false)},
-		{name: "ProjectsOn", builder: newBuilder(true), flags: []string{"--project=default"}},
-		{name: "ForProject", builder: newBuilder(true).ForProject("weather"), flags: []string{"--project=weather"}},
+		{name: "NamespacesOff", builder: newBuilder(false)},
+		{name: "NamespacesOn", builder: newBuilder(true), flags: []string{"--namespace=default"}},
+		{name: "ForNamespace", builder: newBuilder(true).ForNamespace("weather"), flags: []string{"--namespace=weather"}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -921,6 +942,17 @@ func TestRetry(t *testing.T) {
 		assert.Contains(t, spec.Args, "--run-id=full-retry-id")
 		assert.Contains(t, spec.Args, "--step=step-2")
 		assert.Contains(t, spec.Args, "test-dag")
+	})
+
+	t.Run("RetryWithTarget", func(t *testing.T) {
+		t.Parallel()
+		spec := builder.Retry(dag, launcher.RetryOptions{
+			DAGRunID: "retry-run-id",
+			Target:   "/path/to/library/dag.yaml",
+		})
+
+		assert.Equal(t, "/path/to/library/dag.yaml", spec.Args[len(spec.Args)-1])
+		assert.NotContains(t, spec.Args, "test-dag")
 	})
 
 	t.Run("RetryDoesNotMarkQueueDispatch", func(t *testing.T) {

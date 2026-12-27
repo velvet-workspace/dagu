@@ -46,6 +46,7 @@ import { ApprovalResumeAlert } from './approval/ApprovalResumeAlert';
 import { AgentSessionTab } from './agent-session';
 import ArtifactsTab from './artifacts/ArtifactsTab';
 import { ChatHistoryTab } from './chat-history';
+import { WaitingChatSteps } from './chat-history/ChatStepConversation';
 import { AgentTimeline, TaskChecklistTab } from './agent';
 import {
   SubRunOpenProvider,
@@ -278,7 +279,7 @@ function DAGStatus({
     logType: 'execution' | 'step';
     stepName: string;
     dagRunId: string;
-    stream: Stream;
+    stream?: Stream;
     node?: components['schemas']['Node'];
     foreach?: ForeachLogTarget;
     bodyStepStatus?: NodeStatus;
@@ -321,7 +322,7 @@ function DAGStatus({
 
   const onUpdateStatus = async (
     step: components['schemas']['Step'],
-    status: NodeStatus
+    update: components['schemas']['UpdateStepStatusRequest']
   ) => {
     const isSubRun = isSubDAGRun(displayDAGRun);
 
@@ -345,9 +346,7 @@ function DAGStatus({
           remoteNode,
         },
       },
-      body: {
-        status,
-      },
+      body: update,
     });
     if (error) {
       showError(
@@ -356,7 +355,7 @@ function DAGStatus({
       );
       return;
     }
-    applyDisplayNodeStatus(step.name, status);
+    applyDisplayNodeStatus(step.name, update.status);
     dagContext.refresh();
     dismissModal();
   };
@@ -519,18 +518,15 @@ function DAGStatus({
   const handleViewLog = (
     stepName: string,
     dagRunId: string,
-    node?: components['schemas']['Node']
+    node?: components['schemas']['Node'],
+    stream?: Stream
   ) => {
-    // Check if this is a stderr log (indicated by _stderr suffix)
-    const isStderr = stepName.endsWith('_stderr');
-    const actualStepName = isStderr ? stepName.slice(0, -7) : stepName; // Remove '_stderr' suffix
-
     setLogViewer({
       isOpen: true,
       logType: 'step',
-      stepName: actualStepName,
+      stepName,
       dagRunId: dagRunId || displayDAGRun.dagRunId,
-      stream: isStderr ? Stream.stderr : Stream.stdout,
+      stream,
       node,
     });
   };
@@ -558,6 +554,7 @@ function DAGStatus({
 
   const waitingApprovalCount = runFacts.waitingApprovals;
   const waitingHumanTaskCount = runFacts.humanTasksWaiting;
+  const waitingChatCount = runFacts.chatsWaiting;
   const hasHumanTaskWork = isTabVisible('human-tasks');
   const hasWaitingApprovals = isTabVisible('approval');
   const hasArtifacts = isTabVisible('artifacts');
@@ -602,6 +599,7 @@ function DAGStatus({
     waitingAgentCount,
     hasHumanTaskWork,
     hasWaitingApprovals,
+    waitingChatCount,
     summary,
   ]);
 
@@ -774,6 +772,11 @@ function DAGStatus({
                       <span>
                         <I18nText text={'Chat'} />
                       </span>
+                      {waitingChatCount > 0 && (
+                        <span className="rounded-full bg-warning/15 px-1.5 py-0.5 text-xs font-medium text-warning">
+                          {waitingChatCount}
+                        </span>
+                      )}
                     </Tab>
                   </I18nProps>
                 )}
@@ -823,7 +826,8 @@ function DAGStatus({
             waitingAgentCount={waitingAgentCount}
           />
         )}
-        {summary && (hasWaitingApprovals || hasHumanTaskWork) && (
+        {summary &&
+          (hasWaitingApprovals || hasHumanTaskWork || waitingChatCount > 0) && (
           <section
             aria-labelledby="action-required-title"
             className="space-y-3 rounded-lg border border-warning/40 bg-warning/5 p-4"
@@ -845,6 +849,12 @@ function DAGStatus({
               <ApprovalTab
                 dagRun={displayDAGRun}
                 dagName={displayDAGRun.name}
+                onChanged={dagContext.refresh}
+              />
+            )}
+            {waitingChatCount > 0 && (
+              <WaitingChatSteps
+                dagRun={displayDAGRun}
                 onChanged={dagContext.refresh}
               />
             )}
@@ -884,9 +894,10 @@ function DAGStatus({
                         className="inline-flex items-center gap-1.5 rounded-md border border-border bg-background px-2.5 py-1.5 text-xs font-medium hover:bg-muted"
                         onClick={() =>
                           handleViewLog(
-                            `${failedNode.step.name}_stderr`,
+                            failedNode.step.name,
                             displayDAGRun.dagRunId,
-                            failedNode
+                            failedNode,
+                            Stream.stderr
                           )
                         }
                       >
@@ -1075,7 +1086,10 @@ function DAGStatus({
         {/* Chat Tab Content */}
         {activeTab === 'chat' && (
           <div className={scrollPaneClassName}>
-            <ChatHistoryTab dagRun={displayDAGRun} />
+            <ChatHistoryTab
+              dagRun={displayDAGRun}
+              onChanged={dagContext.refresh}
+            />
           </div>
         )}
 
@@ -1107,7 +1121,12 @@ function DAGStatus({
 
         <StatusUpdateModal
           visible={modal}
+          dagRun={displayDAGRun}
           step={selectedStep}
+          failureId={
+            displayDAGRun.nodes?.find((n) => n.step.name === selectedStep?.name)
+              ?.failureId
+          }
           dismissModal={dismissModal}
           onSubmit={onUpdateStatus}
         />
@@ -1121,9 +1140,10 @@ function DAGStatus({
           onClose={closeStepDetails}
           onViewLog={(node, stream) =>
             handleViewLog(
-              stream === 'stderr' ? `${node.step.name}_stderr` : node.step.name,
+              node.step.name,
               displayDAGRun.dagRunId,
-              node
+              node,
+              stream === 'stderr' ? Stream.stderr : Stream.stdout
             )
           }
           onViewBodyStepLog={(bodyStepName, foreach, stream, bodyStepStatus) =>

@@ -4,15 +4,16 @@
 import { LicenseBadge } from '@/components/LicenseBadge';
 import { CommandPaletteProvider } from '@/components/command-palette/CommandPaletteProvider';
 import { DesktopSessionNotice } from '@/components/DesktopSessionNotice';
+import { DesktopUpdateCard } from '@/components/DesktopUpdateCard';
 import { LicenseBanner } from '@/components/LicenseBanner';
 import { MonitoringNotice } from '@/components/MonitoringNotice';
-import { MissingProjectBanner } from '@/components/project/MissingProjectBanner';
-import { ProjectSelector } from '@/components/project/ProjectSelector';
+import { MissingNamespaceBanner } from '@/components/namespace/MissingNamespaceBanner';
+import { NamespaceSelector } from '@/components/namespace/NamespaceSelector';
 import { SchedulerPauseBanner } from '@/components/SchedulerPauseBanner';
 import { TranslationLoadBanner } from '@/components/TranslationLoadBanner';
 import { UpdateBanner } from '@/components/UpdateBanner';
 import { useConfig } from '@/contexts/ConfigContext';
-import { useProjects } from '@/contexts/ProjectContext';
+import { useNamespaces } from '@/contexts/NamespaceContext';
 import {
   LayoutChromeProvider,
   useLayoutChromeState,
@@ -124,7 +125,7 @@ function Content({ navbarColor, children }: LayoutProps) {
   const urlLocation = useLocation();
   const location = useWorkflowOverlay()?.background ?? urlLocation;
   const { t } = useI18n();
-  const { enabled: projectsOn } = useProjects();
+  const { enabled: namespacesOn } = useNamespaces();
   const {
     fullBleed,
     hideBreadcrumb,
@@ -299,8 +300,8 @@ function Content({ navbarColor, children }: LayoutProps) {
           >
             <Menu className="h-5 w-5" />
           </button>
-          {/* The menu, and the project selector in it, is closed here, so the
-              bar names the project of the page under the title. */}
+          {/* The menu, and the namespace selector in it, is closed here, so the
+              bar names the namespace of the page under the title. */}
           <div className="flex min-w-0 flex-col items-center">
             <span
               className={cn(
@@ -310,7 +311,7 @@ function Content({ navbarColor, children }: LayoutProps) {
             >
               {config.title || 'Dagu'}
             </span>
-            {projectsOn && <ProjectSelector variant="header" />}
+            {namespacesOn && <NamespaceSelector variant="header" />}
           </div>
           <div className="max-w-[45%] shrink-0">
             <LicenseBadge />
@@ -323,6 +324,7 @@ function Content({ navbarColor, children }: LayoutProps) {
           <DesktopSessionNotice />
           <TranslationLoadBanner />
           <UpdateBanner />
+          <DesktopUpdateCard />
           {/* The Settings page states these itself, with their actions. */}
           {location.pathname !== '/settings' && (
             <>
@@ -331,7 +333,7 @@ function Content({ navbarColor, children }: LayoutProps) {
             </>
           )}
           <SchedulerPauseBanner />
-          <MissingProjectBanner />
+          <MissingNamespaceBanner />
           <div
             className={cn(
               'min-h-0 flex-1 w-full',

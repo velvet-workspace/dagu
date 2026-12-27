@@ -30,6 +30,10 @@ import (
 // acpTestStreamChunks is how many text chunks the stream fixture mode emits.
 const acpTestStreamChunks = 50
 
+// acpTestProcessWait bounds each wait on a test agent process, which can
+// start or stop slowly on a busy runner.
+const acpTestProcessWait = 30 * time.Second
+
 // TestACPAgent provides an independent JSON-RPC peer to check SDK wire behavior.
 func TestACPAgent(_ *testing.T) {
 	marker := -1
@@ -43,6 +47,10 @@ func TestACPAgent(_ *testing.T) {
 		return
 	}
 	mode := os.Args[marker+1]
+	// The arguments after the mode are those of the attempt.
+	if args := os.Args[marker+2:]; len(args) > 0 {
+		_ = os.WriteFile("argv", []byte(strings.Join(args, "\n")), 0o600)
+	}
 	// A +close or +closehang suffix advertises session/close; the latter never answers it.
 	closeMode := ""
 	for _, suffix := range []string{"+closehang", "+close"} {
@@ -184,6 +192,12 @@ func TestACPAgent(_ *testing.T) {
 				_ = os.WriteFile("prompted", nil, 0o600)
 				continue
 			}
+			if mode == "identity" {
+				token, _ := os.ReadFile(os.Getenv("DAG_RUN_IDENTITY_TOKEN_FILE"))
+				chunk(`{"status":"` + string(token) + `"}`)
+				finish("end_turn")
+				continue
+			}
 			if strings.HasPrefix(mode, "mcp") && mode != "mcp-ignore" && mode != "mcp-nohttp" && (mcpURL != "" || mode == "mcp-always") {
 				if mcpURL != "" {
 					request, _ := http.NewRequest(http.MethodPost, mcpURL, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}`))
@@ -257,6 +271,12 @@ func TestACPAgent(_ *testing.T) {
 			if mode == "config" {
 				params.Prompt[0].Text = configLog
 			}
+			if mode == "mcp-typed" && strings.Contains(params.Prompt[0].Text, "was rejected") {
+				// A correction of a typed reply gets JSON.
+				chunk(`{"verdict":"accept"}`)
+				finish("end_turn")
+				continue
+			}
 			for _, part := range []string{"reply:", params.Prompt[0].Text} {
 				chunk(part)
 			}
@@ -304,7 +324,7 @@ func TestACPAgent(_ *testing.T) {
 				if strings.HasPrefix(mode, "mcp") {
 					// The gateway tool gets allow_once; any other request is rejected.
 					want := "reject"
-					if mode == "mcp" {
+					if mode == "mcp" || mode == "mcp-typed" {
 						want = "once"
 					}
 					if !strings.Contains(string(msg.Result), `"optionId":"`+want+`"`) {
@@ -695,12 +715,12 @@ func TestACPStopDuringSetup(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(filepath.Join(e.workDir, "loading"))
 		return err == nil
-	}, 5*time.Second, 10*time.Millisecond)
+	}, acpTestProcessWait, 10*time.Millisecond)
 	require.NoError(t, e.Stop(cmdutil.TerminationFromSignal(syscall.SIGTERM)))
 	select {
 	case err := <-done:
 		require.Error(t, err)
-	case <-time.After(10 * time.Second):
+	case <-time.After(acpTestProcessWait):
 		t.Fatal("ACP setup did not stop")
 	}
 	require.NoFileExists(t, filepath.Join(e.workDir, "prompted"))
@@ -736,12 +756,12 @@ func TestACPSessionCancel(t *testing.T) {
 	require.Eventually(t, func() bool {
 		_, err := os.Stat(filepath.Join(e.workDir, "prompted"))
 		return err == nil
-	}, 5*time.Second, 10*time.Millisecond)
+	}, acpTestProcessWait, 10*time.Millisecond)
 	require.NoError(t, e.Stop(cmdutil.TerminationFromSignal(syscall.SIGTERM)))
 	select {
 	case err := <-done:
 		require.ErrorIs(t, err, context.Canceled)
-	case <-time.After(5 * time.Second):
+	case <-time.After(acpTestProcessWait):
 		t.Fatal("ACP process did not stop")
 	}
 	require.FileExists(t, filepath.Join(e.workDir, "loaded"))
@@ -896,13 +916,13 @@ func TestACPStop(t *testing.T) {
 			require.Eventually(t, func() bool {
 				_, err := os.Stat(filepath.Join(e.workDir, "prompted"))
 				return err == nil
-			}, 5*time.Second, 10*time.Millisecond)
+			}, acpTestProcessWait, 10*time.Millisecond)
 			require.NoError(t, e.Stop(tc.intent))
 			select {
 			case err := <-done:
 				require.ErrorIs(t, err, context.Canceled)
 				require.Equal(t, tc.exitCode, e.ExitCode())
-			case <-time.After(5 * time.Second):
+			case <-time.After(acpTestProcessWait):
 				t.Fatal("ACP process did not stop")
 			}
 			if tc.graceful {

@@ -87,12 +87,15 @@ func newQueueFixture(t *testing.T) *queueFixture {
 
 	return &queueFixture{
 		t: t, ctx: ctx, logBuffer: logBuffer,
-		distributedDir:   distributedDir,
-		dagRunRepository: testutil.NewFileDAGRunRepository(filepath.Join(tmpDir, "dag-runs"), persis.DAGRunRepositoryOptions{LatestStatusToday: true}),
-		leaseStore:       store.NewDAGRunLeaseStore(leaseCollection),
-		dispatchStore:    store.NewDispatchTaskStore(file.NewCollection(distributedDir)),
-		queueStore:       store.NewQueueStore(file.NewCollection(filepath.Join(tmpDir, "queue"))),
-		procRepository:   newSchedulerTestProcRepository(filepath.Join(tmpDir, "proc"), nil),
+		distributedDir: distributedDir,
+		dagRunRepository: testutil.NewFileDAGRunRepository(filepath.Join(tmpDir, "dag-runs"), persis.DAGRunRepositoryOptions{
+			LatestStatusToday: true,
+			ResumeWatches:     store.NewResumeWatchStore(file.NewCollection(filepath.Join(tmpDir, "resume-watches"))),
+		}),
+		leaseStore:     store.NewDAGRunLeaseStore(leaseCollection),
+		dispatchStore:  store.NewDispatchTaskStore(file.NewCollection(distributedDir)),
+		queueStore:     store.NewQueueStore(file.NewCollection(filepath.Join(tmpDir, "queue"))),
+		procRepository: newSchedulerTestProcRepository(filepath.Join(tmpDir, "proc"), nil),
 	}
 }
 
@@ -483,7 +486,7 @@ func testLeaseRelease(t *testing.T, pending bool) {
 	}, leaseReleaseMinInterval+time.Second, 10*time.Millisecond, "the next run waited for the periodic pass")
 }
 
-func TestLeaseReleaseWakesBusyProjects(t *testing.T) {
+func TestLeaseReleaseWakesBusyNamespaces(t *testing.T) {
 	t.Parallel()
 	processor := func(busy bool) *QueueProcessor {
 		p := &QueueProcessor{leaseReleaseCh: make(chan struct{}, 1)}
@@ -494,7 +497,7 @@ func TestLeaseReleaseWakesBusyProjects(t *testing.T) {
 	s := &Scheduler{
 		queueProcessor: processor(true),
 		serverQueues:   &serverQueues{processor: processor(true)},
-		units:          &projectUnits{},
+		units:          &namespaceUnits{},
 	}
 	s.units.view.Store(&map[string]*unit{
 		"busy": {scheduler: &Scheduler{queueProcessor: busy}},
@@ -1150,6 +1153,16 @@ func TestWorkerEligibilityGenerationTracksRoutingChanges(t *testing.T) {
 	labelsGeneration := (&workerHeartbeatSnapshot{records: []dispatch.WorkerHeartbeatRecord{changedLabels}, observedAt: now}).generation(true, time.Minute)
 	assert.NotEqual(t, base, labelsGeneration)
 
+	upgraded := record
+	upgraded.ConnectionConsumers = []string{"hold"}
+	upgradedGeneration := (&workerHeartbeatSnapshot{records: []dispatch.WorkerHeartbeatRecord{upgraded}, observedAt: now}).generation(true, time.Minute)
+	assert.NotEqual(t, base, upgradedGeneration)
+
+	everyNamespace := record
+	everyNamespace.Namespaces = true
+	namespacesGeneration := (&workerHeartbeatSnapshot{records: []dispatch.WorkerHeartbeatRecord{everyNamespace}, observedAt: now}).generation(true, time.Minute)
+	assert.NotEqual(t, base, namespacesGeneration)
+
 	joinedGeneration := (&workerHeartbeatSnapshot{
 		records:    []dispatch.WorkerHeartbeatRecord{record, {WorkerID: "worker-2", LastHeartbeatAt: now.UnixMilli()}},
 		observedAt: now,
@@ -1770,7 +1783,7 @@ func (m *mockDispatchTaskStore) ListBundleDigests(context.Context) ([]string, er
 	return nil, nil
 }
 
-func (m *mockDispatchTaskStore) CountOutstandingByQueue(ctx context.Context, _ dispatch.ProjectScope, queueName string, claimTimeout time.Duration) (int, error) {
+func (m *mockDispatchTaskStore) CountOutstandingByQueue(ctx context.Context, _ dispatch.NamespaceScope, queueName string, claimTimeout time.Duration) (int, error) {
 	if m.countOutstandingByQueueFunc != nil {
 		return m.countOutstandingByQueueFunc(ctx, queueName, claimTimeout)
 	}
@@ -1788,7 +1801,7 @@ func (m *mockDispatchTaskStore) HasOutstandingAttemptUncached(ctx context.Contex
 	return m.HasOutstandingAttempt(ctx, attemptKey, 0)
 }
 
-func (*mockDispatchTaskStore) ProjectTask(context.Context, string) (*dispatch.DispatchTask, error) {
+func (*mockDispatchTaskStore) NamespaceTask(context.Context, string) (*dispatch.DispatchTask, error) {
 	return nil, nil
 }
 

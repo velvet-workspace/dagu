@@ -76,6 +76,7 @@ func ToNodeWithStep(n *ir.Node, step ir.Step) *runtime.Node {
 		FinishedAt:             finishedAt,
 		RetriedAt:              retriedAt,
 		RetryCount:             n.RetryCount,
+		Hold:                   n.Hold,
 		DoneCount:              n.DoneCount,
 		Repeated:               n.Repeated,
 		Continuous:             n.Continuous,
@@ -85,6 +86,7 @@ func ToNodeWithStep(n *ir.Node, step ir.Step) *runtime.Node {
 		RetryNodeRunsDir:       n.RetryNodeRunsDir,
 		Error:                  err,
 		Unsettled:              n.Unsettled,
+		ContinueOnMatched:      n.ContinueOnMatched,
 		PreconditionResults:    slices.Clone(n.PreconditionResults),
 		StatusDetails:          append([]ir.NodeStatusDetail(nil), n.StatusDetails...),
 		Build:                  n.Build,
@@ -105,10 +107,12 @@ func ToNodeWithStep(n *ir.Node, step ir.Step) *runtime.Node {
 		AgentSession:           ir.CloneAgentSession(n.AgentSession),
 		ModelUsage:             ir.CloneStepModelUsage(n.ModelUsage),
 		Connection:             n.Connection.Clone(),
+		Identities:             slices.Clone(n.Identities),
 		ConnectionCause:        slices.Clone(n.ConnectionCause),
 		MCPConnections:         slices.Clone(n.MCPConnections),
 		MCPCalls:               n.MCPCalls,
 		MCPRefused:             n.MCPRefused,
+		Sandbox:                n.Sandbox.Clone(),
 		ApprovalInputs:         n.ApprovalInputs,
 		ApprovedAt:             n.ApprovedAt,
 		ApprovedBy:             n.ApprovedBy,
@@ -121,6 +125,7 @@ func ToNodeWithStep(n *ir.Node, step ir.Step) *runtime.Node {
 		PushBackInputs:         n.PushBackInputs,
 		PushBackHistory:        dagrun.ClonePushBackHistory(n.PushBackHistory),
 		PushBackPreviousStdout: n.PushBackPreviousStdout,
+		ReplacedSubRuns:        n.ReplacedSubRuns,
 		Chat:                   n.Chat.Clone(),
 	})
 }
@@ -152,6 +157,9 @@ func newNode(node runtime.NodeData) *ir.Node {
 		Status:                 node.State.Status,
 		RetriedAt:              stringutil.FormatTime(node.State.RetriedAt),
 		RetryCount:             node.State.RetryCount,
+		Epoch:                  node.State.Epoch,
+		RetryQueued:            node.State.RetryQueued,
+		Hold:                   node.State.Hold,
 		DoneCount:              node.State.DoneCount,
 		Repeated:               node.State.Repeated,
 		Continuous:             node.State.Continuous,
@@ -161,6 +169,7 @@ func newNode(node runtime.NodeData) *ir.Node {
 		RetryNodeRunsDir:       node.State.RetryNodeRunsDir,
 		Error:                  errText,
 		Unsettled:              node.State.Unsettled || executor.IsUnsettled(node.State.Error),
+		ContinueOnMatched:      node.State.ContinueOnMatched,
 		StatusDetails:          append([]ir.NodeStatusDetail(nil), node.State.StatusDetails...),
 		ToolProgress:           slices.Clone(node.State.ToolProgress),
 		Build:                  node.State.Build,
@@ -181,10 +190,12 @@ func newNode(node runtime.NodeData) *ir.Node {
 		AgentSession:           ir.CloneAgentSession(node.State.AgentSession),
 		ModelUsage:             ir.CloneStepModelUsage(node.State.ModelUsage),
 		Connection:             node.State.Connection.Clone(),
+		Identities:             slices.Clone(node.State.Identities),
 		ConnectionCause:        slices.Clone(node.State.ConnectionCause),
 		MCPConnections:         slices.Clone(node.State.MCPConnections),
 		MCPCalls:               node.State.MCPCalls,
 		MCPRefused:             node.State.MCPRefused,
+		Sandbox:                node.State.Sandbox.Clone(),
 		ApprovalInputs:         node.State.ApprovalInputs,
 		ApprovedAt:             node.State.ApprovedAt,
 		ApprovedBy:             node.State.ApprovedBy,
@@ -197,16 +208,17 @@ func newNode(node runtime.NodeData) *ir.Node {
 		PushBackInputs:         node.State.PushBackInputs,
 		PushBackHistory:        dagrun.ClonePushBackHistory(node.State.PushBackHistory),
 		PushBackPreviousStdout: node.State.PushBackPreviousStdout,
+		ReplacedSubRuns:        node.State.ReplacedSubRuns,
 		Chat:                   node.State.Chat.Clone(),
 	}
 }
 
 // statusChatMessages returns the messages that a status record of node holds.
-// A chat step runs on the server's host, whose messages store already keeps
-// its conversation, so its records leave out the conversation that grows with
-// every turn.
+// A step that talks with a person leaves it out of its records, since it
+// grows with every turn: the run's messages store keeps it, and a run on a
+// worker sends it with the status that it pushes.
 func statusChatMessages(node runtime.NodeData) []ir.LLMMessage {
-	if node.Step.Chat {
+	if node.Step.TalksWithPerson() {
 		return nil
 	}
 	return node.State.ChatMessages

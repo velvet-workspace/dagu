@@ -6,6 +6,7 @@ import {
   Bell,
   Blocks,
   BookOpen,
+  Box,
   ClipboardList,
   FileCode2,
   CalendarDays,
@@ -20,6 +21,7 @@ import {
   Layers,
   Library,
   Monitor,
+  MonitorPlay,
   Network,
   Package,
   Plug,
@@ -47,7 +49,7 @@ import {
   useIsAdmin,
 } from '@/contexts/AuthContext';
 import { useConfig } from '@/contexts/ConfigContext';
-import { useProjectRole, useProjects } from '@/contexts/ProjectContext';
+import { useNamespaceRole, useNamespaces } from '@/contexts/NamespaceContext';
 import { useRemoteNode } from '@/contexts/RemoteNodeContext';
 import { useI18n } from '@/i18n/I18nProvider';
 import { roleAtLeast } from '@/lib/workspaceAccess';
@@ -86,20 +88,20 @@ export function useNavigationSections(): {
   const config = useConfig();
   const isAdmin = useIsAdmin();
   const { user } = useAuth();
-  const projectRole = useProjectRole();
-  const { enabled: projectsOn } = useProjects();
+  const namespaceRole = useNamespaceRole();
+  const { enabled: namespacesOn } = useNamespaces();
   const remoteNode = useRemoteNode();
-  // While projects are on, these pages work on the selected project.
-  const projectScopedRole =
-    projectRole !== undefined ? projectRole : (user?.role ?? null);
+  // While namespaces are on, these pages work on the selected namespace.
+  const namespaceScopedRole =
+    namespaceRole !== undefined ? namespaceRole : (user?.role ?? null);
   const canWrite =
     config.authMode !== 'builtin'
       ? config.permissions.writeDags
-      : roleAtLeast(projectScopedRole, UserRole.developer);
+      : roleAtLeast(namespaceScopedRole, UserRole.developer);
   const canManageNotifications =
     config.authMode !== 'builtin'
       ? config.permissions.writeDags
-      : roleAtLeast(projectScopedRole, UserRole.developer);
+      : roleAtLeast(namespaceScopedRole, UserRole.developer);
   const canAccessSystemStatus = useCanAccessSystemStatus();
   const canAccessGitSync = useCanAccessGitSync();
   const canManageWebhooks = useCanManageWebhooks();
@@ -150,7 +152,7 @@ export function useNavigationSections(): {
           icon: <BookOpen size={16} />,
         },
         // The server reads the library on this node alone.
-        projectsOn &&
+        namespacesOn &&
           remoteNode === 'local' && {
             to: '/library',
             text: t('navigation.library'),
@@ -160,6 +162,12 @@ export function useNavigationSections(): {
           to: '/skills',
           text: t('navigation.skills'),
           icon: <FileText size={16} />,
+        },
+        // The server serves the sandboxes of its own host.
+        remoteNode === 'local' && {
+          to: '/sandboxes',
+          text: t('navigation.sandboxes'),
+          icon: <Box size={16} />,
         },
         canAccessGitSync && {
           to: '/git-sync',
@@ -177,6 +185,13 @@ export function useNavigationSections(): {
           to: '/system-status',
           text: t('navigation.systemStatus'),
           icon: <Activity size={16} />,
+        },
+        // The page shows this server's workers, whose screens show the runs
+        // of every namespace.
+        (config.namespacesEnabled ? isAdmin : canAccessSystemStatus) && {
+          to: '/screens',
+          text: t('navigation.screens'),
+          icon: <MonitorPlay size={16} />,
         },
         canViewEventLogs &&
           withSubpages(
@@ -281,9 +296,9 @@ export function useNavigationSections(): {
             icon: <Settings size={16} />,
           },
           [
-            projectsOn && {
-              to: '/projects',
-              text: t('navigation.projects'),
+            namespacesOn && {
+              to: '/namespaces',
+              text: t('navigation.namespaces'),
               icon: <Folders size={16} />,
             },
             config.authMode === 'builtin' && {

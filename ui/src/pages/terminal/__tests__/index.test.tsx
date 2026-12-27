@@ -1,18 +1,30 @@
 // Copyright The Dagu Authors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-import { render } from '@testing-library/react';
+import { act, render, screen } from '@testing-library/react';
+import userEvent from '@/test/userEvent';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import TerminalPage from '../index';
+
+const configMock = vi.hoisted(() => ({
+  terminalEnabled: true,
+  tunnelBlocksTerminal: false,
+}));
 
 vi.mock('@xterm/xterm', () => ({
   Terminal: class {
     cols = 80;
     rows = 24;
+    options = {};
     loadAddon() {}
     open() {}
-    onData() {}
-    onBinary() {}
+    focus() {}
+    onData() {
+      return { dispose() {} };
+    }
+    onBinary() {
+      return { dispose() {} };
+    }
     write() {}
     dispose() {}
   },
@@ -28,65 +40,77 @@ vi.mock('@/contexts/AuthContext', () => ({
   useIsAdmin: () => true,
 }));
 vi.mock('@/contexts/ConfigContext', () => ({
-  useConfig: () => ({ basePath: '', terminalEnabled: true }),
+  useConfig: () => ({ basePath: '', ...configMock }),
 }));
 vi.mock('@/contexts/UserPreference', () => ({
   useResolvedTheme: () => 'light',
 }));
 
-// A socket that stays connecting; the page only opens it here.
-function connectingSocket() {
-  return {
-    readyState: 0,
-    send: vi.fn(),
-    close: vi.fn(),
-    onopen: null,
-    onmessage: null,
-    onerror: null,
-    onclose: null,
-  } as unknown as WebSocket;
+type Socket = {
+  url: string;
+  readyState: number;
+  close: () => void;
+  onclose: ((event: { code: number }) => void) | null;
+};
+
+// Records each WebSocket that the page opens in a browser.
+function recordSockets(): Socket[] {
+  const sockets: Socket[] = [];
+  vi.stubGlobal(
+    'WebSocket',
+    Object.assign(
+      vi.fn(function (url: string) {
+        const socket: Socket = {
+          url,
+          readyState: 0,
+          close: vi.fn(),
+          onclose: null,
+        };
+        sockets.push(socket);
+        return socket;
+      }),
+      { CONNECTING: 0, OPEN: 1 }
+    )
+  );
+  return sockets;
 }
 
 describe('TerminalPage', () => {
   beforeEach(() => {
-    localStorage.clear();
+    configMock.terminalEnabled = true;
+    configMock.tunnelBlocksTerminal = false;
   });
 
   afterEach(() => {
     vi.unstubAllGlobals();
-    localStorage.clear();
   });
 
-  it('opens the terminal through the desktop bridge without a token', () => {
-    const openWebSocket = vi.fn(connectingSocket);
-    vi.stubGlobal('daguDesktop', { openEventSource: vi.fn(), openWebSocket });
-
+  it('opens a shell on the host of this server, and another once it ended', async () => {
+    const sockets = recordSockets();
     render(<TerminalPage />);
 
-    expect(openWebSocket).toHaveBeenCalledWith(
-      `${window.location.origin}/api/v1/terminal/ws`,
-      {}
-    );
-  });
-
-  it('opens a WebSocket with the token in a browser session', () => {
-    localStorage.setItem('dagu_auth_token', 'token-1');
-    const urls: string[] = [];
-    vi.stubGlobal(
-      'WebSocket',
-      Object.assign(
-        vi.fn(function (url: string) {
-          urls.push(url);
-          return connectingSocket();
-        }),
-        { CONNECTING: 0, OPEN: 1 }
-      )
-    );
-
-    render(<TerminalPage />);
-
-    expect(urls).toEqual([
-      `ws://${window.location.host}/api/v1/terminal/ws?token=token-1`,
+    expect(sockets.map((socket) => socket.url)).toEqual([
+      `ws://${window.location.host}/api/v1/terminal/ws`,
     ]);
+    act(() => sockets[0]!.onclose?.({ code: 1006 }));
+    await userEvent.click(screen.getByRole('button', { name: 'Open again' }));
+    expect(sockets).toHaveLength(2);
+  });
+
+  it('names the setting that turns the shell on', () => {
+    configMock.terminalEnabled = false;
+    render(<TerminalPage />);
+
+    expect(screen.getByText('DAGU_TERMINAL_ENABLED=true')).toBeTruthy();
+  });
+
+  // A page that came through the tunnel names the setting of the tunnel,
+  // since the shell is already on at the server.
+  it('names the setting of the tunnel when the tunnel keeps the shell closed', () => {
+    configMock.terminalEnabled = false;
+    configMock.tunnelBlocksTerminal = true;
+    render(<TerminalPage />);
+
+    expect(screen.getByText('DAGU_TUNNEL_ALLOW_TERMINAL=true')).toBeTruthy();
   });
 });

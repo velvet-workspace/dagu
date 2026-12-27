@@ -18,7 +18,8 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/connection/broker"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
-	"github.com/dagucloud/dagu/v2/internal/project"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
+	"github.com/dagucloud/dagu/v2/internal/proto/convert"
 	secretpkg "github.com/dagucloud/dagu/v2/internal/secret"
 	"github.com/dagucloud/dagu/v2/internal/serviceregistry"
 	"github.com/dagucloud/dagu/v2/internal/spec"
@@ -53,11 +54,8 @@ type ConnectionTokenClient interface {
 }
 
 func (cli *clientImpl) ResolveConnectionToken(ctx context.Context, owner serviceregistry.HostInfo, req *coordinatorv1.ResolveConnectionTokenRequest) (*coordinatorv1.ResolveConnectionTokenResponse, error) {
-	if !emptyCoordinatorOwner(owner) && !completeCoordinatorOwner(owner) {
-		return nil, fmt.Errorf("connection token owner coordinator endpoint is incomplete")
-	}
 	var resp *coordinatorv1.ResolveConnectionTokenResponse
-	call := func(ctx context.Context, member serviceregistry.HostInfo, client *client) error {
+	err := cli.callOwnerOrAny(ctx, owner, "connection token", func(ctx context.Context, member serviceregistry.HostInfo, client *client) error {
 		var err error
 		resp, err = client.client.ResolveConnectionToken(ctx, req)
 		if err != nil {
@@ -67,25 +65,32 @@ func (cli *clientImpl) ResolveConnectionToken(ctx context.Context, owner service
 			return fmt.Errorf("coordinator %s returned empty connection token response", member.ID)
 		}
 		return nil
-	}
-	var err error
-	if completeCoordinatorOwner(owner) {
-		err = cli.callOwner(ctx, owner, false, call)
-	} else {
-		var members []serviceregistry.HostInfo
-		if members, err = cli.getCoordinatorMembers(ctx); err == nil {
-			err = cli.attemptCall(ctx, members, call)
-		}
-	}
+	})
 	if err != nil {
 		return nil, err
 	}
 	return resp, nil
 }
 
+// callOwnerOrAny runs call on owner, or on any coordinator when owner is
+// empty. what names what the call asks for.
+func (cli *clientImpl) callOwnerOrAny(ctx context.Context, owner serviceregistry.HostInfo, what string, call func(context.Context, serviceregistry.HostInfo, *client) error) error {
+	if completeCoordinatorOwner(owner) {
+		return cli.callOwner(ctx, owner, false, call)
+	}
+	if !emptyCoordinatorOwner(owner) {
+		return fmt.Errorf("%s owner coordinator endpoint is incomplete", what)
+	}
+	members, err := cli.getCoordinatorMembers(ctx)
+	if err != nil {
+		return err
+	}
+	return cli.attemptCall(ctx, members, call)
+}
+
 // ResolveConnectionToken answers a connection that the DAG of an attempt
 // dispatched to the calling worker declares, resolved in the attempt's
-// project while projects are on, and otherwise in the DAG's workspace. The
+// namespace while namespaces are on, and otherwise in the DAG's workspace. The
 // notification connection, which belongs to neither, never resolves.
 func (h *Handler) ResolveConnectionToken(ctx context.Context, req *coordinatorv1.ResolveConnectionTokenRequest) (*coordinatorv1.ResolveConnectionTokenResponse, error) {
 	// Only the coordinator's switch counts for a run on a worker, so the
@@ -142,13 +147,13 @@ func (h *Handler) ResolveConnectionToken(ctx context.Context, req *coordinatorv1
 		}
 		return &coordinatorv1.ResolveConnectionTokenResponse{Binding: gatewayBinding(conn)}, nil
 	}
+	if err := conn.Provider.NoToken(); err != nil && !req.GetCheckOnly() {
+		return nil, status.Errorf(codes.PermissionDenied, "connection %q: %v", ref.Name, err)
+	}
 	// A model connection's key stays with the coordinator, so no worker
-	// gets a token or a binding of one. A check that admission passed, for
-	// model steps alone, answers its provider.
+	// gets a binding of one. A check that admission passed, for model steps
+	// alone, answers its provider.
 	if conn.Provider.HoldsModelKey() {
-		if !req.GetCheckOnly() {
-			return nil, status.Errorf(codes.PermissionDenied, "connection %q: %v", ref.Name, connection.ErrModelConnection)
-		}
 		if err := conn.AdmitOnWorker(); err != nil {
 			return nil, connectionRPCError(err, codes.InvalidArgument)
 		}
@@ -218,15 +223,15 @@ func (h *Handler) inheritedConnectionBinding(ctx context.Context, dag *ir.DAG, r
 }
 
 // connectionOwner returns the owner of the connections of a run of dag in
-// the project ctx addresses: the project while projects are on, and
+// the namespace ctx addresses: the namespace while namespaces are on, and
 // otherwise the DAG's workspace, secretpkg.GlobalWorkspace for a DAG without
 // the label. It reports false when the run has no owner, as for a DAG whose
 // workspace labels name no single valid workspace.
 func (h *Handler) connectionOwner(ctx context.Context, dag *ir.DAG) (string, bool) {
-	if h.projectsEnabled {
+	if h.namespacesEnabled {
 		name := h.stores(ctx).Name
-		if scopeOf(ctx) == (dispatch.ProjectScope{}) {
-			name = project.DefaultName
+		if scopeOf(ctx) == (dispatch.NamespaceScope{}) {
+			name = namespace.DefaultName
 		}
 		return name, name != ""
 	}
@@ -238,8 +243,8 @@ func (h *Handler) connectionOwner(ctx context.Context, dag *ir.DAG) (string, boo
 // connectionOwner returns it.
 func (h *Handler) admitConnection(ctx context.Context, owner string, ref ir.ConnectionRef) error {
 	err := connection.Admit(ctx, h.connectionStore, owner, ref.Name, spec.RefConsumers(ref.Consumers), ref.Servers, ref.Origins)
-	if h.projectsEnabled && errors.Is(err, connection.ErrNotFound) {
-		return fmt.Errorf("%w: %q in project %q", connection.ErrNotFound, ref.Name, owner)
+	if h.namespacesEnabled && errors.Is(err, connection.ErrNotFound) {
+		return fmt.Errorf("%w: %q in namespace %q", connection.ErrNotFound, ref.Name, owner)
 	}
 	return err
 }
@@ -257,7 +262,7 @@ func (h *Handler) connectionAccount(ctx context.Context, conn *connection.Connec
 
 // connectionDAG returns the DAG that req acts for, of an attempt whose lease
 // the calling worker holds and that was dispatched to it, with ctx
-// addressing the attempt's project. A coordinator that cannot check leases
+// addressing the attempt's namespace. A coordinator that cannot check leases
 // fails as Internal, since FailedPrecondition tells the worker that the
 // connection needs reconnecting. A child the run reaches only by a
 // reference is denied with the reason.
@@ -275,8 +280,8 @@ func (h *Handler) connectionDAG(ctx context.Context, req *coordinatorv1.ResolveC
 	if !h.dispatchedToCaller(ctx, lease, req.GetClaimToken()) {
 		return ctx, nil, status.Error(codes.PermissionDenied, connectionAccessDenied)
 	}
-	// The request names no project: the attempt's lease tells it.
-	ctx, err = h.inProject(ctx, lease.Project)
+	// The request names no namespace: the attempt's lease tells it.
+	ctx, err = h.inNamespace(ctx, lease.Namespace)
 	if err != nil {
 		return ctx, nil, notReconnect(err)
 	}
@@ -390,6 +395,9 @@ func connectionBinding(conn *connection.Connection) *coordinatorv1.ConnectionBin
 	}
 	for _, svc := range conn.Services {
 		binding.Services = append(binding.Services, &coordinatorv1.ConnectionService{Name: svc.Name, Access: string(svc.Access)})
+	}
+	if conn.Identity != nil {
+		binding.Identity = convert.IdentityTargetToProto(conn.Identity.WithDefaults())
 	}
 	return binding
 }

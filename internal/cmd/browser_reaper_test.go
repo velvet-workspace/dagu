@@ -13,17 +13,17 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/browserhost"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/persis/file"
-	"github.com/dagucloud/dagu/v2/internal/persis/file/projectregistry"
-	"github.com/dagucloud/dagu/v2/internal/project"
+	"github.com/dagucloud/dagu/v2/internal/persis/file/namespaceregistry"
 	"github.com/stretchr/testify/require"
 )
 
-// reaperFixture holds the stores of project "ops" and a sweep that reads
-// runs where the server's project cache keeps them.
+// reaperFixture holds the stores of namespace "ops" and a sweep that reads
+// runs where the server's namespace cache keeps them.
 type reaperFixture struct {
-	ops       *file.ProjectStores
+	ops       *file.NamespaceStores
 	store     *browserhost.Store
 	resumable browserhost.ResumableFunc
 }
@@ -32,27 +32,27 @@ func newReaperFixture(t *testing.T) reaperFixture {
 	t.Helper()
 	ctx := t.Context()
 	root := t.TempDir()
-	cfg := &config.Config{ProjectsEnabled: true}
+	cfg := &config.Config{NamespacesEnabled: true}
 	cfg.Core.SkipExamples = true
 	cfg.Paths.DataDir = filepath.Join(root, "data")
 	cfg.Paths.DAGsDir = filepath.Join(root, "dags")
-	cfg.Paths.ProjectsDir = filepath.Join(root, "projects")
+	cfg.Paths.NamespacesDir = filepath.Join(root, "namespaces")
 	server := file.NewServerStores(cfg)
-	defaultStores, err := file.NewProjectStores(ctx, cfg, server, project.Project{Name: project.DefaultName}, file.ProjectStoreOptions{})
+	defaultStores, err := file.NewNamespaceStores(ctx, cfg, server, namespace.Namespace{Name: namespace.DefaultName}, file.NamespaceStoreOptions{})
 	require.NoError(t, err)
-	projectStores, err := file.NewProjectStores(ctx, cfg, server, project.Project{Name: "ops"}, file.ProjectStoreOptions{})
+	namespaceStores, err := file.NewNamespaceStores(ctx, cfg, server, namespace.Namespace{Name: "ops"}, file.NamespaceStoreOptions{})
 	require.NoError(t, err)
-	registry := projectregistry.New(cfg.Paths.DataDir)
-	_, err = registry.Create(ctx, project.CreateInput{Name: "ops"})
+	registry := namespaceregistry.New(cfg.Paths.DataDir)
+	_, err = registry.Create(ctx, namespace.CreateInput{Name: "ops"})
 	require.NoError(t, err)
-	projects := file.NewProjectStoreCache(registry, defaultStores,
-		func(context.Context, project.Project) (*file.ProjectStores, error) { return projectStores, nil },
-		server.ProjectReleases)
-	require.NoError(t, projects.Refresh(ctx))
+	namespaces := file.NewNamespaceStoreCache(registry, defaultStores,
+		func(context.Context, namespace.Namespace) (*file.NamespaceStores, error) { return namespaceStores, nil },
+		server.NamespaceReleases)
+	require.NoError(t, namespaces.Refresh(ctx))
 	return reaperFixture{
-		ops:       projectStores,
+		ops:       namespaceStores,
 		store:     browserhost.NewStore(filepath.Join(cfg.Paths.DataDir, browserhost.DataDirName)),
-		resumable: browserStepResumable(runRepositoryOf(defaultStores.DAGRunRepository, projects)),
+		resumable: browserStepResumable(runRepositoryOf(defaultStores.DAGRunRepository, namespaces)),
 	}
 }
 
@@ -60,9 +60,16 @@ func newReaperFixture(t *testing.T) reaperFixture {
 // in the given state.
 func writeRun(t *testing.T, repository *persis.DAGRunRepository, status ir.Status, step ir.NodeStatus) {
 	t.Helper()
+	writeRunUnder(t, repository, ir.DAGRunRef{}, status, step)
+}
+
+// writeRunUnder records run-1 as writeRun does, as a child run of root unless
+// root is zero.
+func writeRunUnder(t *testing.T, repository *persis.DAGRunRepository, root ir.DAGRunRef, status ir.Status, step ir.NodeStatus) {
+	t.Helper()
 	ctx := t.Context()
 	dag := &ir.DAG{Name: "portal"}
-	attempt, err := repository.CreateAttempt(ctx, dag, time.Now(), "run-1", persis.DAGRunCreateAttemptOptions{})
+	attempt, err := repository.CreateAttempt(ctx, dag, time.Now(), "run-1", persis.DAGRunCreateAttemptOptions{RootDAGRun: root})
 	require.NoError(t, err)
 	require.NoError(t, attempt.Open(ctx))
 	require.NoError(t, attempt.Write(ctx, ir.DAGRunStatus{
@@ -76,9 +83,17 @@ func writeRun(t *testing.T, repository *persis.DAGRunRepository, status ir.Statu
 // whether one sweep kept it.
 func (f reaperFixture) sweep(t *testing.T, library bool) bool {
 	t.Helper()
+	return f.sweepUnder(t, ir.DAGRunRef{}, library)
+}
+
+// sweepUnder sweeps as sweep does, with run-1 a child run of root unless root
+// is zero.
+func (f reaperFixture) sweepUnder(t *testing.T, root ir.DAGRunRef, library bool) bool {
+	t.Helper()
 	now := time.Now()
 	record := browserhost.Record{
-		ID: "detached", DAGName: "portal", DAGRunID: "run-1", StepName: "sign-in", Project: "ops", Library: library,
+		ID: "detached", DAGName: "portal", DAGRunID: "run-1", StepName: "sign-in", Namespace: "ops", Library: library,
+		RootDAGName: root.Name, RootDAGRunID: root.ID,
 		Profile: "portal", State: browserhost.StateDetached, Deadline: now.Add(time.Hour),
 	}
 	require.NoError(t, f.store.Save(record))
@@ -91,16 +106,16 @@ func (f reaperFixture) sweep(t *testing.T, library bool) bool {
 	return false
 }
 
-// A sweep releases the browser of a stopped run in a project other than the
-// default one, reading the run where the server's project cache keeps it.
-func TestBrowserReaperReleasesStoppedProjectRun(t *testing.T) {
+// A sweep releases the browser of a stopped run in a namespace other than the
+// default one, reading the run where the server's namespace cache keeps it.
+func TestBrowserReaperReleasesStoppedNamespaceRun(t *testing.T) {
 	f := newReaperFixture(t)
 	writeRun(t, f.ops.DAGRunRepository, ir.Aborted, ir.NodeAborted)
-	require.False(t, f.sweep(t, false), "the stopped project's browser still holds the portal profile")
+	require.False(t, f.sweep(t, false), "the stopped namespace's browser still holds the portal profile")
 }
 
-// A library DAG's run is read from the project's library runs, not from the
-// project's own runs of the same DAG name and run ID.
+// A library DAG's run is read from the namespace's library runs, not from the
+// namespace's own runs of the same DAG name and run ID.
 func TestBrowserReaperReadsLibraryRuns(t *testing.T) {
 	t.Run("StoppedLibraryRunReleasesBrowser", func(t *testing.T) {
 		f := newReaperFixture(t)
@@ -108,11 +123,33 @@ func TestBrowserReaperReadsLibraryRuns(t *testing.T) {
 		writeRun(t, libraryRuns, ir.Aborted, ir.NodeAborted)
 		require.False(t, f.sweep(t, true), "the stopped library run's browser still holds the portal profile")
 	})
-	t.Run("FinishedProjectRunKeepsWaitingLibraryBrowser", func(t *testing.T) {
+	t.Run("FinishedNamespaceRunKeepsWaitingLibraryBrowser", func(t *testing.T) {
 		f := newReaperFixture(t)
 		libraryRuns, _ := f.ops.LibraryRuns()
 		writeRun(t, libraryRuns, ir.Waiting, ir.NodeWaiting)
 		writeRun(t, f.ops.DAGRunRepository, ir.Succeeded, ir.NodeSucceeded)
-		require.True(t, f.sweep(t, true), "a finished project run closed the waiting library run's browser")
+		require.True(t, f.sweep(t, true), "a finished namespace run closed the waiting library run's browser")
 	})
+}
+
+// The browser of a child run closes once the child run is stopped, which it
+// is with its root, and stays open while the child run waits.
+func TestBrowserReaperReadsChildRuns(t *testing.T) {
+	root := ir.NewDAGRunRef("month-end", "root-1")
+	for name, tc := range map[string]struct {
+		status ir.Status
+		step   ir.NodeStatus
+		kept   bool
+	}{
+		"Stopped": {status: ir.Aborted, step: ir.NodeAborted},
+		"Waiting": {status: ir.Waiting, step: ir.NodeWaiting, kept: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newReaperFixture(t)
+			_, err := f.ops.DAGRunRepository.CreateAttempt(t.Context(), &ir.DAG{Name: root.Name}, time.Now(), root.ID, persis.DAGRunCreateAttemptOptions{})
+			require.NoError(t, err)
+			writeRunUnder(t, f.ops.DAGRunRepository, root, tc.status, tc.step)
+			require.Equal(t, tc.kept, f.sweepUnder(t, root, false))
+		})
+	}
 }

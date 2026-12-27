@@ -29,10 +29,15 @@ type SyncService interface {
 	Delete(ctx context.Context, itemID, message string, force bool) error
 	DeleteBatch(ctx context.Context, itemIDs []string, message string, force bool) ([]string, error)
 	DeleteAllMissing(ctx context.Context, message string) ([]string, error)
-	Move(ctx context.Context, oldID, newID, message string, force bool) error
+	Move(ctx context.Context, oldID, newID, message string, force bool) (*gitsync.SyncResult, error)
 	GetStatus(ctx context.Context) (*gitsync.OverallStatus, error)
 	GetSyncItemStatus(ctx context.Context, itemID string) (*gitsync.SyncItemState, error)
 	GetSyncItemDiff(ctx context.Context, itemID string) (*gitsync.SyncItemDiff, error)
+	Items(ctx context.Context, selectors []gitsync.ItemSelector) ([]gitsync.ItemView, error)
+	PlanChanges(ctx context.Context, changes gitsync.ChangeSet) (*gitsync.ChangePlan, error)
+	PublishChanges(ctx context.Context, changes gitsync.ChangeSet) (*gitsync.ChangeResult, error)
+	DiscardItems(ctx context.Context, items []gitsync.ItemRevision, dryRun bool) ([]gitsync.PlannedItem, error)
+	PreviewPull(ctx context.Context) (*gitsync.PullPreview, error)
 	GetConfig(ctx context.Context) (*gitsync.Config, error)
 	// UpdateConfig applies update to the current settings and saves the
 	// result, which it returns with warnings naming what the save left
@@ -57,10 +62,10 @@ func (a *API) requireSyncService() error {
 }
 
 // requireSyncRead allows reading git sync's status and settings: to anyone
-// with a role in the project a request addresses, and otherwise to a user
+// with a role in the namespace a request addresses, and otherwise to a user
 // who can see every workspace.
 func (a *API) requireSyncRead(ctx context.Context) error {
-	if _, ok := projectScopeFrom(ctx); ok {
+	if _, ok := namespaceScopeFrom(ctx); ok {
 		return nil
 	}
 	if a.authService == nil {
@@ -77,9 +82,9 @@ func (a *API) requireSyncRead(ctx context.Context) error {
 }
 
 // requireSyncWrite allows pulls and pushes to whoever may edit the DAGs of
-// the project a request addresses, and otherwise of every workspace.
+// the namespace a request addresses, and otherwise of every workspace.
 func (a *API) requireSyncWrite(ctx context.Context) error {
-	if _, ok := projectScopeFrom(ctx); ok {
+	if _, ok := namespaceScopeFrom(ctx); ok {
 		return a.requireDAGWriteForWorkspace(ctx, "")
 	}
 	if err := a.requireDAGWrite(ctx); err != nil {
@@ -172,17 +177,10 @@ func (a *API) SyncPull(ctx context.Context, _ api.SyncPullRequestObject) (api.Sy
 		return nil, err
 	}
 
-	result, err := a.syncService.Pull(ctx)
+	result, err := a.pullSync(ctx)
 	if err != nil {
 		return nil, internalError(err)
 	}
-
-	a.logAudit(ctx, audit.CategoryGitSync, "sync_pull", map[string]any{
-		"synced":    result.Synced,
-		"deleted":   result.Deleted,
-		"modified":  result.Modified,
-		"conflicts": result.Conflicts,
-	})
 
 	return api.SyncPull200JSONResponse(toAPISyncResult(result)), nil
 }
@@ -205,6 +203,10 @@ func (a *API) SyncPublishAll(ctx context.Context, req api.SyncPublishAllRequestO
 		if err != nil {
 			return nil, internalError(err)
 		}
+		if status.Items == nil && status.LastError != nil {
+			// The status was not read, so there may be items to publish.
+			return nil, internalError(errors.New(*status.LastError))
+		}
 		itemIDs = collectPublishableItemIDs(status)
 	} else {
 		itemIDs = append(itemIDs, (*req.Body.ItemIds)...)
@@ -220,10 +222,14 @@ func (a *API) SyncPublishAll(ctx context.Context, req api.SyncPublishAllRequestO
 
 	result, err := a.syncService.PublishAll(ctx, message, itemIDs)
 	if err != nil {
+		if apiErr, ok := errors.AsType[*Error](err); ok {
+			// A namespace's git sync answers with its own error.
+			return nil, apiErr
+		}
 		if gitsync.IsNotEnabled(err) {
 			return nil, errSyncNotConfigured
 		}
-		if errors.Is(err, gitsync.ErrPathPullPending) {
+		if errors.Is(err, gitsync.ErrPullPending) {
 			return api.SyncPublishAll409JSONResponse{Code: api.ErrorCodeConflict, Message: err.Error()}, nil
 		}
 		var validationErr *gitsync.ValidationError
@@ -360,7 +366,7 @@ func (a *API) GetSyncItemDiff(ctx context.Context, req api.GetSyncItemDiffReques
 // syncConfigUpdates makes each settings update read, change, and save the
 // settings in one step, so two updates at once never undo each other's
 // change, such as a new token. It spans every API of the server, as a
-// project's API is built again while an update may run on the old one.
+// namespace's API is built again while an update may run on the old one.
 var syncConfigUpdates sync.Mutex
 
 // maxAutoSyncIntervalSeconds is the longest auto-sync interval, one year.
@@ -454,7 +460,7 @@ func (a *API) PublishSyncItem(ctx context.Context, req api.PublishSyncItemReques
 	message, force := extractPublishOptions(req.Body)
 
 	result, err := a.syncService.Publish(ctx, req.ItemId, message, force)
-	if errors.Is(err, gitsync.ErrPathPullPending) {
+	if errors.Is(err, gitsync.ErrPullPending) {
 		return api.PublishSyncItem409JSONResponse{ItemId: req.ItemId, Message: err.Error()}, nil
 	}
 	if err != nil {
@@ -485,6 +491,13 @@ func (a *API) DiscardSyncItemChanges(ctx context.Context, req api.DiscardSyncIte
 				Code:    api.ErrorCodeNotFound,
 				Message: err.Error(),
 			}, nil
+		}
+		if errors.Is(err, gitsync.ErrPullPending) {
+			return nil, &Error{
+				Code:       api.ErrorCodeConflict,
+				Message:    err.Error(),
+				HTTPStatus: http.StatusConflict,
+			}
 		}
 		return nil, internalError(err)
 	}
@@ -578,7 +591,7 @@ func (a *API) DeleteSyncItem(ctx context.Context, req api.DeleteSyncItemRequestO
 	}
 
 	if err := a.syncService.Delete(ctx, req.ItemId, message, force); err != nil {
-		if errors.Is(err, gitsync.ErrPathPullPending) {
+		if errors.Is(err, gitsync.ErrPullPending) {
 			return api.DeleteSyncItem409JSONResponse{Code: api.ErrorCodeConflict, Message: err.Error()}, nil
 		}
 		if gitsync.IsDAGNotFound(err) {
@@ -629,7 +642,7 @@ func (a *API) SyncDeleteMissing(ctx context.Context, req api.SyncDeleteMissingRe
 
 	deleted, err := a.syncService.DeleteAllMissing(ctx, message)
 	if err != nil {
-		if errors.Is(err, gitsync.ErrPathPullPending) {
+		if errors.Is(err, gitsync.ErrPullPending) {
 			return api.SyncDeleteMissing409JSONResponse{Code: api.ErrorCodeConflict, Message: err.Error()}, nil
 		}
 		if _, ok := errors.AsType[*gitsync.ValidationError](err); ok || errors.Is(err, gitsync.ErrPushDisabled) {
@@ -682,7 +695,7 @@ func (a *API) SyncDeleteBatch(ctx context.Context, req api.SyncDeleteBatchReques
 
 	deleted, err := a.syncService.DeleteBatch(ctx, req.Body.ItemIds, message, force)
 	if err != nil {
-		if errors.Is(err, gitsync.ErrPathPullPending) {
+		if errors.Is(err, gitsync.ErrPullPending) {
 			return api.SyncDeleteBatch409JSONResponse{Code: api.ErrorCodeConflict, Message: err.Error()}, nil
 		}
 		if gitsync.IsDAGNotFound(err) {
@@ -750,8 +763,9 @@ func (a *API) MoveSyncItem(ctx context.Context, req api.MoveSyncItemRequestObjec
 		force = *req.Body.Force
 	}
 
-	if err := a.syncService.Move(ctx, req.ItemId, req.Body.NewItemId, message, force); err != nil {
-		if errors.Is(err, gitsync.ErrPathPullPending) {
+	result, err := a.syncService.Move(ctx, req.ItemId, req.Body.NewItemId, message, force)
+	if err != nil {
+		if errors.Is(err, gitsync.ErrPullPending) {
 			return api.MoveSyncItem409JSONResponse{ItemId: req.ItemId, Message: err.Error()}, nil
 		}
 		if gitsync.IsDAGNotFound(err) {
@@ -798,7 +812,7 @@ func (a *API) MoveSyncItem(ctx context.Context, req api.MoveSyncItemRequestObjec
 	})
 
 	return api.MoveSyncItem200JSONResponse{
-		Message: fmt.Sprintf("Moved %s to %s", req.ItemId, req.Body.NewItemId),
+		Message: result.Message,
 	}, nil
 }
 
@@ -930,15 +944,29 @@ func toAPISyncCounts(counts gitsync.StatusCounts) api.SyncStatusCounts {
 
 func toAPISyncResult(result *gitsync.SyncResult) api.SyncResultResponse {
 	return api.SyncResultResponse{
-		Success:   result.Success,
-		Message:   ptrOf(result.Message),
-		Synced:    ptrOf(result.Synced),
-		Deleted:   ptrOf(result.Deleted),
-		Modified:  ptrOf(result.Modified),
-		Conflicts: ptrOf(result.Conflicts),
-		Errors:    toAPISyncErrors(result.Errors),
-		Timestamp: result.Timestamp,
+		Success:      result.Success,
+		Message:      ptrOf(result.Message),
+		Synced:       ptrOf(result.Synced),
+		Deleted:      ptrOf(result.Deleted),
+		Modified:     ptrOf(result.Modified),
+		Conflicts:    ptrOf(result.Conflicts),
+		Suspended:    ptrOf(result.Suspended),
+		NotSuspended: ptrOf(result.NotSuspended),
+		LeftWebhooks: toAPISyncLeftWebhooks(result.LeftWebhooks),
+		Errors:       toAPISyncErrors(result.Errors),
+		Timestamp:    result.Timestamp,
 	}
+}
+
+func toAPISyncLeftWebhooks(webhooks []gitsync.LeftWebhook) *[]api.SyncLeftWebhook {
+	if len(webhooks) == 0 {
+		return nil
+	}
+	result := make([]api.SyncLeftWebhook, len(webhooks))
+	for i, webhook := range webhooks {
+		result[i] = api.SyncLeftWebhook{From: webhook.From, To: webhook.To}
+	}
+	return &result
 }
 
 func toAPISyncErrors(errors []gitsync.SyncError) *[]api.SyncError {

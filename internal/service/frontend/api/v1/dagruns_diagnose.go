@@ -8,6 +8,7 @@ import (
 	"errors"
 	"slices"
 
+	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
@@ -153,6 +154,11 @@ func (w *diagnosisWalk) visitChildren(ctx context.Context, step *ir.Node, path [
 	if step.Step.ExecutorConfig.Type == ir.ExecutorTypeDAGEnqueue {
 		return
 	}
+	// A step that a retry reset lists the child runs of an earlier attempt
+	// until it starts.
+	if startedAt, err := stringutil.ParseTime(step.StartedAt); err == nil && startedAt.IsZero() {
+		return
+	}
 	for _, ref := range step.SubRuns {
 		// Parallel items with the same params share one child run ID.
 		if w.seen[ref.DAGRunID] {
@@ -224,7 +230,7 @@ func ranUnsuccessfully(node *ir.Node) bool {
 		return false
 	}
 	switch node.Status {
-	case ir.NodeNotStarted, ir.NodeRunning, ir.NodeRetrying, ir.NodeWaiting,
+	case ir.NodeNotStarted, ir.NodeRunning, ir.NodeRetrying, ir.NodeWaiting, ir.NodeOnHold,
 		ir.NodeSucceeded, ir.NodeSkipped, ir.NodePartiallySucceeded:
 		return false
 	case ir.NodeFailed, ir.NodeRejected:

@@ -3,13 +3,17 @@
 
 import { backfillMessages } from '@/features/backfills/messages';
 import { addWorkerMessages } from '@/features/workers/add-worker/messages';
+import { workerScreenMessages } from '@/features/workers/screens/messages';
+import { identityMessages } from '@/features/identities/messages';
 import { mcpClientMessages } from '@/features/mcp-clients/messages';
 import { workspaceMessages } from '@/features/workflow-workspace/messages';
 import { connectionMessages } from '@/pages/connections/messages';
 import { libraryMessages } from '@/pages/library/messages';
 import { skillMessages } from '@/pages/skills/messages';
+import { sandboxMessages } from '@/pages/sandboxes/messages';
+import { terminalMessages } from '@/features/terminal/messages';
 import { gitSyncMessages } from '@/pages/git-sync/messages';
-import { projectMessages } from '@/pages/projects/messages';
+import { namespaceMessages } from '@/pages/namespaces/messages';
 import { inventoryMessages } from '@/pages/nodes/inventories/messages';
 import { nodeTestMessages, workerNodeMessages } from '@/pages/nodes/messages';
 import { workerAdminMessages } from '@/features/workers/messages';
@@ -79,8 +83,8 @@ export const baseGerman = {
     'Nur Admins können Kanäle für lokale Befehle ändern oder testen.',
   'This server does not run local commands. Enable permissions.write_dags and permissions.run_dags to deliver to this channel.':
     'Dieser Server führt keine lokalen Befehle aus. Für diesen Kanal permissions.write_dags und permissions.run_dags einschalten.',
-  'Set the rules of the selected project.':
-    'Regeln des ausgewählten Projekts festlegen.',
+  'Set the rules of the selected namespace.':
+    'Regeln des ausgewählten Namespaces festlegen.',
   'Set Global defaults and workspace overrides.':
     'Globale Vorgaben und Abweichungen für Arbeitsbereiche festlegen.',
   'Manage Slack, email, webhook, Telegram, and local command destinations.':
@@ -164,7 +168,7 @@ export const baseGerman = {
     'Eine Regel je Kanal. Für jedes Ziel mehrere Ereignisse wählbar.',
   'All changes saved': 'Alle Änderungen gespeichert',
   'Rules take effect after saving.': 'Regeln gelten nach dem Speichern.',
-  'Project rules saved': 'Regeln des Projekts gespeichert',
+  'Namespace rules saved': 'Regeln des Namespaces gespeichert',
   'Global rules saved': 'Globale Regeln gespeichert',
   'Workspace rules saved': 'Regeln des Arbeitsbereichs gespeichert',
   'Workspace now inherits Global rules':
@@ -331,6 +335,8 @@ export const baseGerman = {
   Apply: 'Anwenden',
   Approval: 'Freigabe',
   Approve: 'Freigeben',
+  'Approve: {step}': 'Freigeben: {step}',
+  'Approving...': 'Wird freigegeben …',
   'Approved by:': 'Freigegeben von:',
   'Are you sure you want to': 'Wirklich',
   'Are you sure you want to delete': 'Wirklich löschen:',
@@ -493,8 +499,8 @@ export const baseGerman = {
   Connection: 'Verbindung',
   'Connection disabled': 'Verbindung aus',
   Connections: 'Verbindungen',
-  'Connections are configured once, then selected by project or workflow incident routing.':
-    'Verbindungen werden einmal eingerichtet und dann von der Störungsweiterleitung des Projekts oder Ablaufs gewählt.',
+  'Connections are configured once, then selected by namespace or workflow incident routing.':
+    'Verbindungen werden einmal eingerichtet und dann von der Störungsweiterleitung des Namespaces oder Ablaufs gewählt.',
   'Connections are configured once, then selected by Global, workspace, or workflow incident routing.':
     'Verbindungen werden einmal eingerichtet und dann von der globalen, Arbeitsbereichs- oder Ablauf-Störungsweiterleitung gewählt.',
   'console.dagu.sh': 'console.dagu.sh',
@@ -509,14 +515,15 @@ export const baseGerman = {
   'Copy message': 'Nachricht kopieren',
   'Copy URL': 'URL kopieren',
   'Copy value': 'Wert kopieren',
+  'Copy value for {name}': 'Wert von {name} kopieren',
   'Copy YAML': 'YAML kopieren',
   'Correlation ID': 'Korrelations-ID',
   'CPU Usage': 'CPU-Auslastung',
   Create: 'Anlegen',
   'Create a channel before adding notification routes.':
     'Vor dem Hinzufügen von Benachrichtigungswegen einen Kanal anlegen.',
-  'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then project.':
-    'Eine Abweichung für den Ablauf nur anlegen, wenn er andere Ereignisse oder Ziele braucht. Reihenfolge: Ablauf, dann Projekt.',
+  'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then namespace.':
+    'Eine Abweichung für den Ablauf nur anlegen, wenn er andere Ereignisse oder Ziele braucht. Reihenfolge: Ablauf, dann Namespace.',
   'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then workspace, then Global.':
     'Eine Abweichung für den Ablauf nur anlegen, wenn er andere Ereignisse oder Ziele braucht. Reihenfolge: Ablauf, dann Arbeitsbereich, dann Global.',
   'Create an incoming-webhook Workflow in Teams, select its destination, save it, and copy the generated URL. Dagu sends the compatible MessageCard format automatically.':
@@ -579,6 +586,7 @@ export const baseGerman = {
   'DAGRun is queued for execution': 'Lauf wartet auf Ausführung',
   'Execution was aborted': 'Ausführung wurde abgebrochen',
   'Waiting for manual action': 'Wartet auf manuelle Aktion',
+  'Waiting for a worker': 'Wartet auf einen Worker',
   'Execution was rejected': 'Ausführung wurde abgelehnt',
   Workflow: 'Ablauf',
   DAGs: 'DAGs',
@@ -684,8 +692,9 @@ export const baseGerman = {
   'Double-click: Navigate to sub dagRun': 'Doppelklick: zum Unterlauf',
   Download: 'Herunterladen',
   'Download full log': 'Ganzes Protokoll herunterladen',
-  'Downstream steps keep their current status.':
-    'Nachfolgende Schritte behalten ihren Status.',
+  'Could not request download': 'Der Download konnte nicht angefordert werden',
+  'Downstream steps keep their current status. If any of them is aborted, the run does not succeed.':
+    'Nachfolgende Schritte behalten ihren Status. Ist einer davon abgebrochen, endet der Lauf nicht erfolgreich.',
   'Due now': 'Jetzt fällig',
   Duration: 'Dauer',
   'Duration:': 'Dauer:',
@@ -704,8 +713,8 @@ export const baseGerman = {
   'Edit workflow': 'Ablauf bearbeiten',
   Edited: 'Bearbeitet',
   'Effective Inherited Routes': 'Wirksame geerbte Wege',
-  'Effective order is workflow, then project.':
-    'Reihenfolge: Ablauf, dann Projekt.',
+  'Effective order is workflow, then namespace.':
+    'Reihenfolge: Ablauf, dann Namespace.',
   'Effective order is workflow, workspace, then Global.':
     'Reihenfolge: Ablauf, Arbeitsbereich, dann Global.',
   'Eligible steps execute and replace their materializations only after success.':
@@ -731,6 +740,7 @@ export const baseGerman = {
     'Pfad für die neue Wiki-Seite eingeben. / trennt Verzeichnisse.',
   'Enter a search term and press Enter or click Search':
     'Suchbegriff eingeben und Enter drücken oder Suche klicken',
+  'Enter {field}': '{field} eingeben',
   'Enter a custom run ID': 'Eigene Lauf-ID eingeben',
   'Enter your license or trial key to activate Dagu features. You can obtain a key from':
     'Lizenz- oder Testschlüssel eingeben, um Dagu-Funktionen freizuschalten. Einen Schlüssel gibt es bei',
@@ -763,6 +773,8 @@ export const baseGerman = {
   Examples: 'Beispiele',
   'Execute permission is required to answer or restart this session.':
     'Zum Antworten oder Neustarten dieser Sitzung ist Ausführungsrecht nötig.',
+  'Execute permission is required to act on this approval.':
+    'Zum Bearbeiten dieser Freigabe ist Ausführungsrecht nötig.',
   'Execute permission is required to complete this task.':
     'Zum Erledigen dieser Aufgabe ist Ausführungsrecht nötig.',
   Execution: 'Ausführung',
@@ -786,6 +798,13 @@ export const baseGerman = {
   failed: 'fehlgeschlagen',
   Failed: 'Fehlgeschlagen',
   'Failed audit entries': 'Fehlgeschlagene Prüfeinträge',
+  'Failed to approve step': 'Schritt konnte nicht freigegeben werden',
+  'Failed to reject the run': 'Lauf konnte nicht abgelehnt werden',
+  'Failed to retry step': 'Schritt konnte nicht wiederholt werden',
+  'Failed to complete the human task.':
+    'Benutzeraufgabe konnte nicht abgeschlossen werden.',
+  'Failed to push back the human task.':
+    'Benutzeraufgabe konnte nicht zurückgegeben werden.',
   'Failed to load DAG run details': 'Laufdetails konnten nicht geladen werden',
   'Failed to load DAG spec:': 'DAG-Definition konnte nicht geladen werden:',
   'Failed to load data': 'Daten konnten nicht geladen werden',
@@ -843,14 +862,14 @@ export const baseGerman = {
   'Generate HMAC': 'HMAC erzeugen',
   'Git Sync': 'Git-Abgleich',
   Global: 'Global',
-  '{project} project defaults inherited by its workflows':
-    'Vorgaben des Projekts {project}, die seine Abläufe erben',
-  'Choose where the {project} project sends workflow updates, and when.':
-    'Wählen, wohin das Projekt {project} Ablauf-Meldungen sendet und wann.',
-  'Manage the environment profiles and secret references that runs in the {project} project use.':
-    'Umgebungsprofile und Geheimnis-Verweise der Läufe im Projekt {project} verwalten.',
-  'The secret ref belongs to project {project}.':
-    'Der Geheimnis-Verweis gehört zum Projekt {project}.',
+  '{namespace} namespace defaults inherited by its workflows':
+    'Vorgaben des Namespaces {namespace}, die seine Abläufe erben',
+  'Choose where the {namespace} namespace sends workflow updates, and when.':
+    'Wählen, wohin der Namespace {namespace} Ablauf-Meldungen sendet und wann.',
+  'Manage the environment profiles and secret references that runs in the {namespace} namespace use.':
+    'Umgebungsprofile und Geheimnis-Verweise der Läufe im Namespace {namespace} verwalten.',
+  'The secret ref belongs to namespace {namespace}.':
+    'Der Geheimnis-Verweis gehört zum Namespace {namespace}.',
   'Global defaults inherited by all workflows':
     'Globale Vorgaben, die alle Abläufe erben',
   'Global rules apply by default. Workspace and workflow settings override them only when configured.':
@@ -876,7 +895,6 @@ export const baseGerman = {
   'Hide events': 'Ereignisse ausblenden',
   History: 'Verlauf',
   'Connection: {id}': 'Verbindung: {id}',
-  'Command: {command}': 'Befehl: {command}',
   'N/A': 'k. A.',
   '{key}: {count} item': '{key}: {count} Eintrag',
   '{key}: {count} items': '{key}: {count} Einträge',
@@ -889,12 +907,17 @@ export const baseGerman = {
   '{count} queues': '{count} Warteschlangen',
   worker: 'Worker',
   task: 'Aufgabe',
-  '({count} up)': '({count} oben)',
   '{count} item': '{count} Eintrag',
   '{count} items': '{count} Einträge',
   '{count} match shown': '{count} Treffer angezeigt',
   '{count} matches shown': '{count} Treffer angezeigt',
   'Pulled {synced}, removed {deleted}': '{synced} geholt, {deleted} entfernt',
+  'Suspended, as renames of a suspended DAG: {names}':
+    'Als Umbenennung eines angehaltenen DAG angehalten: {names}',
+  'Not suspended, since another DAG has the new name of a suspended DAG: {names}':
+    'Nicht angehalten, da ein anderer DAG den neuen Namen eines angehaltenen DAG hat: {names}',
+  'Webhooks still point to the old names of renamed DAGs: {names}. Create new ones and give senders their URLs.':
+    'Webhooks zeigen noch auf die alten Namen umbenannter DAGs: {names}. Erstellen Sie neue und geben Sie den Absendern deren URLs.',
   'Published {item}': '{item} veröffentlicht',
   'Published {count} item': '{count} Eintrag veröffentlicht',
   'Published {count} items': '{count} Einträge veröffentlicht',
@@ -941,6 +964,16 @@ export const baseGerman = {
     'Solange diese Abweichung für den Ablauf besteht, gelten geerbte Regeln nicht. Kanal hinzufügen oder zum Erben zurücksetzen.',
   'Inline preview is truncated. Use Copy or Download for the full file.':
     'Die Vorschau ist gekürzt. Für die ganze Datei Kopieren oder Herunterladen nutzen.',
+  '{count} changed file': '{count} geänderte Datei',
+  '{count} changed files': '{count} geänderte Dateien',
+  'New file': 'Neue Datei',
+  'Deleted file': 'Gelöschte Datei',
+  'Renamed file': 'Umbenannte Datei',
+  'Copied file': 'Kopierte Datei',
+  'Binary file': 'Binärdatei',
+  Executable: 'Ausführbar',
+  'Symbolic link': 'Symbolischer Link',
+  Submodule: 'Submodul',
   'Inputs:': 'Eingaben:',
   'Inspect step': 'Schritt ansehen',
   'Interactive shell connection to local server as':
@@ -1159,7 +1192,7 @@ export const baseGerman = {
   'No path information available': 'Keine Pfadangaben vorhanden',
   'No profile': 'Kein Profil',
   'No profiles found.': 'Keine Profile gefunden.',
-  'No project roles': 'Keine Projektrollen',
+  'No namespace roles': 'Keine Namespace-Rollen',
   'No workspace roles': 'Keine Arbeitsbereichsrollen',
   'No queued items in this queue.':
     'Keine wartenden Einträge in dieser Warteschlange.',
@@ -1234,9 +1267,22 @@ export const baseGerman = {
     'Noch keine Wiki-Seite verweist auf diesen DAG.',
   'No Wiki pages yet.': 'Noch keine Wiki-Seiten.',
   'No workers connected': 'Keine Worker verbunden',
+  'Late heartbeat': 'Heartbeat verspätet',
+  'Not responding': 'Antwortet nicht',
+  Standby: 'Standby',
+  'Older version': 'Ältere Version',
+  'Newer version': 'Neuere Version',
+  'Default namespace only': 'Nur Standard-Namespace',
+  Platform: 'Plattform',
+  'Last heartbeat': 'Letzter Heartbeat',
+  '{running} of {total}': '{running} von {total}',
+  '{running} of {total} running': '{running} von {total} belegt',
+  '{count} not responding': '{count} ohne Antwort',
+  'Details of {name}': 'Details zu {name}',
   'Version not reported': 'Version nicht gemeldet',
   'older than the server': 'älter als der Server',
-  'gets only default-project runs': 'erhält nur Läufe des Standardprojekts',
+  'gets only default-namespace runs':
+    'erhält nur Läufe des Standard-Namespaces',
   'newer than the server': 'neuer als der Server',
   '{count} worker runs an older Dagu version than the server.':
     '{count} Worker hat eine ältere Dagu-Version als der Server.',
@@ -1373,6 +1419,7 @@ export const baseGerman = {
   'Lifecycle handlers': 'Lebenszyklus-Handler',
   'Copy run ID': 'Lauf-ID kopieren',
   'Run ID copied to clipboard': 'Lauf-ID kopiert',
+  'Please fill in all required fields': 'Bitte alle Pflichtfelder ausfüllen',
   'Please check the following errors:': 'Bitte folgende Fehler prüfen:',
   pollers: 'Abfrager',
   Port: 'Port',
@@ -1453,6 +1500,7 @@ export const baseGerman = {
   rejected: 'abgelehnt',
   Rejected: 'Abgelehnt',
   'Rejected by:': 'Abgelehnt von:',
+  'Rejecting...': 'Wird abgelehnt …',
   'Rejection reason (optional)': 'Ablehnungsgrund (optional)',
   'Relative path without .md extension. Use / for directories.':
     'Relativer Pfad ohne .md-Endung. / trennt Verzeichnisse.',
@@ -1563,16 +1611,17 @@ export const baseGerman = {
     '{name} wurde hinzugefügt, ist aber noch nicht verbunden.',
   'Only a manager of this workspace adds or reconnects connections.':
     'Nur ein Manager dieses Arbeitsbereichs fügt Verbindungen hinzu oder verbindet sie neu.',
-  'Only a manager of this project adds or reconnects connections.':
-    'Nur ein Manager dieses Projekts fügt Verbindungen hinzu oder verbindet sie neu.',
+  'Only a manager of this namespace adds or reconnects connections.':
+    'Nur ein Manager dieses Namespaces fügt Verbindungen hinzu oder verbindet sie neu.',
   "Couldn't load the connections.":
     'Die Verbindungen konnten nicht geladen werden.',
   'Edit the other fields in YAML': 'Übrige Felder im YAML bearbeiten',
-  'Project default ({name})': 'Projektstandard ({name})',
+  'Namespace default ({name})': 'Namespace-Standard ({name})',
   "The CLI's own sign-in": 'Eigene Anmeldung der CLI',
   "No connection: the step's provider settings":
     'Keine Verbindung: Anbietereinstellungen des Schritts',
-  'Project default model ({model})': 'Standardmodell des Projekts ({model})',
+  'Namespace default model ({model})':
+    'Standardmodell des Namespaces ({model})',
   'Choose a model': 'Modell wählen',
   'Search models': 'Modelle durchsuchen',
   'No matching models': 'Keine passenden Modelle',
@@ -1735,8 +1784,8 @@ export const baseGerman = {
   'No error recorded': 'Kein Fehler aufgezeichnet',
   'Run of {time}': 'Lauf von {time}',
   'Backfill {id}': 'Nachholen {id}',
-  'This run belongs to project {project}':
-    'Dieser Lauf gehört zum Projekt {project}',
+  'This run belongs to namespace {namespace}':
+    'Dieser Lauf gehört zum Namespace {namespace}',
   Slot: 'Termin',
   'the latest fire': 'der letzte Start',
   'from the clock': 'von der Uhr',
@@ -1872,8 +1921,8 @@ export const baseGerman = {
   'Remove incident connection': 'Störungs-Verbindung entfernen',
   'Remove the license from this machine and return to community mode.':
     'Lizenz von diesem Rechner entfernen und zum Community-Modus zurückkehren.',
-  'Remove this workflow override and inherit the project notification rules?':
-    'Diese Abweichung für den Ablauf entfernen und die Benachrichtigungsregeln des Projekts erben?',
+  'Remove this workflow override and inherit the namespace notification rules?':
+    'Diese Abweichung für den Ablauf entfernen und die Benachrichtigungsregeln des Namespaces erben?',
   'Remove this workflow override and inherit workspace or Global notification rules?':
     'Diese Abweichung für den Ablauf entfernen und Benachrichtigungsregeln von Arbeitsbereich oder Global erben?',
   Rename: 'Umbenennen',
@@ -1904,6 +1953,8 @@ export const baseGerman = {
   'Resize step details': 'Größe der Schrittdetails ändern',
   'Maximize panel': 'Bereich maximieren',
   'Restore panel': 'Bereich wiederherstellen',
+  'Full screen': 'Vollbild',
+  'Exit full screen': 'Vollbild beenden',
   'Resize sub-run view': 'Größe der Unterlauf-Ansicht ändern',
   'Resize workflow view': 'Größe der Ablauf-Ansicht ändern',
   'Cmd/Ctrl+Click for new tab': 'Cmd/Strg+Klick für neuen Tab',
@@ -1951,15 +2002,43 @@ export const baseGerman = {
   'Retry loading more': 'Mehr laden erneut versuchen',
   'Retry queue': 'Warteschlange erneut versuchen',
   'Retry request accepted': 'Wiederholungsanfrage angenommen',
+  'Only a failed step can be retried while its run is running.':
+    'Während des Laufs kann nur ein fehlgeschlagener Schritt wiederholt werden.',
+  'Only a failed step can be set by hand while its run is running.':
+    'Während des Laufs kann nur der Status eines fehlgeschlagenen Schritts manuell gesetzt werden.',
+  'This router failed to choose its next steps, so it cannot be set by hand while its run is running.':
+    'Dieser Verzweiger konnte die nächsten Schritte nicht bestimmen. Während des Laufs kann sein Status daher nicht manuell gesetzt werden.',
+  'This server runs an older version of Dagu, so the step can be retried once the run ends.':
+    'Dieser Server verwendet eine ältere Dagu-Version. Der Schritt kann daher erst nach dem Ende des Laufs wiederholt werden.',
+  'The outputs of this step could not be loaded.':
+    'Die Ausgaben dieses Schritts konnten nicht geladen werden.',
+  'Success publishes these values. They are stored as plain text.':
+    '„Erfolg“ veröffentlicht diese Werte. Sie werden im Klartext gespeichert.',
+  'Read by {readers}': 'Gelesen von {readers}',
+  'Read by {readers}. No value yet.':
+    'Gelesen von {readers}. Noch kein Wert.',
+  'The stored value is kept': 'Der gespeicherte Wert bleibt erhalten',
+  'workflow outputs': 'Workflow-Ausgaben',
+  'The steps that this failure blocked run after it.':
+    'Die durch diesen Fehler blockierten Schritte laufen danach.',
+  'This retry is no longer available. Close this dialog and check the run.':
+    'Diese Wiederholung ist nicht mehr verfügbar. Schließen Sie diesen Dialog und prüfen Sie den Lauf.',
   'Retry scope': 'Umfang der Wiederholung',
   'Retry selected': 'Gewählte wiederholen',
   'Retry step': 'Schritt wiederholen',
+  'Retry: {step}': 'Wiederholen: {step}',
   'Retry this step?': 'Diesen Schritt wiederholen?',
-  'Retry unavailable while the DAG run is running.':
-    'Wiederholen geht nicht, solange der Lauf läuft.',
-  'Retry unavailable while the root DAG run is running.':
-    'Wiederholen geht nicht, solange der oberste Lauf läuft.',
   'Retrying...': 'Wird wiederholt …',
+  Hold: 'Anhalten',
+  Release: 'Freigeben',
+  'On hold': 'Angehalten',
+  'Hold set': 'Halt gesetzt',
+  'On hold by {name}': 'Angehalten von {name}',
+  'Hold set by {name}': 'Halt gesetzt von {name}',
+  'The step does not start until it is released. Other steps go on.':
+    'Der Schritt startet erst, wenn er freigegeben wird. Andere Schritte laufen weiter.',
+  'The step can start again.': 'Der Schritt kann wieder starten.',
+  'Failed to change the hold': 'Der Halt konnte nicht geändert werden',
   'Reuse previous output': 'Vorherige Ausgabe übernehmen',
   Revert: 'Zurücksetzen',
   'Revert to last saved version':
@@ -2267,8 +2346,8 @@ export const baseGerman = {
     'Dieser Ablauf ist nicht im gewählten Arbeitsbereich.',
   'This workflow override has no destinations. Inherited rules are not used while the override exists.':
     'Diese Ablauf-Abweichung hat keine Ziele. Solange sie besteht, gelten geerbte Regeln nicht.',
-  'This workflow override replaces the project rules for future runs. Send test verifies delivery now.':
-    'Diese Ablauf-Abweichung ersetzt die Regeln des Projekts für künftige Läufe. Test senden prüft die Zustellung jetzt.',
+  'This workflow override replaces the namespace rules for future runs. Send test verifies delivery now.':
+    'Diese Ablauf-Abweichung ersetzt die Regeln des Namespaces für künftige Läufe. Test senden prüft die Zustellung jetzt.',
   'This workflow override replaces workspace and Global rules for future runs. Send test verifies delivery now.':
     'Diese Ablauf-Abweichung ersetzt die Regeln von Arbeitsbereich und Global für künftige Läufe. Test senden prüft die Zustellung jetzt.',
   'This DAG uses': 'Dieser DAG verwendet',
@@ -2287,6 +2366,10 @@ export const baseGerman = {
     'Dieser Bereich nutzt den nächsten eingerichteten übergeordneten Weg.',
   'This starts a new conversation and retries this step with its original prompt. The previous conversation is retained until this DAG run is deleted. Files already changed in the workspace are not reverted.':
     'Das startet eine neue Unterhaltung und wiederholt diesen Schritt mit seinem ursprünglichen Prompt. Die vorherige Unterhaltung bleibt, bis dieser Lauf gelöscht wird. Bereits geänderte Dateien im Arbeitsbereich werden nicht zurückgesetzt.',
+  'Runs this step again, then waits for approval again.':
+    'Führt diesen Schritt erneut aus und wartet dann wieder auf Freigabe.',
+  'Runs {step} and every step that depends on it again, then waits for approval again.':
+    'Führt {step} und alle davon abhängigen Schritte erneut aus und wartet dann wieder auf Freigabe.',
   'This step and all downstream steps': 'Dieser Schritt und alle nachfolgenden',
   'This step only': 'Nur dieser Schritt',
   'This webhook currently accepts the existing token only. HMAC signing is off until you enable it.':
@@ -2619,7 +2702,7 @@ export const baseGerman = {
   '{title} column': 'Spalte {title}',
   '{workspace} overrides layered on top of global defaults':
     'Abweichungen von {workspace} über den globalen Vorgaben',
-  '{project} project': 'Projekt {project}',
+  '{namespace} namespace': 'Namespace {namespace}',
   '{workspace} workspace': 'Arbeitsbereich {workspace}',
   '{workspace} override': 'Abweichung {workspace}',
   'Actions for {name}': 'Aktionen für {name}',
@@ -2685,7 +2768,7 @@ export const baseGerman = {
   'Reschedule {count} Run': '{count} Lauf neu einplanen',
   'Reschedule {count} Runs': '{count} Läufe neu einplanen',
   'Reset Password for {username}': 'Passwort zurücksetzen für {username}',
-  'Resolved during a run ({count})': 'Während eines Laufs aufgelöst ({count})',
+  'May resolve during a run ({count})': 'Wird möglicherweise während eines Laufs aufgelöst ({count})',
   'Retry {count} Run': '{count} Lauf wiederholen',
   'Retry {count} Runs': '{count} Läufe wiederholen',
   'Reuse previous output for {step}': 'Vorherige Ausgabe für {step} übernehmen',
@@ -2698,6 +2781,10 @@ export const baseGerman = {
   'Step references its own output': 'Schritt verweist auf seine eigene Ausgabe',
   'Sibling Properties ({count})': 'Benachbarte Eigenschaften ({count})',
   'Step id does not exist': 'Schritt-ID existiert nicht',
+  'Step property does not exist': 'Schritt-Eigenschaft existiert nicht',
+  'Param is not declared': 'Parameter ist nicht deklariert',
+  'Step does not depend on the referenced step':
+    'Schritt hängt nicht vom referenzierten Schritt ab',
   'Supporting files': 'Zusatzdateien',
   'A2A publishing file': 'A2A-Veröffentlichungsdatei',
   'A2A publishing files': 'A2A-Veröffentlichungsdateien',
@@ -2859,7 +2946,7 @@ export const baseGerman = {
   'Retrying steps': 'Schritte werden wiederholt',
   'Failed steps': 'Fehlgeschlagene Schritte',
   'Partial Success': 'Teilweise erfolgreich',
-  '{project} project rules': 'Regeln des Projekts {project}',
+  '{namespace} namespace rules': 'Regeln des Namespaces {namespace}',
   'Global rules': 'Globale Regeln',
   '{workspace} workspace rules': 'Regeln des Arbeitsbereichs {workspace}',
   'No events': 'Keine Ereignisse',
@@ -3038,8 +3125,8 @@ export const baseGerman = {
   'Run status': 'Laufstatus',
   'Error messages': 'Fehlermeldungen',
   'Dagu sends no telemetry.': 'Dagu sendet keine Telemetrie.',
-  'Get an email when a workflow fails or this server goes down. Free for one server.':
-    'Erhalten Sie eine E-Mail, wenn ein Workflow fehlschlägt oder dieser Server ausfällt. Kostenlos für einen Server.',
+  'Get an email when a workflow fails or this server goes down. Free for up to 3 servers.':
+    'Erhalten Sie eine E-Mail, wenn ein Workflow fehlschlägt oder dieser Server ausfällt. Kostenlos für bis zu 3 Server.',
   'Remote MCP through Dagu Cloud': 'Remote-MCP über Dagu Cloud',
   'Remote MCP': 'Remote-MCP',
   'Remote MCP role': 'Remote-MCP-Rolle',
@@ -3071,8 +3158,8 @@ export const baseGerman = {
   "Dagu Cloud emails alerts to the workspace's owners and admins.":
     'Dagu Cloud schickt Warnungen per E-Mail an Besitzer und Admins des Arbeitsbereichs.',
   'Dagu Cloud alerts': 'Dagu-Cloud-Warnungen',
-  'Watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.':
-    'Überwacht diesen Server von außen und benachrichtigt Sie, wenn er ausfällt oder ein Workflow fehlschlägt. Kostenlos für einen Server.',
+  'Watches this server from outside and alerts you when it goes down or a workflow fails. Free for up to 3 servers.':
+    'Überwacht diesen Server von außen und benachrichtigt Sie, wenn er ausfällt oder ein Workflow fehlschlägt. Kostenlos für bis zu 3 Server.',
   'This server reports nothing to Dagu Cloud, so Dagu Cloud sends no alerts.':
     'Dieser Server meldet nichts an Dagu Cloud, daher sendet Dagu Cloud keine Warnungen.',
   'Alerts when this server goes down. Report run status to also get failed workflows.':
@@ -3268,6 +3355,41 @@ export const baseGerman = {
   '{count} more sub-runs are waiting': '{count} weitere Unterläufe warten',
   'Action required': 'Aktion nötig',
   'An agent is waiting for an answer.': 'Ein Agent wartet auf eine Antwort.',
+  Send: 'Senden',
+  'Message to {step}': 'Nachricht an {step}',
+  'The chat has ended.': 'Der Chat ist beendet.',
+  'Continue to {step}': 'Weiter zu {step}',
+  Continue: 'Weiter',
+  'Finish chat': 'Chat abschließen',
+  'Ask for a change': 'Änderung anfordern',
+  'Back to chat': 'Zurück zum Chat',
+  'Back to approval': 'Zurück zur Freigabe',
+  'You cannot come back to the chat after this.': 'Danach ist keine Rückkehr zum Chat möglich.',
+  'The chat goes on with your message.': 'Der Chat geht mit Ihrer Nachricht weiter.',
+  'Finish without answering': 'Ohne Antwort beenden',
+  'The last reply is the result of this step.': 'Die letzte Antwort ist das Ergebnis dieses Schritts.',
+  'The last reply becomes {output}.': 'Die letzte Antwort wird zu {output}.',
+  'You can send the next message after the reply.': 'Die nächste Nachricht kann nach der Antwort gesendet werden.',
+  'The agent continues after your answer.': 'Der Agent fährt nach Ihrer Antwort fort.',
+  'Answer the question': 'Frage beantworten',
+  'Or ask for a change': 'Oder eine Änderung anfordern',
+  'Working on the reply': 'Antwort wird erstellt',
+  'Message saved. Waits for a worker':
+    'Nachricht gespeichert. Wartet auf einen Worker',
+  'Message saved. Waits for a worker with {selector}':
+    'Nachricht gespeichert. Wartet auf einen Worker mit {selector}',
+  'Step prompt': 'Prompt des Schritts',
+  'System prompt': 'System-Prompt',
+  'Tool result': 'Tool-Ergebnis',
+  '{count} tokens': '{count} Tokens',
+  '{step} continues the conversation': '{step} setzt das Gespräch fort',
+  '{step} is waiting for your reply.': '{step} wartet auf Ihre Antwort.',
+  'Chat: {step}': 'Chat: {step}',
+  Reply: 'Antworten',
+  'Failed to send the message': 'Die Nachricht konnte nicht gesendet werden',
+  'Failed to end the chat': 'Der Chat konnte nicht beendet werden',
+  'Execute permission is required to chat with this step.':
+    'Zum Chatten mit diesem Schritt ist die Ausführungsberechtigung erforderlich.',
   'Queue wait': 'Wartezeit',
   Manual: 'Manuell',
   'Sub-DAG': 'Unter-DAG',
@@ -3322,7 +3444,7 @@ export const baseGerman = {
   'Dagu Cloud': 'Dagu Cloud',
   'Notification channel': 'Benachrichtigungskanal',
   'Local MCP': 'Lokales MCP',
-  'Free for one server': 'Kostenlos für einen Server',
+  'Free for up to 3 servers': 'Kostenlos für bis zu 3 Server',
   'Paid plan or trial': 'Bezahlter Plan oder Testphase',
   'Watches this server from outside: alerts when it goes down or a workflow fails.':
     'Überwacht diesen Server von außen: benachrichtigt, wenn er ausfällt oder ein Workflow fehlschlägt.',
@@ -3338,8 +3460,8 @@ export const baseGerman = {
   'Remote MCP status unavailable': 'Remote-MCP-Status nicht verfügbar',
   Access: 'Zugriff',
   Approvals: 'Freigaben',
-  'Let MCP calls complete human tasks. Needs the Operator or Developer role.':
-    'MCP-Aufrufe Benutzeraufgaben erledigen lassen. Braucht die Rolle Operator oder Entwickler.',
+  'Let MCP calls complete human tasks, release held steps, and set step status. Needs the Operator or Developer role.':
+    'MCP-Aufrufe Benutzeraufgaben erledigen, angehaltene Schritte freigeben und den Status von Schritten ändern lassen. Braucht die Rolle Operator oder Entwickler.',
   On: 'An',
   'cloud.remote_access and cloud.remote_approvals in the server configuration set these. Change them there and restart Dagu.':
     'Diese setzen cloud.remote_access und cloud.remote_approvals in der Serverkonfiguration. Dort ändern und Dagu neu starten.',
@@ -3413,6 +3535,29 @@ export const baseGerman = {
   'Update available: v{current} → {latest} {guideLink} · {updateNow}':
     'Update verfügbar: v{current} → {latest} {guideLink} · {updateNow}',
   'Update now': 'Jetzt aktualisieren',
+  'Checking for updates…': 'Suche nach Updates…',
+  'Downloading Dagu Desktop {version}':
+    'Dagu Desktop {version} wird heruntergeladen',
+  'Download progress': 'Downloadfortschritt',
+  'Dagu Desktop {version} is ready': 'Dagu Desktop {version} ist bereit',
+  'Restart to update. Runs in progress keep running.':
+    'Neu starten, um zu aktualisieren. Aktive Läufe gehen weiter.',
+  'Restart to update': 'Neu starten und aktualisieren',
+  Later: 'Später',
+  "What's new": 'Neuerungen',
+  'Discard and restart': 'Verwerfen und neu starten',
+  'This page has unsaved changes. The restart discards them.':
+    'Diese Seite enthält nicht gespeicherte Änderungen. Der Neustart verwirft sie.',
+  'Installing Dagu Desktop {version}…':
+    'Dagu Desktop {version} wird installiert…',
+  'Dagu Desktop restarts by itself when it is done.':
+    'Danach startet Dagu Desktop von selbst neu.',
+  'Dagu Desktop is up to date': 'Dagu Desktop ist auf dem neuesten Stand',
+  'Version {version}': 'Version {version}',
+  'Dagu Desktop was not updated': 'Dagu Desktop wurde nicht aktualisiert',
+  'Dagu Desktop was updated to {version}':
+    'Dagu Desktop wurde auf {version} aktualisiert',
+  Hide: 'Ausblenden',
   'The update did not start: {error}':
     'Das Update ist nicht gestartet: {error}',
   'Update Dagu': 'Dagu aktualisieren',
@@ -3611,8 +3756,8 @@ export const baseGerman = {
     'Ein Dienstkonto hat höchstens 10 Schlüssel. Löschen Sie einen seiner Schlüssel, um einen weiteren anzulegen.',
   'An API key with this name already exists.':
     'Ein API-Schlüssel mit diesem Namen existiert bereits.',
-  'Only an admin can give a service account a server-wide role, a workspace grant, or a grant on a project you do not manage.':
-    'Nur ein Admin kann einem Dienstkonto eine serverweite Rolle, eine Arbeitsbereichsberechtigung oder eine Berechtigung für ein Projekt geben, das Sie nicht verwalten.',
+  'Only an admin can give a service account a server-wide role, a workspace grant, or a grant on a namespace you do not manage.':
+    'Nur ein Admin kann einem Dienstkonto eine serverweite Rolle, eine Arbeitsbereichsberechtigung oder eine Berechtigung für einen Namespace geben, den Sie nicht verwalten.',
   'The request failed.': 'Die Anfrage ist fehlgeschlagen.',
   'Edit service account': 'Dienstkonto bearbeiten',
   'Create service account': 'Dienstkonto anlegen',
@@ -3665,15 +3810,19 @@ export const german = {
   ...workspaceMessages.de,
   ...backfillMessages.de,
   ...addWorkerMessages.de,
+  ...workerScreenMessages.de,
   ...mcpClientMessages.de,
   ...nodeTestMessages.de,
   ...workerNodeMessages.de,
   ...workerAdminMessages.de,
   ...inventoryMessages.de,
   ...connectionMessages.de,
-  ...projectMessages.de,
+  ...identityMessages.de,
+  ...namespaceMessages.de,
   ...libraryMessages.de,
   ...skillMessages.de,
+  ...sandboxMessages.de,
+  ...terminalMessages.de,
   ...gitSyncMessages.de,
   ...baseGerman,
 } as const satisfies Record<StaticMessage, string>;

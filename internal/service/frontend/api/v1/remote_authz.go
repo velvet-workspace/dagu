@@ -57,6 +57,7 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"PreviewCalendar":                 remoteNodeAccessRead,
 	"GetDAGRunActivity":               remoteNodeAccessRead,
 	"GetDAGListActivity":              remoteNodeAccessRead,
+	"GetDAGListMissedSlots":           remoteNodeAccessRead,
 	"GetDAGRunChanges":                remoteNodeAccessRead,
 	"GetDAGRunNotices":                remoteNodeAccessRead,
 	"ListDAGRuns":                     remoteNodeAccessRead,
@@ -83,6 +84,7 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"GetDAGRunStepMessages":           remoteNodeAccessRead,
 	"GetDAGRunStepOutputs":            remoteNodeAccessRead,
 	"GetDAGRunStepSamples":            remoteNodeAccessRead,
+	"GetDAGRunStepSettableOutputs":    remoteNodeAccessRead,
 	"GetSubDAGRuns":                   remoteNodeAccessRead,
 	"GetSubDAGRunDetails":             remoteNodeAccessRead,
 	"GetSubDAGRunArtifacts":           remoteNodeAccessRead,
@@ -101,12 +103,13 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"GetSubDAGRunStepLog":             remoteNodeAccessRead,
 	"DownloadSubDAGRunStepLog":        remoteNodeAccessRead,
 	"GetSubDAGRunStepMessages":        remoteNodeAccessRead,
+	"GetSubDAGRunStepSettableOutputs": remoteNodeAccessRead,
 	"ListDAGs":                        remoteNodeAccessRead,
 	"GetAllDAGLabels":                 remoteNodeAccessRead,
 	"SearchDAGs":                      remoteNodeAccessRead,
 	"GetAllDAGTags":                   remoteNodeAccessRead,
-	"ValidateDAGSpec":                 remoteNodeAccessRead,
 	"GetDAGDetails":                   remoteNodeAccessRead,
+	"GetDAGSignIns":                   remoteNodeAccessRead,
 	"GetDAGMissedSlots":               remoteNodeAccessRead,
 	"GetDAGDAGRunHistory":             remoteNodeAccessRead,
 	"GetDAGRunHistorySamples":         remoteNodeAccessRead,
@@ -148,6 +151,11 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"SearchWikiPages":                 remoteNodeAccessRead,
 	"ListWorkspaces":                  remoteNodeAccessRead,
 	"GetWorkspace":                    remoteNodeAccessRead,
+	"ListSandboxes":                   remoteNodeAccessRead,
+	"CheckSandboxHost":                remoteNodeAccessRead,
+	"ListSandboxHosts":                remoteNodeAccessRead,
+	"ListSandboxSignIns":              remoteNodeAccessRead,
+	"GetSandboxSettings":              remoteNodeAccessRead,
 
 	// Run control, which needs execute permission.
 	"DequeueDAGRun":                        remoteNodeAccessExecute,
@@ -157,6 +165,7 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"RescheduleDAGRun":                     remoteNodeAccessExecute,
 	"ResumeDAGRun":                         remoteNodeAccessExecute,
 	"RetryDAGRun":                          remoteNodeAccessExecute,
+	"SetDAGRunStepHold":                    remoteNodeAccessExecute,
 	"RespondDAGRunStepAgentInteraction":    remoteNodeAccessExecute,
 	"RestartDAGRunStepAgentSession":        remoteNodeAccessExecute,
 	"ApproveDAGRunStep":                    remoteNodeAccessExecute,
@@ -172,6 +181,7 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"PushBackSubDAGRunStep":                remoteNodeAccessExecute,
 	"SendSubDAGRunStepMessage":             remoteNodeAccessExecute,
 	"EndSubDAGRunStepChat":                 remoteNodeAccessExecute,
+	"SetSubDAGRunStepHold":                 remoteNodeAccessExecute,
 	"RejectSubDAGRunStep":                  remoteNodeAccessExecute,
 	"UpdateSubDAGRunStepStatus":            remoteNodeAccessExecute,
 	"ClearDAGBrowserCache":                 remoteNodeAccessExecute,
@@ -183,11 +193,12 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"UpdateDAGSuspensionState":             remoteNodeAccessExecute,
 	"DismissBackfill":                      remoteNodeAccessExecute,
 	"DismissDAGMissedSlots":                remoteNodeAccessExecute,
+	"StopSandbox":                          remoteNodeAccessExecute,
 
 	// Changes to DAGs, calendars, skills, Wiki pages, and Git sync, which need
 	// write permission.
-	// A project delete removes the project's DAG directory.
-	"DeleteProject":            remoteNodeAccessAdminWrite,
+	// A namespace delete removes the namespace's DAG directory.
+	"DeleteNamespace":          remoteNodeAccessAdminWrite,
 	"CreateCalendar":           remoteNodeAccessWrite,
 	"DeleteCalendar":           remoteNodeAccessWrite,
 	"UpdateCalendar":           remoteNodeAccessWrite,
@@ -196,6 +207,7 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"DeleteDAG":                remoteNodeAccessWrite,
 	"RenameDAG":                remoteNodeAccessWrite,
 	"UpdateDAGSpec":            remoteNodeAccessWrite,
+	"ValidateDAGSpec":          remoteNodeAccessWrite,
 	"SyncCleanup":              remoteNodeAccessWrite,
 	"SyncDeleteBatch":          remoteNodeAccessWrite,
 	"SyncDeleteMissing":        remoteNodeAccessWrite,
@@ -244,18 +256,19 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"CreateWorkerInvite": remoteNodeAccessDenied,
 	"DeleteWorkerInvite": remoteNodeAccessDenied,
 	"RemoveWorker":       remoteNodeAccessDenied,
+	"WatchWorkerScreens": remoteNodeAccessDenied,
 
 	// Endpoints that act on the stored credential itself or authenticate by
 	// other means.
-	"ChangePassword":        remoteNodeAccessDenied,
-	"Login":                 remoteNodeAccessDenied,
-	"Setup":                 remoteNodeAccessDenied,
-	"DesktopSetup":          remoteNodeAccessDenied,
-	"DesktopBind":           remoteNodeAccessDenied,
-	"DesktopAdministrators": remoteNodeAccessDenied,
-	"GetMetrics":            remoteNodeAccessDenied,
-	"TriggerWebhook":        remoteNodeAccessDenied,
-	"TriggerProjectWebhook": remoteNodeAccessDenied,
+	"ChangePassword":          remoteNodeAccessDenied,
+	"Login":                   remoteNodeAccessDenied,
+	"Setup":                   remoteNodeAccessDenied,
+	"DesktopSetup":            remoteNodeAccessDenied,
+	"DesktopBind":             remoteNodeAccessDenied,
+	"DesktopAdministrators":   remoteNodeAccessDenied,
+	"GetMetrics":              remoteNodeAccessDenied,
+	"TriggerWebhook":          remoteNodeAccessDenied,
+	"TriggerNamespaceWebhook": remoteNodeAccessDenied,
 
 	// Node inventories, host key trust, and node connection tests, which
 	// remote nodes do not support.
@@ -300,6 +313,7 @@ var remoteNodeOperationAccess = map[string]remoteNodeAccess{
 	"CompleteConnectionAuthorization": remoteNodeAccessDenied,
 	"ConfirmConnectionAuthorization":  remoteNodeAccessDenied,
 	"TestConnection":                  remoteNodeAccessDenied,
+	"TestIdentity":                    remoteNodeAccessDenied,
 	"FetchConnectionToken":            remoteNodeAccessDenied,
 	"ImportConnection":                remoteNodeAccessDenied,
 	"ListConnectionTools":             remoteNodeAccessDenied,

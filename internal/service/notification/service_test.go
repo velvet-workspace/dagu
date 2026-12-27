@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"net/mail"
 	"net/textproto"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -240,9 +241,11 @@ func TestService_SendTestWebhookIncludesPayloadHeadersAndSignature(t *testing.T)
 	var receivedBody []byte
 	var receivedSignature string
 	var receivedHeader string
+	var receivedHost string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		receivedSignature = r.Header.Get("X-Dagu-Signature")
 		receivedHeader = r.Header.Get("X-Test")
+		receivedHost = r.Host
 		body, err := io.ReadAll(r.Body)
 		if err != nil {
 			t.Errorf("read request body: %v", err)
@@ -265,7 +268,7 @@ func TestService_SendTestWebhookIncludesPayloadHeadersAndSignature(t *testing.T)
 			Enabled: true,
 			Webhook: &notificationmodel.WebhookTarget{
 				URL:                 server.URL,
-				Headers:             map[string]string{"X-Test": "yes"},
+				Headers:             map[string]string{"X-Test": "yes", "Host": "hooks.example.internal"},
 				HMACSecret:          "secret",
 				AllowInsecureHTTP:   true,
 				AllowPrivateNetwork: true,
@@ -282,12 +285,82 @@ func TestService_SendTestWebhookIncludesPayloadHeadersAndSignature(t *testing.T)
 	require.Len(t, results, 1)
 	assert.True(t, results[0].Delivered)
 	assert.Equal(t, "yes", receivedHeader)
+	assert.Equal(t, "hooks.example.internal", receivedHost)
 
 	mac := hmac.New(sha256.New, []byte("secret"))
 	_, _ = mac.Write(receivedBody)
 	assert.Equal(t, "sha256="+hex.EncodeToString(mac.Sum(nil)), receivedSignature)
 	assert.Contains(t, string(receivedBody), `"dagName":"daily-report"`)
 	assert.Contains(t, string(receivedBody), `"dagRunId":"notification-test"`)
+}
+
+// An HTTP proxy forwards a plain HTTP webhook to the host its Host header
+// names, so without allowPrivateNetwork a private one is refused unsent. The
+// proxy tunnels HTTPS to the URL's host, so there the Host header is allowed.
+func TestService_SendTestWebhookAppliesNetworkPolicyToHostHeader(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		url  string
+		host string
+		// proxied is the host that the proxy is asked to reach, or empty when
+		// the webhook is refused unsent.
+		proxied string
+	}{
+		{name: "PrivateOverHTTP", url: "http://203.0.113.10/hook", host: "127.0.0.1:8080"},
+		{name: "PublicOverHTTP", url: "http://203.0.113.10/hook", host: "198.51.100.7", proxied: "198.51.100.7"},
+		{name: "PrivateOverHTTPS", url: "https://203.0.113.10/hook", host: "127.0.0.1:8080", proxied: "203.0.113.10:443"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			var forwardedTo string
+			proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				forwardedTo = r.Host
+				w.WriteHeader(http.StatusAccepted)
+			}))
+			defer proxy.Close()
+			proxyURL, err := url.Parse(proxy.URL)
+			require.NoError(t, err)
+			transport := &http.Transport{Proxy: http.ProxyURL(proxyURL)}
+			defer transport.CloseIdleConnections()
+
+			settings := mustNormalizeSettings(t, &notificationmodel.Settings{
+				DAGName: "daily-report",
+				Enabled: true,
+				Events:  []eventstore.EventType{eventstore.TypeDAGRunFailed},
+				Targets: []notificationmodel.Target{{
+					ID:      "webhook-1",
+					Type:    notificationmodel.ProviderWebhook,
+					Enabled: true,
+					Webhook: &notificationmodel.WebhookTarget{
+						URL:               tt.url,
+						Headers:           map[string]string{"Host": tt.host},
+						AllowInsecureHTTP: true,
+					},
+				}},
+			})
+			// The proxy opens no tunnel, so an HTTPS delivery fails after the
+			// proxy is asked to reach the URL's host; a retry would add nothing.
+			svc := New(newMemoryStore(settings), nil,
+				WithHTTPClient(&http.Client{Transport: transport}),
+				WithDeliveryRetry(DeliveryRetryConfig{MaxAttempts: 1}),
+			)
+			results, err := svc.SendTest(context.Background(), "daily-report", "webhook-1", eventstore.TypeDAGRunFailed)
+			require.NoError(t, err)
+			require.Len(t, results, 1)
+
+			if tt.proxied == "" {
+				assert.False(t, results[0].Delivered)
+				assert.Contains(t, results[0].Error, "webhook Host header resolves to loopback or private network")
+				assert.Empty(t, forwardedTo)
+				return
+			}
+			assert.Equal(t, tt.proxied, forwardedTo)
+		})
+	}
 }
 
 func TestService_DeliversLifecycleEvent(t *testing.T) {
@@ -860,8 +933,8 @@ func TestMarshalTeamsPayloadFitsLimit(t *testing.T) {
 	assert.True(t, strings.HasSuffix(decoded.Text, "…"))
 }
 
-// Run links name the run's project only while projects are on, so links
-// stay as they were while projects are off.
+// Run links name the run's namespace only while namespaces are on, so links
+// stay as they were while namespaces are off.
 func TestService_SendTestWebhookIncludesRunLinks(t *testing.T) {
 	t.Parallel()
 
@@ -871,19 +944,19 @@ func TestService_SendTestWebhookIncludesRunLinks(t *testing.T) {
 		wantPath string
 	}{
 		{
-			name:     "ProjectsOff",
-			opts:     []Option{WithProject("ops team")},
+			name:     "NamespacesOff",
+			opts:     []Option{WithNamespace("ops team")},
 			wantPath: "/dag-runs/daily-report/notification-test",
 		},
 		{
-			name:     "ProjectsOnWithoutProject",
-			opts:     []Option{WithProjectsEnabled(true)},
+			name:     "NamespacesOnWithoutNamespace",
+			opts:     []Option{WithNamespacesEnabled(true)},
 			wantPath: "/dag-runs/daily-report/notification-test",
 		},
 		{
-			name:     "ProjectsOn",
-			opts:     []Option{WithProjectsEnabled(true), WithProject("ops team")},
-			wantPath: "/dag-runs/daily-report/notification-test?project=ops+team",
+			name:     "NamespacesOn",
+			opts:     []Option{WithNamespacesEnabled(true), WithNamespace("ops team")},
+			wantPath: "/dag-runs/daily-report/notification-test?namespace=ops+team",
 		},
 	}
 	for _, tt := range tests {
@@ -1078,10 +1151,10 @@ func TestNotificationTemplateRunPathSupportsSubDAGRun(t *testing.T) {
 	assert.Contains(t, rendered, "subDAGRunId=child+run")
 	assert.Contains(t, rendered, "https://dagu.example.com/workflows/dag-runs/root%20dag/root%20run?")
 	assert.Contains(t, rendered, "Run: https://dagu.example.com/workflows/dag-runs/root%20dag/root%20run?")
-	assert.NotContains(t, rendered, "project=")
+	assert.NotContains(t, rendered, "namespace=")
 
-	rendered = renderNotificationTemplate("{{run.path}}", event, runLinks{project: "ops"})
-	assert.Equal(t, "/dag-runs/root%20dag/root%20run?dagRunId=root+run&dagRunName=root+dag&subDAGRunId=child+run&project=ops", rendered)
+	rendered = renderNotificationTemplate("{{run.path}}", event, runLinks{namespace: "ops"})
+	assert.Equal(t, "/dag-runs/root%20dag/root%20run?dagRunId=root+run&dagRunName=root+dag&subDAGRunId=child+run&namespace=ops", rendered)
 }
 
 // A step failure leaves the run-level error empty; every error output must
@@ -1270,7 +1343,7 @@ func TestService_SendTestTelegramUsesCustomMessageTemplate(t *testing.T) {
 // A hidden test error of a DAG's own target keeps only the parts of the cause
 // that hold no secret: Telegram puts its bot token in the request path, and a
 // failed response can echo it in the body. A target without a name is named
-// by its ID. While projects are on, no part of the cause is kept.
+// by its ID. While namespaces are on, no part of the cause is kept.
 func TestService_SendTestHideChannelErrors(t *testing.T) {
 	t.Parallel()
 
@@ -1299,11 +1372,11 @@ func TestService_SendTestHideChannelErrors(t *testing.T) {
 		return nil, errors.New("connection refused")
 	}
 	tests := []struct {
-		name       string
-		target     notificationmodel.Target
-		projectsOn bool
-		respond    func(*http.Request) (*http.Response, error)
-		want       string
+		name         string
+		target       notificationmodel.Target
+		namespacesOn bool
+		respond      func(*http.Request) (*http.Response, error)
+		want         string
 	}{
 		{
 			name:    "RequestFailed",
@@ -1331,11 +1404,11 @@ func TestService_SendTestHideChannelErrors(t *testing.T) {
 			want:    `delivery to webhook target "hook-1" failed: webhook body template did not render valid JSON; see the server log`,
 		},
 		{
-			name:       "ProjectsOn",
-			target:     badTemplate(),
-			projectsOn: true,
-			respond:    refused,
-			want:       `delivery to webhook target "hook-1" failed; see the server log`,
+			name:         "NamespacesOn",
+			target:       badTemplate(),
+			namespacesOn: true,
+			respond:      refused,
+			want:         `delivery to webhook target "hook-1" failed; see the server log`,
 		},
 	}
 	for _, tt := range tests {
@@ -1361,7 +1434,7 @@ func TestService_SendTestHideChannelErrors(t *testing.T) {
 					Targets: []notificationmodel.Target{target},
 				})),
 				nil,
-				WithProjectsEnabled(tt.projectsOn),
+				WithNamespacesEnabled(tt.namespacesOn),
 				WithDeliveryRetry(DeliveryRetryConfig{MaxAttempts: 1}),
 				WithHTTPClient(&http.Client{Transport: roundTripFunc(tt.respond)}),
 			)
@@ -1744,10 +1817,10 @@ func TestService_WorkspaceConfiguredRoutesOverrideGlobalRoutes(t *testing.T) {
 	}, destinations)
 }
 
-// While projects are on, a run's routes are its project's: the route set of
-// the workspace its DAG's label names, which overrides them while projects
+// While namespaces are on, a run's routes are its namespace's: the route set of
+// the workspace its DAG's label names, which overrides them while namespaces
 // are off, neither chooses nor stops a delivery.
-func TestService_ProjectsIgnoreWorkspaceRoutes(t *testing.T) {
+func TestService_NamespacesIgnoreWorkspaceRoutes(t *testing.T) {
 	t.Parallel()
 
 	var requestCount atomic.Int32
@@ -1758,7 +1831,7 @@ func TestService_ProjectsIgnoreWorkspaceRoutes(t *testing.T) {
 	defer server.Close()
 
 	store := newMemoryStore()
-	for _, channelID := range []string{"project-channel", "ops-channel"} {
+	for _, channelID := range []string{"namespace-channel", "ops-channel"} {
 		channel, err := notificationmodel.NormalizeChannel(&notificationmodel.Channel{
 			ID:      channelID,
 			Name:    channelID,
@@ -1771,7 +1844,7 @@ func TestService_ProjectsIgnoreWorkspaceRoutes(t *testing.T) {
 	}
 	for _, routeSet := range []*notificationmodel.RouteSet{
 		{Scope: notificationmodel.RouteScopeGlobal, Enabled: true, InheritGlobal: true,
-			Routes: []notificationmodel.Route{{ID: "project-route", ChannelID: "project-channel", Enabled: true}}},
+			Routes: []notificationmodel.Route{{ID: "namespace-route", ChannelID: "namespace-channel", Enabled: true}}},
 		{Scope: notificationmodel.RouteScopeWorkspace, Workspace: "ops", Enabled: true, InheritGlobal: false,
 			Routes: []notificationmodel.Route{{ID: "ops-route", ChannelID: "ops-channel", Enabled: true}}},
 	} {
@@ -1783,24 +1856,24 @@ func TestService_ProjectsIgnoreWorkspaceRoutes(t *testing.T) {
 		Status:     &ir.DAGRunStatus{Name: "daily-report", Status: ir.Failed, Labels: []string{"workspace=ops"}},
 		ObservedAt: time.Now().UTC(),
 	}
-	projectRoute := routeDestinationID(notificationmodel.RouteScopeGlobal, "", "project-route")
+	namespaceRoute := routeDestinationID(notificationmodel.RouteScopeGlobal, "", "namespace-route")
 	opsRoute := routeDestinationID(notificationmodel.RouteScopeWorkspace, "ops", "ops-route")
 
-	for projectsOn, want := range map[bool]string{true: projectRoute, false: opsRoute} {
-		svc := New(store, nil, WithProjectsEnabled(projectsOn))
-		assert.Equal(t, []string{want}, svc.NotificationDestinationsForEvent(event), "projects on: %t", projectsOn)
+	for namespacesOn, want := range map[bool]string{true: namespaceRoute, false: opsRoute} {
+		svc := New(store, nil, WithNamespacesEnabled(namespacesOn))
+		assert.Equal(t, []string{want}, svc.NotificationDestinationsForEvent(event), "namespaces on: %t", namespacesOn)
 	}
 
-	// A malformed workspace label is an ordinary label while projects are
+	// A malformed workspace label is an ordinary label while namespaces are
 	// on, and stops every delivery while they are off.
 	malformed := event
 	malformed.Status = &ir.DAGRunStatus{Name: "daily-report", Status: ir.Failed, Labels: []string{"workspace=ops", "workspace=engineering"}}
-	assert.Equal(t, []string{projectRoute}, New(store, nil, WithProjectsEnabled(true)).NotificationDestinationsForEvent(malformed))
+	assert.Equal(t, []string{namespaceRoute}, New(store, nil, WithNamespacesEnabled(true)).NotificationDestinationsForEvent(malformed))
 	assert.Empty(t, New(store, nil).NotificationDestinationsForEvent(malformed))
 
 	for i, sent := range []chatbridge.NotificationEvent{event, malformed} {
 		batch := chatbridge.NotificationBatch{Events: []chatbridge.NotificationEvent{sent}}
-		require.True(t, New(store, nil, WithProjectsEnabled(true)).FlushNotificationBatch(context.Background(), projectRoute, batch, false))
+		require.True(t, New(store, nil, WithNamespacesEnabled(true)).FlushNotificationBatch(context.Background(), namespaceRoute, batch, false))
 		assert.Equal(t, int32(i+1), requestCount.Load())
 	}
 }
@@ -2609,13 +2682,13 @@ func TestAttachmentsEventRoundTrip(t *testing.T) {
 	}
 }
 
-// While projects are on, a notification of a run in a project other than
-// the default one names the project by its display name: its title reads
-// "<display name> / <title>", its default text starts with a Project line,
-// and its webhook items name the project. Notifications of the default
-// project, and all notifications while projects are off, stay byte for
+// While namespaces are on, a notification of a run in a namespace other than
+// the default one names the namespace by its display name: its title reads
+// "<display name> / <title>", its default text starts with a Namespace line,
+// and its webhook items name the namespace. Notifications of the default
+// namespace, and all notifications while namespaces are off, stay byte for
 // byte as they were, so filters on them keep matching.
-func TestNotificationsNameTheProject(t *testing.T) {
+func TestNotificationsNameTheNamespace(t *testing.T) {
 	t.Parallel()
 
 	events := []chatbridge.NotificationEvent{{
@@ -2627,7 +2700,7 @@ func TestNotificationsNameTheProject(t *testing.T) {
 		},
 	}}
 	backfill := BackfillSummary{ID: "bf1", DAGName: "daily-report", Slots: 2, FailedSlots: 1, SucceededSlots: 1}
-	displayName := func(name string) Option { return WithProjectDisplayName(func() string { return name }) }
+	displayName := func(name string) Option { return WithNamespaceDisplayName(func() string { return name }) }
 	const body = "DAG: daily-report\nRun ID: run-1\nStatus: failed\nStarted: 2026-12-01T09:00:00Z\n" +
 		"Finished: 2026-12-01T09:00:02Z\nError: boom\nRun: https://dagu.example.com/dag-runs/daily-report/run-1"
 	const item = `"dagName":"daily-report","dagRunId":"run-1","error":"boom","eventType":"dag.run.failed",` +
@@ -2641,31 +2714,32 @@ func TestNotificationsNameTheProject(t *testing.T) {
 		title, body, payload, bfTitle   string
 		bfText, tokenName, tokenDisplay string
 	}{{
-		name:    "ProjectsOff",
-		opts:    []Option{WithProject("ops"), displayName("Ops Team")},
+		name:    "NamespacesOff",
+		opts:    []Option{WithNamespace("ops"), displayName("Ops Team")},
 		title:   "daily-report failed",
 		body:    body + "\n",
 		payload: `{"events":[{` + item + `,"runPath":"/dag-runs/daily-report/run-1","runUrl":"https://dagu.example.com/dag-runs/daily-report/run-1","status":"failed"}],"version":"v1"}`,
 		bfTitle: "Backfill bf1 of daily-report failed",
 		bfText:  backfillText + "\n",
 	}, {
-		name:         "DefaultProject",
-		opts:         []Option{WithProjectsEnabled(true), WithProject("default"), displayName("Main")},
+		name:         "DefaultNamespace",
+		opts:         []Option{WithNamespacesEnabled(true), WithNamespace("default"), displayName("Main")},
 		title:        "daily-report failed",
-		body:         body + "?project=default\n",
-		payload:      `{"events":[{` + item + `,"runPath":"/dag-runs/daily-report/run-1?project=default","runUrl":"https://dagu.example.com/dag-runs/daily-report/run-1?project=default","status":"failed"}],"version":"v1"}`,
+		body:         body + "?namespace=default\n",
+		payload:      `{"events":[{` + item + `,"runPath":"/dag-runs/daily-report/run-1?namespace=default","runUrl":"https://dagu.example.com/dag-runs/daily-report/run-1?namespace=default","status":"failed"}],"version":"v1"}`,
 		bfTitle:      "Backfill bf1 of daily-report failed",
-		bfText:       backfillText + "?project=default\n",
+		bfText:       backfillText + "?namespace=default\n",
 		tokenName:    "default",
 		tokenDisplay: "Main",
 	}, {
-		name:         "OtherProject",
-		opts:         []Option{WithProjectsEnabled(true), WithProject("ops"), displayName("Ops Team")},
-		title:        "Ops Team / daily-report failed",
-		body:         "Project: Ops Team\n" + body + "?project=ops\n",
-		payload:      `{"events":[{` + item + `,"project":"ops","runPath":"/dag-runs/daily-report/run-1?project=ops","runUrl":"https://dagu.example.com/dag-runs/daily-report/run-1?project=ops","status":"failed"}],"version":"v1"}`,
+		name:  "OtherNamespace",
+		opts:  []Option{WithNamespacesEnabled(true), WithNamespace("ops"), displayName("Ops Team")},
+		title: "Ops Team / daily-report failed",
+		body:  "Namespace: Ops Team\n" + body + "?namespace=ops\n",
+		payload: `{"events":[{"dagName":"daily-report","dagRunId":"run-1","error":"boom","eventType":"dag.run.failed",` +
+			`"namespace":"ops","observedAt":"2026-12-01T09:00:03Z","project":"ops","runPath":"/dag-runs/daily-report/run-1?namespace=ops","runUrl":"https://dagu.example.com/dag-runs/daily-report/run-1?namespace=ops","status":"failed"}],"version":"v1"}`,
 		bfTitle:      "Ops Team / Backfill bf1 of daily-report failed",
-		bfText:       "Ops Team / " + backfillText + "?project=ops\n",
+		bfText:       "Ops Team / " + backfillText + "?namespace=ops\n",
 		tokenName:    "ops",
 		tokenDisplay: "Ops Team",
 	}} {
@@ -2685,32 +2759,37 @@ func TestNotificationsNameTheProject(t *testing.T) {
 			assert.Equal(t, tc.bfText, bfText)
 
 			values := notificationTemplateValues(events[0], links)
+			assert.Equal(t, tc.tokenName, values["namespace.name"])
+			assert.Equal(t, tc.tokenDisplay, values["namespace.displayName"])
+			// Templates of releases with projects name it project.
 			assert.Equal(t, tc.tokenName, values["project.name"])
 			assert.Equal(t, tc.tokenDisplay, values["project.displayName"])
 			// A command keeps the variables of the server's environment
-			// that no project replaces, as it did before projects.
-			base := []string{"PROJECT_NAME=build", "PROJECT_DISPLAY_NAME=Build"}
+			// that no namespace replaces, as it did before namespaces.
+			base := []string{"NAMESPACE_NAME=build", "NAMESPACE_DISPLAY_NAME=Build"}
 			env := commandEnvironment(base, values, "")
 			if tc.tokenName == "" {
-				assert.Contains(t, env, "PROJECT_NAME=build")
-				assert.Contains(t, env, "PROJECT_DISPLAY_NAME=Build")
+				assert.Contains(t, env, "NAMESPACE_NAME=build")
+				assert.Contains(t, env, "NAMESPACE_DISPLAY_NAME=Build")
 			} else {
+				assert.Contains(t, env, "NAMESPACE_NAME="+tc.tokenName)
+				assert.Contains(t, env, "NAMESPACE_DISPLAY_NAME="+tc.tokenDisplay)
+				assert.NotContains(t, env, "NAMESPACE_NAME=build")
 				assert.Contains(t, env, "PROJECT_NAME="+tc.tokenName)
 				assert.Contains(t, env, "PROJECT_DISPLAY_NAME="+tc.tokenDisplay)
-				assert.NotContains(t, env, "PROJECT_NAME=build")
 			}
 		})
 	}
 }
 
-// The display name is read when a notification is rendered, so a project
+// The display name is read when a notification is rendered, so a namespace
 // renamed while the server runs is named by its new display name.
 func TestNotificationsReadTheDisplayNameWhenSent(t *testing.T) {
 	t.Parallel()
 
 	name := "Ops Team"
-	svc := New(newMemoryStore(), nil, WithProjectsEnabled(true), WithProject("ops"),
-		WithProjectDisplayName(func() string { return name }))
+	svc := New(newMemoryStore(), nil, WithNamespacesEnabled(true), WithNamespace("ops"),
+		WithNamespaceDisplayName(func() string { return name }))
 	events := []chatbridge.NotificationEvent{{
 		Type:   eventstore.TypeDAGRunFailed,
 		Status: &ir.DAGRunStatus{Name: "daily-report", DAGRunID: "run-1", Status: ir.Failed},
@@ -2720,12 +2799,12 @@ func TestNotificationsReadTheDisplayNameWhenSent(t *testing.T) {
 	assert.Equal(t, "Operations / daily-report failed", titleForEvents(events, svc.runLinks()))
 }
 
-// A channel's own templates, as the UI saves them, name a project other
-// than the default one too, unless they place a project token themselves:
-// the subject is led by the display name, and each message by a Project
-// line. The templates of the default project, and all of them while
-// projects are off, render as written.
-func TestNotificationTemplatesNameTheProject(t *testing.T) {
+// A channel's own templates, as the UI saves them, name a namespace other
+// than the default one too, unless they place a namespace token themselves:
+// the subject is led by the display name, and each message by a Namespace
+// line. The templates of the default namespace, and all of them while
+// namespaces are off, render as written.
+func TestNotificationTemplatesNameTheNamespace(t *testing.T) {
 	t.Parallel()
 
 	events := []chatbridge.NotificationEvent{{
@@ -2739,23 +2818,23 @@ func TestNotificationTemplatesNameTheProject(t *testing.T) {
 	}
 
 	for name, links := range map[string]runLinks{
-		"ProjectsOff":    render(WithProject("ops"), WithProjectDisplayName(func() string { return "Ops Team" })),
-		"DefaultProject": render(WithProjectsEnabled(true), WithProject("default")),
+		"NamespacesOff":    render(WithNamespace("ops"), WithNamespaceDisplayName(func() string { return "Ops Team" })),
+		"DefaultNamespace": render(WithNamespacesEnabled(true), WithNamespace("default")),
 	} {
 		assert.Equal(t, "daily-report failed", emailSubjectForEvents(email, events, links), name)
 		assert.Equal(t, "DAG daily-report failed", messageForEvents(message, events, links, nil), name)
 	}
 
-	links := render(WithProjectsEnabled(true), WithProject("ops"), WithProjectDisplayName(func() string { return "<Ops> & Co" }))
+	links := render(WithNamespacesEnabled(true), WithNamespace("ops"), WithNamespaceDisplayName(func() string { return "<Ops> & Co" }))
 	assert.Equal(t, "<Ops> & Co / daily-report failed", emailSubjectForEvents(email, events, links))
-	assert.Equal(t, "Project: <Ops> & Co\nDAG daily-report failed", messageForEvents(message, events, links, nil))
-	assert.Equal(t, "Project: &lt;Ops&gt; &amp; Co\nDAG daily-report failed", slackTextForEvents(message, events, links))
-	placed := &notificationmodel.EmailTarget{SubjectTemplate: "[{{project.name}}] {{dag.name}}"}
+	assert.Equal(t, "Namespace: <Ops> & Co\nDAG daily-report failed", messageForEvents(message, events, links, nil))
+	assert.Equal(t, "Namespace: &lt;Ops&gt; &amp; Co\nDAG daily-report failed", slackTextForEvents(message, events, links))
+	placed := &notificationmodel.EmailTarget{SubjectTemplate: "[{{namespace.name}}] {{dag.name}}"}
 	assert.Equal(t, "[ops] daily-report", emailSubjectForEvents(placed, events, links))
-	assert.Equal(t, "daily-report in <Ops> & Co", messageForEvents("{{dag.name}} in {{ project.displayName }}", events, links, nil))
-	// A token the templates do not know names no project.
-	assert.Equal(t, "Project: <Ops> & Co\ndaily-report", messageForEvents("{{project.displayname}} {{dag.name}}", events, links, nil))
+	assert.Equal(t, "daily-report in <Ops> & Co", messageForEvents("{{dag.name}} in {{ namespace.displayName }}", events, links, nil))
+	// A token the templates do not know names no namespace.
+	assert.Equal(t, "Namespace: <Ops> & Co\ndaily-report", messageForEvents("{{namespace.displayname}} {{dag.name}}", events, links, nil))
 	// An HTML email stays a document that starts with its doctype; its
-	// subject names the project.
+	// subject names the namespace.
 	assert.Equal(t, "<!DOCTYPE html><p>daily-report</p>", emailBodyForEvents("<!DOCTYPE html><p>{{dag.name}}</p>", events, links))
 }

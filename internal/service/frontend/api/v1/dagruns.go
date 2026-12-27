@@ -12,12 +12,14 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"mime"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +27,7 @@ import (
 
 	"github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/audit"
+	"github.com/dagucloud/dagu/v2/internal/chatstep"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
@@ -38,9 +41,12 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/intake"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/launcher"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
 	"github.com/dagucloud/dagu/v2/internal/opencodehost"
+	"github.com/dagucloud/dagu/v2/internal/pathresume"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/queue"
+	"github.com/dagucloud/dagu/v2/internal/rerun"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
 	"github.com/dagucloud/dagu/v2/internal/runtime/executor"
 	"github.com/dagucloud/dagu/v2/internal/runtimeenv"
@@ -518,7 +524,7 @@ func applyInlineEnqueueLabels(data []byte, labels string) ([]byte, error) {
 	}
 
 	// Normalize once so every reader below sees the same documents.
-	data = yamlutil.ClearEmptyDocumentSeparators(data)
+	data = yamlutil.ClearEmptyDocumentSeparators(yamlutil.TrimByteOrderMark(data))
 
 	existingLabels, err := extractInlineEnqueueLabelStrings(data)
 	if err != nil {
@@ -585,7 +591,8 @@ func workspaceNameFromSubmittedSpec(specContent string) string {
 		Labels         spectypes.LabelsValue `yaml:"labels"`
 		DeprecatedTags spectypes.LabelsValue `yaml:"tags"`
 	}
-	if err := yaml.NewDecoder(strings.NewReader(specContent)).Decode(&parsed); err != nil {
+	data := yamlutil.TrimByteOrderMark([]byte(specContent))
+	if err := yaml.NewDecoder(bytes.NewReader(data)).Decode(&parsed); err != nil {
 		return ""
 	}
 	if workspaceName := workspaceNameFromLabelsValue(parsed.Labels); workspaceName != "" {
@@ -688,8 +695,8 @@ func (a *API) loadInlineDAG(ctx context.Context, specContent string, name *strin
 	}
 
 	// Each caller resolves the DAG again with the run's params, which this
-	// load lacks, so the queue waits for them.
-	loadOpts := append([]spec.LoadOption{spec.DeferQueue()}, a.dagsDirLoadOptions()...)
+	// load lacks, so the queue and worker selector wait for them.
+	loadOpts := append([]spec.LoadOption{spec.DeferAllParamEvals()}, a.dagsDirLoadOptions()...)
 	loadOpts = append(loadOpts, extraLoadOpts...)
 	if name != nil && *name != "" {
 		loadOpts = append(loadOpts, spec.WithName(*name))
@@ -720,7 +727,7 @@ func (a *API) restoreDAGRunSnapshot(ctx context.Context, dag *ir.DAG, status *ir
 	dag.Params = runtimeParams
 	resolvedEnv, err := runtimeenv.Resolve(ctx, dag)
 	dag.Env = resolvedEnv.Env
-	dag.RuntimeResolved = true
+	dag.RuntimeResolved = resolvedEnv.Complete
 	for _, warning := range resolvedEnv.Warnings {
 		logger.Warn(ctx, warning)
 	}
@@ -1456,7 +1463,7 @@ func (a *API) UpdateDAGRunStepStatus(ctx context.Context, request api.UpdateDAGR
 	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
 		return nil, err
 	}
-	if dagStatus.Status == ir.NotStarted || dagStatus.Status.IsActive() {
+	if dagStatus.Status == ir.NotStarted || dagStatus.Status.IsActive() && dagStatus.Status != ir.Running {
 		return &api.UpdateDAGRunStepStatus400JSONResponse{
 			Code:    api.ErrorCodeBadRequest,
 			Message: fmt.Sprintf("dag-run ID %s for DAG %s is still active", request.DagRunId, request.Name),
@@ -1477,7 +1484,34 @@ func (a *API) UpdateDAGRunStepStatus(ctx context.Context, request api.UpdateDAGR
 		}, nil
 	}
 
-	newStatus := nodeStatusMapping[request.Body.Status]
+	newStatus, ok := nodeStatusMapping[request.Body.Status]
+	if !ok {
+		return &api.UpdateDAGRunStepStatus400JSONResponse{
+			Code:    api.ErrorCodeBadRequest,
+			Message: stepStatusNotSettableMessage,
+		}, nil
+	}
+	if request.Body.Outputs != nil && newStatus != ir.NodeSucceeded {
+		return &api.UpdateDAGRunStepStatus400JSONResponse{
+			Code:    api.ErrorCodeBadRequest,
+			Message: stepOutputsNeedSuccessMessage,
+		}, nil
+	}
+	logUpdate := func() {
+		a.logAudit(context.WithoutCancel(ctx), audit.CategoryDAG, "dag_step_status_update", withReplacedOutputs(map[string]any{
+			"dag_name":   request.Name,
+			"dag_run_id": request.DagRunId,
+			"step_name":  request.StepName,
+			"new_status": newStatus.String(),
+		}, request.Body.Outputs))
+	}
+	if dagStatus.Status == ir.Running {
+		target := rerun.Request{Root: ref, Step: request.StepName}
+		if err := a.replaceFailureInRunningRun(ctx, target, *dagStatus.Nodes[stepIdx], newStatus, *request.Body, logUpdate); err != nil {
+			return nil, err
+		}
+		return &api.UpdateDAGRunStepStatus200Response{}, nil
+	}
 	_, swapped, err := a.compareAndSwapManualStatus(ctx, ref, dagStatus, func(latest *ir.DAGRunStatus) error {
 		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
 		if latestStepIdx < 0 {
@@ -1486,11 +1520,24 @@ func (a *API) UpdateDAGRunStepStatus(ctx context.Context, request api.UpdateDAGR
 		if latest.Nodes[latestStepIdx].Step.HumanTask != nil {
 			return errManualStepHumanTask
 		}
-		latest.Nodes[latestStepIdx].Status = newStatus
-		latest.Status = deriveManualDAGRunStatus(latest.Nodes, latest.Status)
+		if err := checkFailureID(latest, latest.Nodes[latestStepIdx], request.Body.FailureId); err != nil {
+			return err
+		}
+		if outputs := request.Body.Outputs; outputs != nil {
+			if err := supplyStepOutputs(latest.Nodes[latestStepIdx], *outputs); err != nil {
+				return err
+			}
+		}
+		setManualStepStatus(latest, latestStepIdx, newStatus)
 		return nil
 	})
 	if err != nil {
+		if outputsErr, ok := errors.AsType[*stepOutputsError](err); ok {
+			return &api.UpdateDAGRunStepStatus400JSONResponse{
+				Code:    api.ErrorCodeBadRequest,
+				Message: outputsErr.Error(),
+			}, nil
+		}
 		if errors.Is(err, errManualStepHumanTask) {
 			return &api.UpdateDAGRunStepStatus400JSONResponse{
 				Code:    api.ErrorCodeBadRequest,
@@ -1506,267 +1553,39 @@ func (a *API) UpdateDAGRunStepStatus(ctx context.Context, request api.UpdateDAGR
 		}, nil
 	}
 
-	a.logAudit(ctx, audit.CategoryDAG, "dag_step_status_update", map[string]any{
-		"dag_name":   request.Name,
-		"dag_run_id": request.DagRunId,
-		"step_name":  request.StepName,
-		"new_status": newStatus.String(),
-	})
-
+	logUpdate()
 	return &api.UpdateDAGRunStepStatus200Response{}, nil
 }
 
 // ApproveDAGRunStep approves a waiting step.
 func (a *API) ApproveDAGRunStep(ctx context.Context, request api.ApproveDAGRunStepRequestObject) (api.ApproveDAGRunStepResponseObject, error) {
-	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
-		return nil, err
-	}
-	ref := ir.NewDAGRunRef(request.Name, request.DagRunId)
-	dagStatus, err := a.dagRunMgr.GetSavedStatus(ctx, ref)
-	if err != nil {
-		return &api.ApproveDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("dag-run ID %s not found for DAG %s", request.DagRunId, request.Name),
-		}, nil
-	}
-	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
-		return nil, err
-	}
-	attempt, err := a.dagRunRepository.FindAttempt(ctx, ref)
-	if err != nil {
-		return &api.ApproveDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("dag-run ID %s not found for DAG %s", request.DagRunId, request.Name),
-		}, nil
-	}
-	dagStatus, err = a.waitForManualStepMutationReady(ctx, attempt, dagStatus)
-	if err != nil {
-		return nil, fmt.Errorf("error waiting for dag-run to settle: %w", err)
-	}
-	if dagStatus.Status != ir.Waiting {
-		return &api.ApproveDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("dag-run is not waiting for approval (status: %s)", dagStatus.Status),
-		}, nil
-	}
-
-	stepIdx := findStepByName(dagStatus.Nodes, request.StepName)
-	if stepIdx < 0 {
-		return &api.ApproveDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("step %s not found in DAG %s", request.StepName, request.Name),
-		}, nil
-	}
-
-	if dagStatus.Nodes[stepIdx].Status != ir.NodeWaiting {
-		return &api.ApproveDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("step %s is not waiting for approval (status: %s)", request.StepName, dagStatus.Nodes[stepIdx].Status),
-		}, nil
-	}
-	if err := requireApprovalNode(dagStatus.Nodes[stepIdx], request.StepName); err != nil {
-		return &api.ApproveDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	if err := validateRequiredInputs(dagStatus.Nodes[stepIdx].Step, request.Body); err != nil {
-		return &api.ApproveDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	updated, swapped, err := a.compareAndSwapManualStatus(ctx, ref, dagStatus, func(latest *ir.DAGRunStatus) error {
-		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
-		if latestStepIdx < 0 {
-			return fmt.Errorf("step %s not found in DAG %s", request.StepName, request.Name)
-		}
-		latestNode := latest.Nodes[latestStepIdx]
-		if err := requireApprovalNode(latestNode, request.StepName); err != nil {
-			return err
-		}
-		if latestNode.Status != ir.NodeWaiting {
-			return fmt.Errorf("step %s is not waiting for approval (status: %s)", request.StepName, latestNode.Status)
-		}
-		if err := validateRequiredInputs(latestNode.Step, request.Body); err != nil {
-			return err
-		}
-		applyApproval(ctx, latestNode, request.Body)
-		return nil
+	result, err := a.decideStep(ctx, request.Name, request.DagRunId, "", request.StepName, request.Params.ExpectedIteration, dagrun.Decision{
+		Outcome: dagrun.OutcomeApproved, Inputs: valueOf(valueOf(request.Body).Inputs),
 	})
 	if err != nil {
-		if !isManualStatusMutationError(err) {
-			return nil, fmt.Errorf("error persisting step approval: %w", err)
-		}
-		return &api.ApproveDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
+		return nil, err
 	}
-	if !swapped {
-		return &api.ApproveDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: "DAG-run state changed before the step could be approved",
-		}, nil
+	if result.ResumeError != nil {
+		return ptrOf(api.ApproveDAGRunStep503JSONResponse(approvalResumeFailure())), nil
 	}
-
-	// Resume DAG if no more waiting steps, or if the approval unblocked a step
-	// while other manual steps keep waiting.
-	shouldResume := humantask.ApprovalResumeReady(updated)
-	if shouldResume {
-		if resumeErr := a.resumeWaitingDAGRun(ctx, ref, updated); resumeErr != nil {
-			logger.Error(ctx, "Failed to resume DAG", tag.Error(resumeErr))
-			a.logStepApproval(ctx, request.Name, request.DagRunId, "", request.StepName, false)
-			if errors.Is(resumeErr, queue.ErrRetryStaleLatest) {
-				return nil, staleManualResumeError()
-			}
-			return ptrOf(api.ApproveDAGRunStep503JSONResponse(approvalResumeFailure())), nil
-		} else {
-			logger.Info(ctx, "DAG resumed after approval",
-				tag.RunID(request.DagRunId),
-				slog.String("step", request.StepName),
-			)
-		}
-	}
-
-	a.logStepApproval(ctx, request.Name, request.DagRunId, "", request.StepName, shouldResume)
-
 	return &api.ApproveDAGRunStep200JSONResponse{
 		DagRunId: request.DagRunId,
 		StepName: request.StepName,
-		Resumed:  shouldResume,
+		Resumed:  result.Resumed,
 	}, nil
 }
 
 func (a *API) ApproveSubDAGRunStep(ctx context.Context, request api.ApproveSubDAGRunStepRequestObject) (api.ApproveSubDAGRunStepResponseObject, error) {
-	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
-		return nil, err
-	}
-	rootRef := ir.NewDAGRunRef(request.Name, request.DagRunId)
-	mutationRef, dagStatus, err := a.getReferencedDAGRunStatusWithRef(ctx, rootRef, request.SubDAGRunId, "")
-	if err != nil {
-		return &api.ApproveSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("sub DAG-run ID %s not found", request.SubDAGRunId),
-		}, nil
-	}
-	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
-		return nil, err
-	}
-	attempt, err := a.getReferencedAttempt(ctx, rootRef, request.SubDAGRunId, dagStatus.Name)
-	if err != nil {
-		return &api.ApproveSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("sub DAG-run ID %s not found", request.SubDAGRunId),
-		}, nil
-	}
-	dagStatus, err = a.waitForManualStepMutationReady(ctx, attempt, dagStatus)
-	if err != nil {
-		return nil, fmt.Errorf("error waiting for sub DAG-run to settle: %w", err)
-	}
-	if dagStatus.Status != ir.Waiting {
-		return &api.ApproveSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("sub DAG-run is not waiting for approval (status: %s)", dagStatus.Status),
-		}, nil
-	}
-	if mutationRef == rootRef {
-		rootStatus, err := a.dagRunMgr.GetSavedStatus(ctx, rootRef)
-		if err != nil {
-			return nil, fmt.Errorf("error reading root dag-run status: %w", err)
-		}
-		if rootStatus.Status != ir.Waiting {
-			return &api.ApproveSubDAGRunStep400JSONResponse{
-				Code:    api.ErrorCodeBadRequest,
-				Message: fmt.Sprintf("root dag-run is not waiting for approval (status: %s)", rootStatus.Status),
-			}, nil
-		}
-	}
-
-	stepIdx := findStepByName(dagStatus.Nodes, request.StepName)
-	if stepIdx < 0 {
-		return &api.ApproveSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("step %s not found in sub DAG-run %s", request.StepName, request.SubDAGRunId),
-		}, nil
-	}
-
-	if dagStatus.Nodes[stepIdx].Status != ir.NodeWaiting {
-		return &api.ApproveSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("step %s is not waiting for approval (status: %s)", request.StepName, dagStatus.Nodes[stepIdx].Status),
-		}, nil
-	}
-	if err := requireApprovalNode(dagStatus.Nodes[stepIdx], request.StepName); err != nil {
-		return &api.ApproveSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	if err := validateRequiredInputs(dagStatus.Nodes[stepIdx].Step, request.Body); err != nil {
-		return &api.ApproveSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	updated, swapped, err := a.compareAndSwapManualStatus(ctx, mutationRef, dagStatus, func(latest *ir.DAGRunStatus) error {
-		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
-		if latestStepIdx < 0 {
-			return fmt.Errorf("step %s not found in sub DAG-run %s", request.StepName, request.SubDAGRunId)
-		}
-		latestNode := latest.Nodes[latestStepIdx]
-		if err := requireApprovalNode(latestNode, request.StepName); err != nil {
-			return err
-		}
-		if latestNode.Status != ir.NodeWaiting {
-			return fmt.Errorf("step %s is not waiting for approval (status: %s)", request.StepName, latestNode.Status)
-		}
-		if err := validateRequiredInputs(latestNode.Step, request.Body); err != nil {
-			return err
-		}
-		applyApproval(ctx, latestNode, request.Body)
-		return nil
+	result, err := a.decideStep(ctx, request.Name, request.DagRunId, request.SubDAGRunId, request.StepName, request.Params.ExpectedIteration, dagrun.Decision{
+		Outcome: dagrun.OutcomeApproved, Inputs: valueOf(valueOf(request.Body).Inputs),
 	})
 	if err != nil {
-		if !isManualStatusMutationError(err) {
-			return nil, fmt.Errorf("error persisting sub-DAG step approval: %w", err)
-		}
-		return &api.ApproveSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
+		return nil, err
 	}
-	if !swapped {
-		return &api.ApproveSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: "sub DAG-run state changed before the step could be approved",
-		}, nil
-	}
-
-	// Child runs resume only after every manual step is resolved.
-	shouldResume := !hasWaitingSteps(updated.Nodes)
-	if shouldResume {
-		if err := a.resumeResolvedSubDAGRun(ctx, rootRef, mutationRef, request.SubDAGRunId, request.StepName); err != nil {
-			logger.Error(ctx, "Failed to resume sub DAG", tag.Error(err))
-			shouldResume = false
-		} else {
-			logger.Info(ctx, "Sub DAG resumed after approval",
-				tag.SubRunID(request.SubDAGRunId),
-				slog.String("step", request.StepName),
-			)
-		}
-	}
-
-	a.logStepApproval(ctx, request.Name, request.DagRunId, request.SubDAGRunId, request.StepName, shouldResume)
-
 	return &api.ApproveSubDAGRunStep200JSONResponse{
 		DagRunId: request.SubDAGRunId,
 		StepName: request.StepName,
-		Resumed:  shouldResume,
+		Resumed:  result.Resumed,
 	}, nil
 }
 
@@ -1805,13 +1624,13 @@ func (a *API) GetDAGRunStepMessages(ctx context.Context, request api.GetDAGRunSt
 		}, nil
 	}
 
-	messages, err := attempt.ReadStepMessages(ctx, request.StepName)
+	messages, err := a.stepChatMessages(ctx, dagStatus, node, attempt)
 	if err != nil {
-		return nil, fmt.Errorf("error reading messages: %w", err)
+		return nil, err
 	}
 
 	return api.GetDAGRunStepMessages200JSONResponse{
-		Messages:         toChatMessages(messages),
+		Messages:         messages,
 		ToolDefinitions:  toToolDefinitions(node.ToolDefinitions),
 		SkillDefinitions: toSkillDefinitions(node.SkillDefinitions),
 		StepStatus:       api.NodeStatus(node.Status),
@@ -1855,13 +1674,13 @@ func (a *API) GetSubDAGRunStepMessages(ctx context.Context, request api.GetSubDA
 		}, nil
 	}
 
-	messages, err := attempt.ReadStepMessages(ctx, request.StepName)
+	messages, err := a.stepChatMessages(ctx, dagStatus, node, attempt)
 	if err != nil {
-		return nil, fmt.Errorf("error reading messages: %w", err)
+		return nil, err
 	}
 
 	return api.GetSubDAGRunStepMessages200JSONResponse{
-		Messages:         toChatMessages(messages),
+		Messages:         messages,
 		ToolDefinitions:  toToolDefinitions(node.ToolDefinitions),
 		SkillDefinitions: toSkillDefinitions(node.SkillDefinitions),
 		StepStatus:       api.NodeStatus(node.Status),
@@ -1872,101 +1691,11 @@ func (a *API) GetSubDAGRunStepMessages(ctx context.Context, request api.GetSubDA
 
 // RejectDAGRunStep rejects a waiting step.
 func (a *API) RejectDAGRunStep(ctx context.Context, request api.RejectDAGRunStepRequestObject) (api.RejectDAGRunStepResponseObject, error) {
-	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
+	if _, err := a.decideStep(ctx, request.Name, request.DagRunId, "", request.StepName, request.Params.ExpectedIteration, dagrun.Decision{
+		Outcome: dagrun.OutcomeRejected, Reason: valueOf(request.Body).Reason,
+	}); err != nil {
 		return nil, err
 	}
-	ref := ir.NewDAGRunRef(request.Name, request.DagRunId)
-	dagStatus, err := a.dagRunMgr.GetSavedStatus(ctx, ref)
-	if err != nil {
-		return &api.RejectDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("dag-run ID %s not found for DAG %s", request.DagRunId, request.Name),
-		}, nil
-	}
-	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
-		return nil, err
-	}
-	attempt, err := a.dagRunRepository.FindAttempt(ctx, ref)
-	if err != nil {
-		return &api.RejectDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("dag-run ID %s not found for DAG %s", request.DagRunId, request.Name),
-		}, nil
-	}
-	dagStatus, err = a.waitForManualStepMutationReady(ctx, attempt, dagStatus)
-	if err != nil {
-		return nil, fmt.Errorf("error waiting for dag-run to settle: %w", err)
-	}
-	if dagStatus.Status != ir.Waiting {
-		return &api.RejectDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("dag-run is not waiting for approval (status: %s)", dagStatus.Status),
-		}, nil
-	}
-
-	stepIdx := findStepByName(dagStatus.Nodes, request.StepName)
-	if stepIdx < 0 {
-		return &api.RejectDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("step %s not found in DAG %s", request.StepName, request.Name),
-		}, nil
-	}
-
-	if dagStatus.Nodes[stepIdx].Status != ir.NodeWaiting {
-		return &api.RejectDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("step %s is not waiting for approval (status: %s)", request.StepName, dagStatus.Nodes[stepIdx].Status),
-		}, nil
-	}
-	if err := requireApprovalNode(dagStatus.Nodes[stepIdx], request.StepName); err != nil {
-		return &api.RejectDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	var reason *string
-	if request.Body != nil {
-		reason = request.Body.Reason
-	}
-	_, swapped, err := a.compareAndSwapManualStatus(ctx, ref, dagStatus, func(latest *ir.DAGRunStatus) error {
-		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
-		if latestStepIdx < 0 {
-			return fmt.Errorf("step %s not found in DAG %s", request.StepName, request.Name)
-		}
-		latestNode := latest.Nodes[latestStepIdx]
-		if err := requireApprovalNode(latestNode, request.StepName); err != nil {
-			return err
-		}
-		if latestNode.Status != ir.NodeWaiting {
-			return fmt.Errorf("step %s is not waiting for approval (status: %s)", request.StepName, latestNode.Status)
-		}
-		applyRejection(ctx, latestNode, latest, reason)
-		return nil
-	})
-	if err != nil {
-		if !isManualStatusMutationError(err) {
-			return nil, fmt.Errorf("error persisting step rejection: %w", err)
-		}
-		return &api.RejectDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-	if !swapped {
-		return &api.RejectDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: "DAG-run state changed before the step could be rejected",
-		}, nil
-	}
-
-	logger.Info(ctx, "Step rejected",
-		tag.RunID(request.DagRunId),
-		slog.String("step", request.StepName),
-	)
-
-	a.logStepRejection(ctx, request.Name, request.DagRunId, "", request.StepName, reason)
-
 	return &api.RejectDAGRunStep200JSONResponse{
 		DagRunId: request.DagRunId,
 		StepName: request.StepName,
@@ -1975,120 +1704,11 @@ func (a *API) RejectDAGRunStep(ctx context.Context, request api.RejectDAGRunStep
 
 // RejectSubDAGRunStep rejects a waiting step in a sub DAG-run.
 func (a *API) RejectSubDAGRunStep(ctx context.Context, request api.RejectSubDAGRunStepRequestObject) (api.RejectSubDAGRunStepResponseObject, error) {
-	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
+	if _, err := a.decideStep(ctx, request.Name, request.DagRunId, request.SubDAGRunId, request.StepName, request.Params.ExpectedIteration, dagrun.Decision{
+		Outcome: dagrun.OutcomeRejected, Reason: valueOf(request.Body).Reason,
+	}); err != nil {
 		return nil, err
 	}
-	rootRef := ir.NewDAGRunRef(request.Name, request.DagRunId)
-	mutationRef, dagStatus, err := a.getReferencedDAGRunStatusWithRef(ctx, rootRef, request.SubDAGRunId, "")
-	if err != nil {
-		return &api.RejectSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("sub DAG-run ID %s not found", request.SubDAGRunId),
-		}, nil
-	}
-	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
-		return nil, err
-	}
-	attempt, err := a.getReferencedAttempt(ctx, rootRef, request.SubDAGRunId, dagStatus.Name)
-	if err != nil {
-		return &api.RejectSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("sub DAG-run ID %s not found", request.SubDAGRunId),
-		}, nil
-	}
-	dagStatus, err = a.waitForManualStepMutationReady(ctx, attempt, dagStatus)
-	if err != nil {
-		return nil, fmt.Errorf("error waiting for sub DAG-run to settle: %w", err)
-	}
-	if dagStatus.Status != ir.Waiting {
-		return &api.RejectSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("sub DAG-run is not waiting for approval (status: %s)", dagStatus.Status),
-		}, nil
-	}
-	if mutationRef == rootRef {
-		rootStatus, err := a.dagRunMgr.GetSavedStatus(ctx, rootRef)
-		if err != nil {
-			return nil, fmt.Errorf("error reading root dag-run status: %w", err)
-		}
-		if rootStatus.Status != ir.Waiting {
-			return &api.RejectSubDAGRunStep400JSONResponse{
-				Code:    api.ErrorCodeBadRequest,
-				Message: fmt.Sprintf("root dag-run is not waiting for approval (status: %s)", rootStatus.Status),
-			}, nil
-		}
-	}
-
-	stepIdx := findStepByName(dagStatus.Nodes, request.StepName)
-	if stepIdx < 0 {
-		return &api.RejectSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("step %s not found in sub DAG-run %s", request.StepName, request.SubDAGRunId),
-		}, nil
-	}
-
-	if dagStatus.Nodes[stepIdx].Status != ir.NodeWaiting {
-		return &api.RejectSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("step %s is not waiting for approval (status: %s)", request.StepName, dagStatus.Nodes[stepIdx].Status),
-		}, nil
-	}
-	if err := requireApprovalNode(dagStatus.Nodes[stepIdx], request.StepName); err != nil {
-		return &api.RejectSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	var reason *string
-	if request.Body != nil {
-		reason = request.Body.Reason
-	}
-	_, swapped, err := a.compareAndSwapManualStatus(ctx, mutationRef, dagStatus, func(latest *ir.DAGRunStatus) error {
-		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
-		if latestStepIdx < 0 {
-			return fmt.Errorf("step %s not found in sub DAG-run %s", request.StepName, request.SubDAGRunId)
-		}
-		latestNode := latest.Nodes[latestStepIdx]
-		if err := requireApprovalNode(latestNode, request.StepName); err != nil {
-			return err
-		}
-		if latestNode.Status != ir.NodeWaiting {
-			return fmt.Errorf("step %s is not waiting for approval (status: %s)", request.StepName, latestNode.Status)
-		}
-		applyRejection(ctx, latestNode, latest, reason)
-		return nil
-	})
-	if err != nil {
-		if !isManualStatusMutationError(err) {
-			return nil, fmt.Errorf("error persisting sub-DAG step rejection: %w", err)
-		}
-		return &api.RejectSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-	if !swapped {
-		return &api.RejectSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: "sub DAG-run state changed before the step could be rejected",
-		}, nil
-	}
-
-	logger.Info(ctx, "Sub DAG step rejected",
-		tag.SubRunID(request.SubDAGRunId),
-		slog.String("step", request.StepName),
-	)
-	// Ancestors waiting on the rejected run take its result instead of
-	// waiting on a run that does not continue.
-	if mutationRef == rootRef {
-		if _, err := a.resumeSubDAGRunAncestors(ctx, rootRef, request.SubDAGRunId, request.StepName, dagrun.RetryLeafReuse); err != nil {
-			logger.Error(ctx, "Failed to resume ancestors of rejected sub DAG", tag.Error(err))
-		}
-	}
-
-	a.logStepRejection(ctx, request.Name, request.DagRunId, request.SubDAGRunId, request.StepName, reason)
-
 	return &api.RejectSubDAGRunStep200JSONResponse{
 		DagRunId: request.SubDAGRunId,
 		StepName: request.StepName,
@@ -2097,286 +1717,34 @@ func (a *API) RejectSubDAGRunStep(ctx context.Context, request api.RejectSubDAGR
 
 // PushBackDAGRunStep pushes back a waiting step for re-execution with feedback.
 func (a *API) PushBackDAGRunStep(ctx context.Context, request api.PushBackDAGRunStepRequestObject) (api.PushBackDAGRunStepResponseObject, error) {
-	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
-		return nil, err
-	}
-	ref := ir.NewDAGRunRef(request.Name, request.DagRunId)
-	dagStatus, err := a.dagRunMgr.GetSavedStatus(ctx, ref)
-	if err != nil {
-		return &api.PushBackDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("dag-run ID %s not found for DAG %s", request.DagRunId, request.Name),
-		}, nil
-	}
-	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
-		return nil, err
-	}
-	attempt, err := a.dagRunRepository.FindAttempt(ctx, ref)
-	if err != nil {
-		return &api.PushBackDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("dag-run ID %s not found for DAG %s", request.DagRunId, request.Name),
-		}, nil
-	}
-	dagStatus, err = a.waitForManualStepMutationReady(ctx, attempt, dagStatus)
-	if err != nil {
-		return nil, fmt.Errorf("error waiting for dag-run to settle: %w", err)
-	}
-	if dagStatus.Status != ir.Waiting {
-		return &api.PushBackDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("dag-run is not waiting for approval (status: %s)", dagStatus.Status),
-		}, nil
-	}
-
-	stepIdx := findStepByName(dagStatus.Nodes, request.StepName)
-	if stepIdx < 0 {
-		return &api.PushBackDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("step %s not found in DAG %s", request.StepName, request.Name),
-		}, nil
-	}
-
-	node := dagStatus.Nodes[stepIdx]
-
-	if node.Status != ir.NodeWaiting {
-		return &api.PushBackDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("step %s is not waiting for approval (status: %s)", request.StepName, node.Status),
-		}, nil
-	}
-
-	if err := requireApprovalNode(node, request.StepName); err != nil {
-		return &api.PushBackDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	if err := validatePushBackInputs(node.Step, request.Body); err != nil {
-		return &api.PushBackDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	var original *ir.DAGRunStatus
-	updated, swapped, err := a.compareAndSwapManualStatus(ctx, ref, dagStatus, func(latest *ir.DAGRunStatus) error {
-		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
-		if latestStepIdx < 0 {
-			return fmt.Errorf("step %s not found in DAG %s", request.StepName, request.Name)
-		}
-		latestNode := latest.Nodes[latestStepIdx]
-		if err := requireApprovalNode(latestNode, request.StepName); err != nil {
-			return err
-		}
-		if latestNode.Status != ir.NodeWaiting {
-			return fmt.Errorf("step %s is not waiting for approval (status: %s)", request.StepName, latestNode.Status)
-		}
-		if err := validatePushBackInputs(latestNode.Step, request.Body); err != nil {
-			return err
-		}
-		original, err = cloneManualStatus(latest)
-		if err != nil {
-			return fmt.Errorf("serialize status for push-back rollback: %w", err)
-		}
-		return applyPushBack(ctx, latestNode, latest, request.Body)
+	result, err := a.decideStep(ctx, request.Name, request.DagRunId, "", request.StepName, request.Params.ExpectedIteration, dagrun.Decision{
+		Outcome: dagrun.OutcomePushedBack, Inputs: valueOf(valueOf(request.Body).Inputs),
 	})
 	if err != nil {
-		if !isManualStatusMutationError(err) {
-			return nil, fmt.Errorf("error persisting step push-back: %w", err)
-		}
-		return &api.PushBackDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
+		return nil, err
 	}
-	if !swapped {
-		return &api.PushBackDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: "DAG-run state changed before the step could be pushed back",
-		}, nil
-	}
-	applied, err := cloneManualStatus(updated)
-	if err != nil {
-		return nil, fmt.Errorf("error serializing pushed-back status: %w", err)
-	}
-	updatedNode, err := updated.NodeByName(request.StepName)
-	if err != nil {
-		return nil, fmt.Errorf("error reading pushed-back step: %w", err)
-	}
-	approvalIteration := updatedNode.ApprovalIteration
-
-	if err := a.resumeWaitingDAGRun(ctx, ref, updated); err != nil {
-		logger.Error(ctx, "Failed to resume DAG after push-back, rolling back", tag.Error(err))
-		if rollbackErr := a.rollbackPushBack(ctx, ref, applied, original); rollbackErr != nil {
-			logger.Error(ctx, "Failed to rollback push-back state", tag.Error(rollbackErr))
-		}
-		return nil, fmt.Errorf("failed to resume DAG after push-back: %w", err)
-	}
-
-	logger.Info(ctx, "DAG resumed after push-back",
-		tag.RunID(request.DagRunId),
-		slog.String("step", request.StepName),
-		slog.Int("iteration", approvalIteration),
-	)
-
-	a.logStepPushBack(ctx, request.Name, request.DagRunId, "", request.StepName, approvalIteration, true)
-
 	return &api.PushBackDAGRunStep200JSONResponse{
 		DagRunId:          request.DagRunId,
 		StepName:          request.StepName,
-		ApprovalIteration: approvalIteration,
-		Resumed:           true,
+		ApprovalIteration: result.Iteration,
+		Resumed:           result.Resumed,
 	}, nil
 }
 
 // PushBackSubDAGRunStep pushes back a waiting step in a sub DAG-run for re-execution with feedback.
 func (a *API) PushBackSubDAGRunStep(ctx context.Context, request api.PushBackSubDAGRunStepRequestObject) (api.PushBackSubDAGRunStepResponseObject, error) {
-	if err := a.isAllowed(config.PermissionRunDAGs); err != nil {
-		return nil, err
-	}
-	rootRef := ir.NewDAGRunRef(request.Name, request.DagRunId)
-	mutationRef, dagStatus, err := a.getReferencedDAGRunStatusWithRef(ctx, rootRef, request.SubDAGRunId, "")
-	if err != nil {
-		return &api.PushBackSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("sub DAG-run ID %s not found", request.SubDAGRunId),
-		}, nil
-	}
-	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
-		return nil, err
-	}
-	attempt, err := a.getReferencedAttempt(ctx, rootRef, request.SubDAGRunId, dagStatus.Name)
-	if err != nil {
-		return &api.PushBackSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("sub DAG-run ID %s not found", request.SubDAGRunId),
-		}, nil
-	}
-	dagStatus, err = a.waitForManualStepMutationReady(ctx, attempt, dagStatus)
-	if err != nil {
-		return nil, fmt.Errorf("error waiting for sub DAG-run to settle: %w", err)
-	}
-	if dagStatus.Status != ir.Waiting {
-		return &api.PushBackSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("sub DAG-run is not waiting for approval (status: %s)", dagStatus.Status),
-		}, nil
-	}
-	if mutationRef == rootRef {
-		rootStatus, err := a.dagRunMgr.GetSavedStatus(ctx, rootRef)
-		if err != nil {
-			return nil, fmt.Errorf("error reading root dag-run status: %w", err)
-		}
-		if rootStatus.Status != ir.Waiting {
-			return &api.PushBackSubDAGRunStep400JSONResponse{
-				Code:    api.ErrorCodeBadRequest,
-				Message: fmt.Sprintf("root dag-run is not waiting for approval (status: %s)", rootStatus.Status),
-			}, nil
-		}
-	}
-
-	stepIdx := findStepByName(dagStatus.Nodes, request.StepName)
-	if stepIdx < 0 {
-		return &api.PushBackSubDAGRunStep404JSONResponse{
-			Code:    api.ErrorCodeNotFound,
-			Message: fmt.Sprintf("step %s not found in sub DAG-run %s", request.StepName, request.SubDAGRunId),
-		}, nil
-	}
-
-	node := dagStatus.Nodes[stepIdx]
-
-	if node.Status != ir.NodeWaiting {
-		return &api.PushBackSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("step %s is not waiting for approval (status: %s)", request.StepName, node.Status),
-		}, nil
-	}
-
-	if err := requireApprovalNode(node, request.StepName); err != nil {
-		return &api.PushBackSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	if err := validatePushBackInputs(node.Step, request.Body); err != nil {
-		return &api.PushBackSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
-	}
-
-	var original *ir.DAGRunStatus
-	updated, swapped, err := a.compareAndSwapManualStatus(ctx, mutationRef, dagStatus, func(latest *ir.DAGRunStatus) error {
-		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
-		if latestStepIdx < 0 {
-			return fmt.Errorf("step %s not found in sub DAG-run %s", request.StepName, request.SubDAGRunId)
-		}
-		latestNode := latest.Nodes[latestStepIdx]
-		if err := requireApprovalNode(latestNode, request.StepName); err != nil {
-			return err
-		}
-		if latestNode.Status != ir.NodeWaiting {
-			return fmt.Errorf("step %s is not waiting for approval (status: %s)", request.StepName, latestNode.Status)
-		}
-		if err := validatePushBackInputs(latestNode.Step, request.Body); err != nil {
-			return err
-		}
-		original, err = cloneManualStatus(latest)
-		if err != nil {
-			return fmt.Errorf("serialize sub DAG-run status for push-back rollback: %w", err)
-		}
-		return applyPushBack(ctx, latestNode, latest, request.Body)
+	result, err := a.decideStep(ctx, request.Name, request.DagRunId, request.SubDAGRunId, request.StepName, request.Params.ExpectedIteration, dagrun.Decision{
+		Outcome: dagrun.OutcomePushedBack, Inputs: valueOf(valueOf(request.Body).Inputs),
 	})
 	if err != nil {
-		if !isManualStatusMutationError(err) {
-			return nil, fmt.Errorf("error persisting sub-DAG step push-back: %w", err)
-		}
-		return &api.PushBackSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: err.Error(),
-		}, nil
+		return nil, err
 	}
-	if !swapped {
-		return &api.PushBackSubDAGRunStep400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: "sub DAG-run state changed before the step could be pushed back",
-		}, nil
-	}
-	applied, err := cloneManualStatus(updated)
-	if err != nil {
-		return nil, fmt.Errorf("error serializing pushed-back sub DAG-run status: %w", err)
-	}
-	updatedNode, err := updated.NodeByName(request.StepName)
-	if err != nil {
-		return nil, fmt.Errorf("error reading pushed-back sub DAG-run step: %w", err)
-	}
-	approvalIteration := updatedNode.ApprovalIteration
-
-	if err := a.resumeSubDAGRun(ctx, rootRef, request.SubDAGRunId); err != nil {
-		logger.Error(ctx, "Failed to resume sub DAG after push-back, rolling back", tag.Error(err))
-		if rollbackErr := a.rollbackPushBack(ctx, mutationRef, applied, original); rollbackErr != nil {
-			logger.Error(ctx, "Failed to rollback push-back state", tag.Error(rollbackErr))
-		}
-		return nil, fmt.Errorf("failed to resume sub DAG after push-back: %w", err)
-	}
-
-	logger.Info(ctx, "Sub DAG resumed after push-back",
-		tag.SubRunID(request.SubDAGRunId),
-		slog.String("step", request.StepName),
-		slog.Int("iteration", approvalIteration),
-	)
-
-	a.logStepPushBack(ctx, request.Name, request.DagRunId, request.SubDAGRunId, request.StepName, approvalIteration, true)
-
 	return &api.PushBackSubDAGRunStep200JSONResponse{
 		DagRunId:          request.SubDAGRunId,
 		SubDAGRunId:       &request.SubDAGRunId,
 		StepName:          request.StepName,
-		ApprovalIteration: approvalIteration,
-		Resumed:           true,
+		ApprovalIteration: result.Iteration,
+		Resumed:           result.Resumed,
 	}, nil
 }
 
@@ -2757,6 +2125,7 @@ func (a *API) GetSubDAGRunDetails(ctx context.Context, request api.GetSubDAGRunD
 			return subDetailsRead{visibleErr: visibleErr}, nil
 		}
 		details := ToDAGRunDetails(*dagStatus)
+		a.setEndedChildRefusals(readCtx, root, dagStatus, &details)
 		a.resolveHumanTaskResumePending(readCtx, nil, nil, dagStatus, &details)
 		return subDetailsRead{details: details}, nil
 	})
@@ -3147,18 +2516,22 @@ func (a *API) UpdateSubDAGRunStepStatus(ctx context.Context, request api.UpdateS
 	if err := a.requireDAGRunStatusExecute(ctx, dagStatus); err != nil {
 		return nil, err
 	}
-	if dagStatus.Status == ir.NotStarted || dagStatus.Status.IsActive() {
-		return &api.UpdateSubDAGRunStepStatus400JSONResponse{
-			Code:    api.ErrorCodeBadRequest,
-			Message: fmt.Sprintf("dag-run ID %s for DAG %s is still active", request.SubDAGRunId, request.Name),
-		}, nil
-	}
+	// The run that is on its own, and the child run of it that holds the step, if any.
+	target, ownRun := rerun.Request{Root: mutationRef, Step: request.StepName}, dagStatus
 	if mutationRef == root {
-		rootStatus, err := a.dagRunMgr.GetSavedStatus(ctx, root)
-		if err != nil {
+		target.ChildRunID = request.SubDAGRunId
+		if ownRun, err = a.dagRunMgr.GetSavedStatus(ctx, root); err != nil {
 			return nil, fmt.Errorf("error reading root dag-run status: %w", err)
 		}
-		if rootStatus.Status == ir.NotStarted || rootStatus.Status.IsActive() {
+	}
+	if ownRun.Status != ir.Running {
+		if dagStatus.Status == ir.NotStarted || dagStatus.Status.IsActive() {
+			return &api.UpdateSubDAGRunStepStatus400JSONResponse{
+				Code:    api.ErrorCodeBadRequest,
+				Message: fmt.Sprintf("dag-run ID %s for DAG %s is still active", request.SubDAGRunId, request.Name),
+			}, nil
+		}
+		if ownRun.Status == ir.NotStarted || ownRun.Status.IsActive() {
 			return &api.UpdateSubDAGRunStepStatus400JSONResponse{
 				Code:    api.ErrorCodeBadRequest,
 				Message: fmt.Sprintf("root dag-run ID %s for DAG %s is still active", request.DagRunId, request.Name),
@@ -3180,7 +2553,34 @@ func (a *API) UpdateSubDAGRunStepStatus(ctx context.Context, request api.UpdateS
 		}, nil
 	}
 
-	newStatus := nodeStatusMapping[request.Body.Status]
+	newStatus, ok := nodeStatusMapping[request.Body.Status]
+	if !ok {
+		return &api.UpdateSubDAGRunStepStatus400JSONResponse{
+			Code:    api.ErrorCodeBadRequest,
+			Message: stepStatusNotSettableMessage,
+		}, nil
+	}
+	if request.Body.Outputs != nil && newStatus != ir.NodeSucceeded {
+		return &api.UpdateSubDAGRunStepStatus400JSONResponse{
+			Code:    api.ErrorCodeBadRequest,
+			Message: stepOutputsNeedSuccessMessage,
+		}, nil
+	}
+	logUpdate := func() {
+		a.logAudit(context.WithoutCancel(ctx), audit.CategoryDAG, "sub_dag_step_status_update", withReplacedOutputs(map[string]any{
+			"dag_name":       request.Name,
+			"dag_run_id":     request.DagRunId,
+			"sub_dag_run_id": request.SubDAGRunId,
+			"step_name":      request.StepName,
+			"new_status":     newStatus.String(),
+		}, request.Body.Outputs))
+	}
+	if ownRun.Status == ir.Running {
+		if err := a.replaceFailureInRunningRun(ctx, target, *dagStatus.Nodes[stepIdx], newStatus, *request.Body, logUpdate); err != nil {
+			return nil, err
+		}
+		return &api.UpdateSubDAGRunStepStatus200Response{}, nil
+	}
 	_, swapped, err := a.compareAndSwapManualStatus(ctx, mutationRef, dagStatus, func(latest *ir.DAGRunStatus) error {
 		latestStepIdx := findStepByName(latest.Nodes, request.StepName)
 		if latestStepIdx < 0 {
@@ -3189,11 +2589,24 @@ func (a *API) UpdateSubDAGRunStepStatus(ctx context.Context, request api.UpdateS
 		if latest.Nodes[latestStepIdx].Step.HumanTask != nil {
 			return errManualStepHumanTask
 		}
-		latest.Nodes[latestStepIdx].Status = newStatus
-		latest.Status = deriveManualDAGRunStatus(latest.Nodes, latest.Status)
+		if err := checkFailureID(latest, latest.Nodes[latestStepIdx], request.Body.FailureId); err != nil {
+			return err
+		}
+		if outputs := request.Body.Outputs; outputs != nil {
+			if err := supplyStepOutputs(latest.Nodes[latestStepIdx], *outputs); err != nil {
+				return err
+			}
+		}
+		setManualStepStatus(latest, latestStepIdx, newStatus)
 		return nil
 	})
 	if err != nil {
+		if outputsErr, ok := errors.AsType[*stepOutputsError](err); ok {
+			return &api.UpdateSubDAGRunStepStatus400JSONResponse{
+				Code:    api.ErrorCodeBadRequest,
+				Message: outputsErr.Error(),
+			}, nil
+		}
 		if errors.Is(err, errManualStepHumanTask) {
 			return &api.UpdateSubDAGRunStepStatus400JSONResponse{
 				Code:    api.ErrorCodeBadRequest,
@@ -3209,17 +2622,34 @@ func (a *API) UpdateSubDAGRunStepStatus(ctx context.Context, request api.UpdateS
 		}, nil
 	}
 
-	a.logAudit(ctx, audit.CategoryDAG, "sub_dag_step_status_update", map[string]any{
-		"dag_name":       request.Name,
-		"dag_run_id":     request.DagRunId,
-		"sub_dag_run_id": request.SubDAGRunId,
-		"step_name":      request.StepName,
-		"new_status":     newStatus.String(),
-	})
-
+	logUpdate()
 	return &api.UpdateSubDAGRunStepStatus200Response{}, nil
 }
 
+// replaceFailureInRunningRun asks the running run to give the failed step of target
+// the status and the outputs of body. node is the step as the caller read it. The
+// request is audited unless the run refuses it.
+func (a *API) replaceFailureInRunningRun(ctx context.Context, target rerun.Request, node ir.Node, status ir.NodeStatus, body api.UpdateStepStatusRequest, audited func()) error {
+	outputs := valueOf(body.Outputs)
+	if node.Status == ir.NodeFailed && outputs != nil {
+		if err := supplyStepOutputs(&node, outputs); err != nil {
+			return &Error{HTTPStatus: http.StatusBadRequest, Code: api.ErrorCodeBadRequest, Message: err.Error()}
+		}
+	}
+	target.Failure = valueOf(body.FailureId)
+	target.Actor = triggerActorFromContext(ctx)
+	target.Result = &dagrun.StepResult{Status: status, Outputs: outputs}
+	err := rerun.Submit(ctx, a.dagRunRepository, a.dagRunMgr, target)
+	if errors.Is(err, rerun.ErrRunEnded) {
+		return &Error{HTTPStatus: http.StatusConflict, Code: api.ErrorCodeConflict, Message: "The run is no longer running. Check it, then set the status again."}
+	}
+	if err == nil || errors.Is(err, rerun.ErrPending) {
+		audited()
+	}
+	return stepRetryError(err)
+}
+
+// nodeStatusMapping holds the statuses that a person can give a step.
 var nodeStatusMapping = map[api.NodeStatus]ir.NodeStatus{
 	api.NodeStatusNotStarted:     ir.NodeNotStarted,
 	api.NodeStatusRunning:        ir.NodeRunning,
@@ -3231,6 +2661,88 @@ var nodeStatusMapping = map[api.NodeStatus]ir.NodeStatus{
 	api.NodeStatusWaiting:        ir.NodeWaiting,
 	api.NodeStatusRejected:       ir.NodeRejected,
 	api.NodeStatusRetrying:       ir.NodeRetrying,
+}
+
+// setManualStepStatus sets the status a person gave a step, and the status and
+// the error of the run that follow from it. The error of an incomplete run names
+// its aborted steps, so it changes with them; other errors stay.
+func setManualStepStatus(status *ir.DAGRunStatus, stepIdx int, newStatus ir.NodeStatus) {
+	before := ir.IncompleteRunError(abortedSteps(status.Nodes))
+	status.Nodes[stepIdx].Status = newStatus
+	status.Status = deriveManualDAGRunStatus(status.Nodes, status.Status)
+	if !status.Incomplete {
+		return
+	}
+
+	status.Incomplete = status.Status == ir.Aborted
+	others, found := strings.CutPrefix(status.Error, before)
+	switch {
+	case !found:
+	case status.Incomplete:
+		status.Error = ir.IncompleteRunError(abortedSteps(status.Nodes)) + others
+	default:
+		status.Error = strings.TrimPrefix(others, "; ")
+	}
+}
+
+func abortedSteps(nodes []*ir.Node) []string {
+	var names []string
+	for _, node := range nodes {
+		if node != nil && node.Status == ir.NodeAborted {
+			names = append(names, node.Step.Name)
+		}
+	}
+	return names
+}
+
+const stepStatusNotSettableMessage = "a step gets this status only when it is put on hold"
+
+const stepOutputsNeedSuccessMessage = "outputs can be set only when a step is marked successful"
+
+// stepOutputsError reports supplied outputs that a step cannot publish.
+type stepOutputsError struct {
+	cause error
+}
+
+func (e *stepOutputsError) Error() string {
+	return "invalid outputs: " + e.cause.Error()
+}
+
+// checkFailureID refuses a request about a failure that is not the latest result of
+// the step. A request that names none is about any result.
+func checkFailureID(run *ir.DAGRunStatus, node *ir.Node, failureID *string) error {
+	if failureID == nil || *failureID == run.FailureID(node) {
+		return nil
+	}
+	return &Error{HTTPStatus: http.StatusConflict, Code: api.ErrorCodeConflict, Message: "This failure is no longer the latest result of the step."}
+}
+
+// supplyStepOutputs records outputs as published by the step.
+func supplyStepOutputs(node *ir.Node, outputs map[string]string) error {
+	data := runtime.NodeData{Step: node.Step, State: runtime.NodeState{
+		OutputVariables:  node.OutputVariables,
+		OutputValue:      node.OutputValue,
+		OutputsValue:     node.OutputsValue,
+		StepOutputsValue: node.StepOutputsValue,
+		MaskedOutputs:    node.MaskedOutputs,
+	}}
+	if err := data.SupplyOutputs(outputs); err != nil {
+		return &stepOutputsError{cause: err}
+	}
+	node.OutputVariables = data.State.OutputVariables
+	node.OutputValue = data.State.OutputValue
+	node.StepOutputsValue = data.State.StepOutputsValue
+	node.MaskedOutputs = data.State.MaskedOutputs
+	return nil
+}
+
+// withReplacedOutputs adds the names of replaced outputs to audit details.
+// Their values stay out of the audit log.
+func withReplacedOutputs(details map[string]any, outputs *map[string]string) map[string]any {
+	if outputs != nil {
+		details["replaced_outputs"] = slices.Sorted(maps.Keys(*outputs))
+	}
+	return details
 }
 
 func deriveManualDAGRunStatus(nodes []*ir.Node, fallback ir.Status) ir.Status {
@@ -3250,18 +2762,20 @@ func deriveManualDAGRunStatus(nodes []*ir.Node, fallback ir.Status) ir.Status {
 		hasPartial              bool
 		hasSuccess              bool
 		hasNotStarted           bool
+		isAgentDAG              bool
 	)
 
 	for _, node := range nodes {
 		if node == nil {
 			continue
 		}
+		isAgentDAG = isAgentDAG || node.Step.Name == ir.AgentStepName
 		switch node.Status {
 		case ir.NodeRunning:
 			hasRunning = true
 		case ir.NodeRetrying:
 			hasRetrying = true
-		case ir.NodeWaiting:
+		case ir.NodeWaiting, ir.NodeOnHold:
 			hasWaiting = true
 		case ir.NodeRejected:
 			hasRejected = true
@@ -3295,6 +2809,8 @@ func deriveManualDAGRunStatus(nodes []*ir.Node, fallback ir.Status) ir.Status {
 		return ir.Rejected
 	case hasFailed && hasUncontinuableFailure:
 		return ir.Failed
+	case hasContinuableFailure && hasSuccess && hasAborted && !isAgentDAG:
+		return ir.Aborted
 	case hasFailed && hasContinuableFailure && hasSuccess:
 		return ir.PartiallySucceeded
 	case hasFailed:
@@ -3340,6 +2856,7 @@ func (a *API) retryDAGRunRequest(ctx context.Context, request api.RetryDAGRunReq
 	subDAGRunID := ""
 	includeDownstream := false
 	bypassPreconditions := false
+	failureID := ""
 	if request.Body != nil {
 		if request.Body.DagRunId != "" && request.DagRunId != "" && request.Body.DagRunId != request.DagRunId {
 			return retryDAGRunResult{}, &Error{
@@ -3355,6 +2872,14 @@ func (a *API) retryDAGRunRequest(ctx context.Context, request api.RetryDAGRunReq
 		subDAGRunID = valueOf(request.Body.SubDAGRunId)
 		includeDownstream = valueOf(request.Body.IncludeDownstream)
 		bypassPreconditions = valueOf(request.Body.BypassPreconditions)
+		failureID = valueOf(request.Body.FailureId)
+	}
+	if failureID != "" && stepName == "" {
+		return retryDAGRunResult{}, &Error{
+			HTTPStatus: http.StatusBadRequest,
+			Code:       api.ErrorCodeBadRequest,
+			Message:    "failureId requires stepName",
+		}
 	}
 	if subDAGRunID != "" && stepName == "" {
 		return retryDAGRunResult{}, &Error{
@@ -3389,6 +2914,7 @@ func (a *API) retryDAGRunRequest(ctx context.Context, request api.RetryDAGRunReq
 	opts.subDAGRunID = subDAGRunID
 	opts.includeDownstream = includeDownstream
 	opts.bypassPreconditions = bypassPreconditions
+	opts.failureID = failureID
 	return a.retryDAGRun(ctx, request.Name, request.DagRunId, opts)
 }
 
@@ -3398,7 +2924,10 @@ type retryDAGRunOptions struct {
 	subDAGRunID         string
 	includeDownstream   bool
 	bypassPreconditions bool
+	failureID           string
 	preview             bool
+	// runEnded reports that the run ended while it was asked to retry the step.
+	runEnded bool
 }
 
 type retryDAGRunResult struct {
@@ -3478,7 +3007,8 @@ func (a *API) retryDAGRun(ctx context.Context, dagName, dagRunID string, opts re
 	if err := rejectEphemeralRun(prevStatus, "retried"); err != nil {
 		return retryDAGRunResult{}, err
 	}
-	if prevStatus.Status.IsActive() {
+	inRunningRun := prevStatus.Status == ir.Running && stepName != "" && !opts.preview && !opts.runEnded
+	if prevStatus.Status.IsActive() && !inRunningRun {
 		message := fmt.Sprintf("DAG-run %s is active and cannot be retried", prevStatus.DAGRun())
 		if prevStatus.Status == ir.Waiting {
 			message = fmt.Sprintf("DAG-run %s is waiting and cannot be retried", prevStatus.DAGRun())
@@ -3512,6 +3042,12 @@ func (a *API) retryDAGRun(ctx context.Context, dagName, dagRunID string, opts re
 	if err != nil {
 		return retryDAGRunResult{}, err
 	}
+	if inRunningRun {
+		return a.retryInRunningRun(ctx, dagName, sourceDagRunID, opts)
+	}
+	if opts.failureID != "" && opts.failureID != retryValidationStatus.FailureID(steps[len(steps)-1].node) {
+		return retryDAGRunResult{}, stepRetryError(rerun.ErrRetried)
+	}
 
 	if err := humantask.ValidateRetry(retryValidationStatus, auditStepName); err != nil {
 		return retryDAGRunResult{}, &Error{
@@ -3534,7 +3070,7 @@ func (a *API) retryDAGRun(ctx context.Context, dagName, dagRunID string, opts re
 		if err := a.enqueueRetry(ctx, prevStatus, dag); err != nil {
 			return retryDAGRunResult{}, err
 		}
-		a.logRetryAudit(ctx, dagName, sourceDagRunID, auditStepName, includeDownstream, false, false)
+		a.logRetryAudit(ctx, dagName, sourceDagRunID, auditStepName, subDAGRunID, includeDownstream, false, false)
 		return retryDAGRunResult{queued: true, runID: retryDagRunID}, nil
 	}
 
@@ -3582,7 +3118,7 @@ func (a *API) retryDAGRun(ctx context.Context, dagName, dagRunID string, opts re
 			opts = append(opts, executor.WithTargetWorkerID(owner))
 		}
 		if dag.SourceFile != "" {
-			opts = append(opts, executor.WithSourceFile(dag.SourceFile))
+			opts = append(opts, executor.WithSourceFile(dag.SourceFile, dag.IdentityFile))
 		}
 		if stepName != "" {
 			opts = append(opts, executor.WithStep(stepName))
@@ -3620,7 +3156,7 @@ func (a *API) retryDAGRun(ctx context.Context, dagName, dagRunID string, opts re
 			return retryDAGRunResult{}, fmt.Errorf("error dispatching retry to coordinator: %w", err)
 		}
 
-		a.logRetryAudit(ctx, dagName, sourceDagRunID, auditStepName, includeDownstream, bypassPreconditions, true)
+		a.logRetryAudit(ctx, dagName, sourceDagRunID, auditStepName, subDAGRunID, includeDownstream, bypassPreconditions, true)
 		return retryDAGRunResult{runID: retryDagRunID}, nil
 	}
 
@@ -3653,8 +3189,43 @@ func (a *API) retryDAGRun(ctx context.Context, dagName, dagRunID string, opts re
 	// by the start endpoint to confirm the subprocess launched successfully.
 	a.waitForRetryStarted(ctx, dag, retryDagRunID)
 
-	a.logRetryAudit(ctx, dagName, sourceDagRunID, auditStepName, includeDownstream, bypassPreconditions, false)
+	a.logRetryAudit(ctx, dagName, sourceDagRunID, auditStepName, subDAGRunID, includeDownstream, bypassPreconditions, false)
 	return retryDAGRunResult{runID: retryDagRunID}, nil
+}
+
+// retryInRunningRun asks the running run to retry the step, and retries the run
+// itself when it has ended meanwhile.
+func (a *API) retryInRunningRun(ctx context.Context, dagName, dagRunID string, opts retryDAGRunOptions) (retryDAGRunResult, error) {
+	err := rerun.Submit(ctx, a.dagRunRepository, a.dagRunMgr, rerun.Request{
+		Root:       ir.NewDAGRunRef(dagName, dagRunID),
+		ChildRunID: opts.subDAGRunID,
+		Step:       opts.stepName,
+		Failure:    opts.failureID,
+		Actor:      triggerActorFromContext(ctx),
+		RerunOptions: dagrun.RerunOptions{
+			IncludeDownstream:   opts.includeDownstream,
+			BypassPreconditions: opts.bypassPreconditions,
+		},
+	})
+	if errors.Is(err, rerun.ErrRunEnded) {
+		opts.runEnded = true
+		return a.retryDAGRun(ctx, dagName, dagRunID, opts)
+	}
+	if err == nil || errors.Is(err, rerun.ErrPending) {
+		a.logRetryAudit(context.WithoutCancel(ctx), dagName, dagRunID, opts.stepName, opts.subDAGRunID, opts.includeDownstream, opts.bypassPreconditions, false)
+	}
+	return retryDAGRunResult{runID: dagRunID}, stepRetryError(err)
+}
+
+// stepRetryError returns the API error for an error of rerun.Submit.
+func stepRetryError(err error) error {
+	if refusal, ok := errors.AsType[rerun.Refusal](err); ok {
+		return &Error{HTTPStatus: http.StatusConflict, Code: api.ErrorCodeConflict, Message: refusal.Error()}
+	}
+	if errors.Is(err, rerun.ErrPending) {
+		return &Error{HTTPStatus: http.StatusGatewayTimeout, Code: api.ErrorCodeTimeout, Message: err.Error()}
+	}
+	return err
 }
 
 func retryDisabledError(err error) *Error {
@@ -3663,6 +3234,8 @@ func retryDisabledError(err error) *Error {
 
 func retryPathRequestError(err error) error {
 	switch {
+	case errors.Is(err, dagrun.ErrReplacedRun):
+		return stepRetryError(rerun.ErrReplaced)
 	case errors.Is(err, dagrun.ErrInvalidRetryPath), errors.Is(err, dagrun.ErrRepeatingStepTarget):
 		return &Error{HTTPStatus: http.StatusConflict, Code: api.ErrorCodeConflict, Message: err.Error()}
 	case errors.Is(err, dagrun.ErrRetryStepNotFound), errors.Is(err, dagrun.ErrDAGRunIDNotFound):
@@ -3697,7 +3270,7 @@ func (a *API) enqueueRetry(ctx context.Context, status *ir.DAGRunStatus, dag *ir
 	return nil
 }
 
-func (a *API) logRetryAudit(ctx context.Context, dagName, dagRunID, stepName string, includeDownstream, bypassPreconditions, distributed bool) {
+func (a *API) logRetryAudit(ctx context.Context, dagName, dagRunID, stepName, subDAGRunID string, includeDownstream, bypassPreconditions, distributed bool) {
 	detailsMap := map[string]any{
 		"dag_name":    dagName,
 		"dag_run_id":  dagRunID,
@@ -3705,6 +3278,9 @@ func (a *API) logRetryAudit(ctx context.Context, dagName, dagRunID, stepName str
 	}
 	if stepName != "" {
 		detailsMap["step_name"] = stepName
+	}
+	if subDAGRunID != "" {
+		detailsMap["sub_dag_run_id"] = subDAGRunID
 	}
 	if includeDownstream {
 		detailsMap["include_downstream"] = true
@@ -3788,6 +3364,23 @@ func failedAutoRetryCancelStateChangedError(updatedStatus *ir.DAGRunStatus) *Err
 	}
 }
 
+// cancelPendingAutoRetry stops the failed run of attempt before its next
+// automatic retry. A run that another stop has just ended counts as stopped.
+func (a *API) cancelPendingAutoRetry(ctx context.Context, attempt dagrun.Attempt) error {
+	cmd, err := dagrun.NewStopCommand(time.Now())
+	if err != nil {
+		return err
+	}
+	status, err := a.dagRunRepository.SubmitCommand(ctx, attempt, cmd, func() error { return nil })
+	if stateChangedErr, ok := errors.AsType[*dagrun.FailedAutoRetryCancelStateChangedError](err); ok {
+		return failedAutoRetryCancelStateChangedError(stateChangedErr.CurrentStatus)
+	}
+	if err == nil && (status == nil || status.Status != ir.Aborted && !dagrun.StopEndsParked(status)) {
+		return failedAutoRetryCancelStateChangedError(status)
+	}
+	return err
+}
+
 func waitingStopError(err error) error {
 	switch {
 	case errors.Is(err, dagrun.ErrWaitingAbortNotRoot):
@@ -3821,8 +3414,8 @@ func (a *API) TerminateDAGRun(ctx context.Context, request api.TerminateDAGRunRe
 		}
 	}
 
-	// Get saved status to check if it's a distributed DAG
-	savedStatus, err := a.dagRunMgr.GetSavedStatus(ctx, ref)
+	// Not looked up again: a retry can start a newer attempt in between.
+	savedStatus, err := attempt.ReadStatus(ctx)
 	if err != nil {
 		return nil, &Error{
 			HTTPStatus: http.StatusNotFound,
@@ -3830,6 +3423,7 @@ func (a *API) TerminateDAGRun(ctx context.Context, request api.TerminateDAGRunRe
 			Message:    fmt.Sprintf("DAG status not found for %s", request.Name),
 		}
 	}
+	savedStatus = a.dagRunMgr.ResolveRootStatus(ctx, attempt, savedStatus)
 	if err := a.requireDAGRunStatusExecute(ctx, savedStatus); err != nil {
 		return nil, err
 	}
@@ -3840,10 +3434,7 @@ func (a *API) TerminateDAGRun(ctx context.Context, request api.TerminateDAGRunRe
 		if !dagrun.CanCancelFailedAutoRetryPendingRun(savedStatus) {
 			return nil, failedAutoRetryCancelError(savedStatus)
 		}
-		if err := a.dagRunRepository.CancelFailedAutoRetryPendingRun(ctx, savedStatus); err != nil {
-			if stateChangedErr, ok := errors.AsType[*dagrun.FailedAutoRetryCancelStateChangedError](err); ok {
-				return nil, failedAutoRetryCancelStateChangedError(stateChangedErr.CurrentStatus)
-			}
+		if err := a.cancelPendingAutoRetry(ctx, attempt); err != nil {
 			return nil, err
 		}
 		terminateMode = "failed_auto_retry_cancel"
@@ -4095,7 +3686,7 @@ func (a *API) rescheduleDAGRun(ctx context.Context, dagName, dagRunID string, op
 		return rescheduleDAGRunResult{}, fmt.Errorf("failed to read DAG snapshot: DAG data is nil")
 	}
 	snapshot := dag
-	storedSourceFile := dag.SourceFile
+	storedSourceFile, storedEntryFile := dag.SourceFile, dag.IdentityFile
 
 	snapshotDAG, preservedSnapshotParams, err := a.restoreDAGRunSnapshot(ctx, dag, status)
 	if err != nil {
@@ -4145,7 +3736,7 @@ func (a *API) rescheduleDAGRun(ctx context.Context, dagName, dagRunID string, op
 	// the snapshot carries the selector the run was routed with.
 	var rescheduleSelector map[string]string
 	if opts.useCurrentDAGFile {
-		dag, err = a.loadCurrentRescheduleDAG(ctx, storedSourceFile, runName)
+		dag, err = a.loadCurrentRescheduleDAG(ctx, storedSourceFile, storedEntryFile, runName)
 		if err != nil {
 			return rescheduleDAGRunResult{}, err
 		}
@@ -4172,6 +3763,8 @@ func (a *API) rescheduleDAGRun(ctx context.Context, dagName, dagRunID string, op
 			return rescheduleDAGRunResult{}, fmt.Errorf("failed to prepare reschedule snapshot: %w", err)
 		}
 		dag.SourceFile = snapshotDAG.SourceFile
+		dag.IdentityWorkspace = snapshotDAG.IdentityWorkspace
+		dag.IdentityFile = snapshotDAG.IdentityFile
 		dag.WorkingDir = snapshotDAG.WorkingDir
 	}
 	// The new run keeps the node list of its run, checked again, since the
@@ -4266,7 +3859,7 @@ func (a *API) enqueuePreparedDAGRun(
 }
 
 // runQueue is where a run is queued: the stores and directories of the
-// project it runs in.
+// namespace it runs in.
 type runQueue struct {
 	runs        *persis.DAGRunRepository
 	queue       queue.QueueStore
@@ -4288,7 +3881,7 @@ func (a *API) defaultRunQueue() runQueue {
 	}
 }
 
-// enqueuePreparedDAGRunIn is enqueuePreparedDAGRun for the project whose
+// enqueuePreparedDAGRunIn is enqueuePreparedDAGRun for the namespace whose
 // queue is target.
 func (a *API) enqueuePreparedDAGRunIn(
 	ctx context.Context,
@@ -4419,17 +4012,13 @@ func (a *API) GetSubDAGRuns(ctx context.Context, request api.GetSubDAGRunsReques
 
 	subRuns := make([]api.SubDAGRunDetail, 0)
 	for _, node := range dagStatus.Nodes {
-		if len(node.SubRuns) == 0 && len(node.SubRunsRepeated) == 0 {
-			continue
-		}
-
 		for _, subRun := range node.SubRuns {
 			if detail, err := a.getSubDAGRunDetail(ctx, detailParentRef, subRun.DAGRunID, subRun.Params, subRun.DAGName); err == nil {
 				subRuns = append(subRuns, detail)
 			}
 		}
 
-		for _, subRun := range node.SubRunsRepeated {
+		for _, subRun := range node.EarlierSubRuns() {
 			if detail, err := a.getSubDAGRunDetail(ctx, detailParentRef, subRun.DAGRunID, subRun.Params, subRun.DAGName); err == nil {
 				subRuns = append(subRuns, detail)
 			}
@@ -4556,7 +4145,7 @@ func (a *API) findReferencedDAGName(ctx context.Context, parentRef ir.DAGRunRef,
 		if dagName, ok := findDAGNameInSubRuns(node.SubRuns, subRunID); ok {
 			return dagName, nil
 		}
-		if dagName, ok := findDAGNameInSubRuns(node.SubRunsRepeated, subRunID); ok {
+		if dagName, ok := findDAGNameInSubRuns(node.EarlierSubRuns(), subRunID); ok {
 			return dagName, nil
 		}
 	}
@@ -4577,86 +4166,12 @@ func (a *API) waitForManualStepMutationReady(
 	attempt dagrun.Attempt,
 	status *ir.DAGRunStatus,
 ) (*ir.DAGRunStatus, error) {
-	if status == nil {
-		return nil, errors.New("manual step status is nil")
-	}
-	if status.Status != ir.Waiting || status.AttemptID == "" {
-		return status, nil
-	}
-	if attempt == nil {
-		return nil, errors.New("manual step attempt is nil")
-	}
-
-	deadline := time.NewTimer(manualStepSettleTimeout)
-	defer deadline.Stop()
-	poll := time.NewTicker(manualStepSettlePollInterval)
-	defer poll.Stop()
-
-	if !dispatch.IsRemoteWorkerID(status.WorkerID) {
-		if a.procRepository == nil {
-			return nil, errors.New("process store is unavailable")
-		}
-		dag, err := attempt.ReadDAG(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("read DAG for manual step mutation: %w", err)
-		}
-
-		for {
-			alive, err := a.procRepository.IsAttemptAlive(ctx, dag.ProcGroup(), status.DAGRun(), status.AttemptID)
-			if err != nil {
-				return nil, fmt.Errorf("check manual step attempt liveness: %w", err)
-			}
-			if !alive {
-				break
-			}
-
-			select {
-			case <-ctx.Done():
-				return nil, ctx.Err()
-			case <-deadline.C:
-				return nil, fmt.Errorf("DAG-run attempt %s did not finish before the manual action timeout", status.AttemptID)
-			case <-poll.C:
-			}
-		}
-	}
-
-	for {
-		latest, err := attempt.ReadStatus(ctx)
-		if err != nil {
-			return nil, fmt.Errorf("reload status for manual step mutation: %w", err)
-		}
-		if latest == nil {
-			return nil, errors.New("reloaded manual step status is nil")
-		}
-		if latest.Status != ir.Waiting || latest.AttemptID != status.AttemptID || latest.FinishedAt != "" {
-			return latest, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-deadline.C:
-			return nil, fmt.Errorf("DAG-run attempt %s did not finish before the manual action timeout", status.AttemptID)
-		case <-poll.C:
-		}
-	}
-}
-
-func applyApproval(ctx context.Context, node *ir.Node, body *api.ApproveStepRequest) {
-	var inputs map[string]string
-	if body != nil && body.Inputs != nil {
-		inputs = *body.Inputs
-	}
-	by, byID := manualActionSubject(ctx)
-	dagrun.ApproveStep(node, inputs, by, byID)
-}
-
-func applyRejection(ctx context.Context, node *ir.Node, status *ir.DAGRunStatus, reason *string) {
-	by, byID := manualActionSubject(ctx)
-	dagrun.RejectStep(status, node, reason, by, byID)
+	return queue.Settle(ctx, a.procRepository, attempt, status, manualStepSettleTimeout, manualStepSettlePollInterval)
 }
 
 // resumeWaitingDAGRun accepts a manual resume only while its attempt and status
-// still match the accepted action.
+// still match the accepted action. A run that no worker can take is queued, and
+// takes no slot until one can.
 func (a *API) resumeWaitingDAGRun(ctx context.Context, ref ir.DAGRunRef, status *ir.DAGRunStatus) error {
 	ctx, cancel := context.WithTimeout(a.withEventContext(context.WithoutCancel(ctx)), manualResumeTimeout)
 	defer cancel()
@@ -4676,24 +4191,109 @@ func (a *API) resumeWaitingDAGRun(ctx context.Context, ref ir.DAGRunRef, status 
 	if actor := triggerActorFromContext(ctx); actor != "" {
 		opts.TriggerActor = &actor
 	}
+	resumer := a.pathResumer(ctx)
 	if a.config.FindQueueConfig(group) != nil || (queue.ResumeAdmissionPending(status) && a.queueStore != nil) {
+		// Without a scheduler, no one answers a queued message. An action that
+		// cannot be undone stays queued until one runs.
+		if takenAction(ctx).Undo != nil {
+			if err := a.requireScheduler(ctx); err != nil {
+				return err
+			}
+		}
+		opts.Conditions = resumer.QueuedConditions(ctx, dag, status)
 		_, err := queue.EnqueueRetry(ctx, a.dagRunRepository, a.queueStore, dag, status, opts)
 		return err
 	}
-	admission, err := queue.PrepareRetry(ctx, a.dagRunRepository, dag, status, opts)
-	if err != nil || admission == nil {
+	err = resumer.ResumeAlone(ctx, ir.DAGRunRef{}, dag, status, func(ctx context.Context, admission *queue.RetryAdmission) error {
+		return a.resumeManagedAttempt(ctx, dag, admission.Status, ref.ID, admission, dagrun.RetryPath{}, "")
+	})
+	wait, ok := errors.AsType[*pathresume.WorkerWait](err)
+	if !ok || inLibraryScope(ctx) {
+		// No scheduler reads the queues of library DAGs.
 		return err
 	}
-	if err := a.resumeManagedAttempt(ctx, dag, admission.Status, ref.ID, admission, dagrun.RetryPath{}, ""); err != nil {
-		if rollbackErr := admission.Rollback(ctx); rollbackErr != nil && !errors.Is(rollbackErr, queue.ErrRetryStaleLatest) {
-			return errors.Join(err, rollbackErr)
-		}
+	if err := a.requireScheduler(ctx); err != nil {
 		return err
+	}
+	opts.Conditions = wait.Conditions(time.Now())
+	_, err = queue.EnqueueRetry(ctx, a.dagRunRepository, a.queueStore, dag, status, opts)
+	return err
+}
+
+// pathResumer returns the resumer of the waiting runs that a person acts on.
+func (a *API) pathResumer(ctx context.Context) pathresume.Resumer {
+	resumer := pathresume.Resumer{
+		Repository: a.dagRunRepository,
+		Processes:  a.procRepository,
+		Settle:     a.waitForManualStepMutationReady,
+		AnyWorker:  a.goesToAnyWorker,
+	}
+	if actor := triggerActorFromContext(ctx); actor != "" {
+		resumer.TriggerActor = &actor
+	}
+	if a.workerHeartbeatStore != nil {
+		resumer.Workers = a.workers()
+	}
+	return resumer
+}
+
+// workers returns which workers can take the DAG-runs of the namespace of
+// the API, by the heartbeats that it reads.
+func (a *API) workers() *queue.Workers {
+	name := a.dagRunMgr.Namespace()
+	return &queue.Workers{
+		Heartbeats: a.workerHeartbeatStore, Certificates: a.workerCertificates,
+		OtherNamespace: name != "" && name != namespace.DefaultName,
+	}
+}
+
+// goesToAnyWorker reports whether a retry of the run of dag and status goes to
+// whichever worker dag selects, and so neither runs on this host nor is bound
+// to a worker node.
+func (a *API) goesToAnyWorker(ctx context.Context, dag *ir.DAG, status *ir.DAGRunStatus) (bool, error) {
+	if !dispatch.ShouldDispatchToCoordinator(dag, a.coordinatorCli != nil, a.defaultExecMode) {
+		return false, nil
+	}
+	if !status.Parent.Zero() {
+		return true, nil
+	}
+	worker, err := a.boundWorker(ctx, dag, status.TargetNodes, status.BoundWorker, false)
+	return worker == "", err
+}
+
+// awaitWorker leaves a resume that failed with err since no worker can take it
+// to the scheduler, which continues it once one can. Every run of the resume
+// waits until then. Any other err is returned.
+func (a *API) awaitWorker(ctx context.Context, err error) error {
+	wait, ok := errors.AsType[*pathresume.WorkerWait](err)
+	if !ok {
+		return err
+	}
+	if err := a.requireScheduler(ctx); err != nil {
+		return err
+	}
+	if handOverErr := takenAction(ctx).Watch.HandOver(ctx); handOverErr != nil {
+		return errors.Join(handOverErr, err)
+	}
+	// The scheduler records the wait too when it looks at the resume.
+	if err := wait.Record(ctx, a.dagRunRepository); err != nil {
+		logger.Warn(ctx, "Failed to record that a resumed run waits for a worker", tag.Error(err))
 	}
 	return nil
 }
 
-func (a *API) resumeSubDAGRun(ctx context.Context, rootRef ir.DAGRunRef, subDAGRunID string) error {
+// requireScheduler returns queue.ErrNoScheduler when no scheduler runs, so
+// that no run is left to one. A scheduler that cannot be looked up may run.
+func (a *API) requireScheduler(ctx context.Context) error {
+	if running, known := a.schedulerRunning(ctx); known && !running {
+		return queue.ErrNoScheduler
+	}
+	return nil
+}
+
+// resumeSubDAGRunAlone resumes a sub-run without the runs that called it. It
+// fails with a pathresume.WorkerWait when no worker can take the sub-run.
+func (a *API) resumeSubDAGRunAlone(ctx context.Context, rootRef ir.DAGRunRef, subDAGRunID string) error {
 	attempt, storageRoot, err := a.getReferencedAttemptWithRoot(ctx, rootRef, subDAGRunID, "")
 	if err != nil {
 		return fmt.Errorf("find sub-attempt: %w", err)
@@ -4716,41 +4316,32 @@ func (a *API) resumeSubDAGRun(ctx context.Context, rootRef ir.DAGRunRef, subDAGR
 		return fmt.Errorf("sub DAG-run is not waiting for resume (status: %s)", status.Status)
 	}
 
-	admission, err := queue.PrepareRetry(ctx, a.dagRunRepository, dag, status, queue.EnqueueRetryOptions{
-		Processes:  a.procRepository,
-		Resume:     true,
-		RootDAGRun: storageRoot,
+	return a.pathResumer(ctx).ResumeAlone(ctx, storageRoot, dag, status, func(ctx context.Context, admission *queue.RetryAdmission) error {
+		return a.resumeManagedAttempt(ctx, dag, admission.Status, subDAGRunID, admission, dagrun.RetryPath{}, "")
 	})
-	if err != nil || admission == nil {
-		return err
-	}
-	if err := a.resumeManagedAttempt(ctx, dag, admission.Status, subDAGRunID, admission, dagrun.RetryPath{}, ""); err != nil {
-		if rollbackErr := admission.Rollback(ctx); rollbackErr != nil && !errors.Is(rollbackErr, queue.ErrRetryStaleLatest) {
-			return errors.Join(err, rollbackErr)
-		}
-		return err
-	}
-	return nil
 }
 
-// resumeResolvedSubDAGRun resumes a sub-run whose manual steps are all
-// resolved. Ancestors that wait on it resume with it; otherwise the sub-run
-// resumes alone.
-func (a *API) resumeResolvedSubDAGRun(ctx context.Context, rootRef, mutationRef ir.DAGRunRef, subDAGRunID, stepName string) error {
+// resumeSubDAGRun resumes a sub-run after a manual action. Ancestors that wait
+// on it resume with it and take its outcome, whether it ends or waits again.
+// A sub-run that no ancestor waits on, or that is a run of its own, resumes
+// alone. It fails with pathresume.ErrRootNotWaiting while the root of the
+// sub-run does not wait.
+func (a *API) resumeSubDAGRun(ctx context.Context, rootRef, mutationRef ir.DAGRunRef, subDAGRunID, stepName string) error {
 	if mutationRef == rootRef {
 		resumed, err := a.resumeSubDAGRunAncestors(ctx, rootRef, subDAGRunID, stepName, dagrun.RetryLeafResume)
 		if err != nil || resumed {
 			return err
 		}
 	}
-	return a.resumeSubDAGRun(ctx, rootRef, subDAGRunID)
+	return a.awaitWorker(ctx, a.resumeSubDAGRunAlone(ctx, rootRef, subDAGRunID))
 }
 
 // resumeSubDAGRunAncestors continues a waiting root run through the call steps
 // that wait on subDAGRunID, so every ancestor takes the sub-run's outcome. leaf
 // selects whether the sub-run resumes from its checkpoint or reports its
-// persisted result. stepName names any step of the sub-run. It returns false,
-// with nothing changed, when the root does not wait on the sub-run that way.
+// persisted result. stepName names any step of the sub-run. It reports what
+// pathresume.Resumer.Resume does, and leaves a resume that no worker can take
+// to the scheduler.
 func (a *API) resumeSubDAGRunAncestors(
 	ctx context.Context,
 	rootRef ir.DAGRunRef,
@@ -4760,137 +4351,15 @@ func (a *API) resumeSubDAGRunAncestors(
 	ctx, cancel := context.WithTimeout(a.withEventContext(context.WithoutCancel(ctx)), manualResumeTimeout)
 	defer cancel()
 
-	resolved, subStatus, err := a.dagRunRepository.ResolveRetryPath(ctx, rootRef, subDAGRunID, stepName)
-	if errors.Is(err, dagrun.ErrInvalidRetryPath) || errors.Is(err, dagrun.ErrRepeatingStepTarget) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("resolve sub DAG-run path: %w", err)
-	}
-	path := dagrun.RetryPath{Hops: resolved.Hops, Leaf: leaf}
-
-	rootAttempt, err := a.dagRunRepository.FindAttempt(ctx, rootRef)
-	if err != nil {
-		return false, fmt.Errorf("find root attempt: %w", err)
-	}
-	rootStatus, err := rootAttempt.ReadStatus(ctx)
-	if err != nil {
-		return false, fmt.Errorf("read root status: %w", err)
-	}
-	// The root's closing write would otherwise overwrite the admitted retry.
-	rootStatus, err = a.waitForManualStepMutationReady(ctx, rootAttempt, rootStatus)
-	if err != nil {
-		return false, fmt.Errorf("wait for root DAG-run to settle: %w", err)
-	}
-	waiting, err := a.waitsAlongRetryPath(ctx, rootRef, rootStatus, path)
-	if err != nil || !waiting {
-		return false, err
-	}
-	if humantask.ValidateRetry(rootStatus, path.RootStep()) != nil {
-		return false, nil
-	}
-	rootDAG, err := rootAttempt.ReadDAG(ctx)
-	if err != nil {
-		return false, fmt.Errorf("read root DAG: %w", err)
-	}
-
-	var admission pathResumeAdmission
-	if leaf == dagrun.RetryLeafResume {
-		admission.sub, err = a.admitSubDAGRunResume(ctx, rootRef, subStatus)
-		if err != nil || admission.sub == nil {
-			return false, err
-		}
-	}
-	rootOpts := queue.EnqueueRetryOptions{Processes: a.procRepository, Resume: true}
-	if actor := triggerActorFromContext(ctx); actor != "" {
-		rootOpts.TriggerActor = &actor
-	}
-	admission.root, err = queue.PrepareRetry(ctx, a.dagRunRepository, rootDAG, rootStatus, rootOpts)
-	if err == nil && admission.root != nil {
-		// The admitted checkpoints drop the workers that ran them, which the
-		// owner rule compares, so it reads the statuses before admission.
-		var resumedSub *ir.DAGRunStatus
-		if admission.sub != nil {
-			resumedSub = subStatus
-		}
-		owner := ir.RetryPathAgentOwnerWorkerID(rootStatus, path.RootStep(), resumedSub, "", false)
-		err = a.resumeManagedAttempt(ctx, rootDAG, admission.root.Status, rootRef.ID, admission, path, owner)
-		if err == nil {
-			return true, nil
-		}
-	}
-	if rollbackErr := admission.Rollback(ctx); rollbackErr != nil && !errors.Is(rollbackErr, queue.ErrRetryStaleLatest) {
-		return false, errors.Join(err, rollbackErr)
-	}
-	if err == nil || errors.Is(err, queue.ErrRetryStaleLatest) {
-		// The root left its waiting checkpoint after it was read.
-		return false, nil
-	}
-	return false, err
-}
-
-// admitSubDAGRunResume admits status as a resume checkpoint, so the sub-run
-// keeps its completed partial work when its caller continues it, as a direct
-// resume of the sub-run does.
-func (a *API) admitSubDAGRunResume(ctx context.Context, rootRef ir.DAGRunRef, status *ir.DAGRunStatus) (*queue.RetryAdmission, error) {
-	attempt, err := a.dagRunRepository.FindSubAttempt(ctx, rootRef, status.DAGRunID)
-	if err != nil {
-		return nil, fmt.Errorf("find sub-attempt: %w", err)
-	}
-	dag, err := attempt.ReadDAG(ctx)
-	if err != nil {
-		return nil, fmt.Errorf("read sub-DAG: %w", err)
-	}
-	return queue.PrepareRetry(ctx, a.dagRunRepository, dag, status, queue.EnqueueRetryOptions{
-		Processes: a.procRepository, Resume: true, RootDAGRun: rootRef,
+	resumed, err := a.pathResumer(ctx).Resume(ctx, rootRef, subDAGRunID, stepName, leaf, func(ctx context.Context, plan *pathresume.Plan) error {
+		return a.resumeManagedAttempt(ctx, plan.RootDAG, plan.Status, rootRef.ID, plan, plan.Path, plan.Owner)
 	})
-}
-
-// waitsAlongRetryPath reports whether every run on path above its last child
-// run waits, each through the call step that path names.
-func (a *API) waitsAlongRetryPath(ctx context.Context, rootRef ir.DAGRunRef, rootStatus *ir.DAGRunStatus, path dagrun.RetryPath) (bool, error) {
-	parent := rootStatus
-	for i, hop := range path.Hops {
-		if parent == nil || parent.Status != ir.Waiting {
-			return false, nil
-		}
-		node, err := parent.NodeByName(hop.Step)
-		if err != nil || node.Status != ir.NodeWaiting {
-			return false, nil
-		}
-		if i == len(path.Hops)-1 {
-			break
-		}
-		attempt, err := a.dagRunRepository.FindSubAttempt(ctx, rootRef, hop.RunID)
-		if err != nil {
-			return false, fmt.Errorf("find sub DAG-run %s: %w", hop.RunID, err)
-		}
-		if parent, err = attempt.ReadStatus(ctx); err != nil {
-			return false, fmt.Errorf("read sub DAG-run %s: %w", hop.RunID, err)
-		}
+	if err != nil {
+		// A resume that is left to the scheduler counts as accepted.
+		err = a.awaitWorker(ctx, err)
+		return err == nil, err
 	}
-	return true, nil
-}
-
-// pathResumeAdmission holds the root checkpoint of a resume along a retry path
-// and the sub-run checkpoint that the root retry continues, if any.
-type pathResumeAdmission struct {
-	root *queue.RetryAdmission
-	sub  *queue.RetryAdmission
-}
-
-// Rollback restores the sub-run only after the root, since a root retry that
-// claimed its run owns the sub-run checkpoint.
-func (p pathResumeAdmission) Rollback(ctx context.Context) error {
-	if p.root != nil {
-		if err := p.root.Rollback(ctx); err != nil {
-			return err
-		}
-	}
-	if p.sub == nil {
-		return nil
-	}
-	return p.sub.Rollback(ctx)
+	return resumed, nil
 }
 
 // retryAdmission is an accepted checkpoint that a launched retry claims, and
@@ -4933,7 +4402,7 @@ func (a *API) resumeManagedAttempt(ctx context.Context, dag *ir.DAG, status *ir.
 			options = append(options, executor.WithTargetWorkerID(owner))
 		}
 		if dag.SourceFile != "" {
-			options = append(options, executor.WithSourceFile(dag.SourceFile))
+			options = append(options, executor.WithSourceFile(dag.SourceFile, dag.IdentityFile))
 		}
 		if step != "" {
 			options = append(options, executor.WithStep(step), executor.WithRetryPath(path))
@@ -4970,6 +4439,7 @@ func (a *API) resumeManagedAttempt(ctx context.Context, dag *ir.DAG, status *ir.
 	if err != nil {
 		return fmt.Errorf("prepare DAG retry env: %w", err)
 	}
+	action := takenAction(ctx)
 	opts := launcher.RetryOptions{
 		DAGRunID: runID, Step: step, RetryPath: path,
 		TriggerActor: status.TriggerActor, QueueDispatch: admission != nil,
@@ -4979,25 +4449,49 @@ func (a *API) resumeManagedAttempt(ctx context.Context, dag *ir.DAG, status *ir.
 	}
 	retrySpec := a.subCmdBuilder.Retry(prepared, opts)
 	retrySpec.Env = append(retrySpec.Env, a.managedOpenCodeEnv(ctx, prepared)...)
-	started, err := launcher.StartProcess(ctx, retrySpec)
-	if err != nil {
-		return err
-	}
 	if admission != nil {
 		// A subprocess can fail before claiming the admitted checkpoint.
 		// Once it claims the run, rollback cannot change its newer state.
-		go func() {
-			exitErr := <-started.Done
+		retrySpec.OnExit = func(exitErr error) {
 			if err := admission.Rollback(ctx); err != nil {
-				if !errors.Is(err, queue.ErrRetryStaleLatest) {
+				if errors.Is(err, queue.ErrRetryStaleLatest) {
+					action.Watch.Remove(ctx)
+				} else {
 					logger.Error(ctx, "Failed to restore manual resume checkpoint", tag.Error(err))
 				}
 				return
 			}
 			logger.Error(ctx, "Manual resume process exited before claiming the run", tag.RunID(runID), tag.Error(exitErr))
-		}()
+		}
 	}
-	return nil
+	// The watch stays until the retry exits or a scheduler sees its claim.
+	if _, err = launcher.StartProcess(ctx, retrySpec); err == nil {
+		action.Watch.Keep()
+	}
+	return err
+}
+
+// takenActionKey carries the stored action behind a resume to the retry that
+// resumeManagedAttempt launches, which takes the action over.
+type takenActionKey struct{}
+
+func withTakenAction(ctx context.Context, action chatstep.TakenAction) context.Context {
+	return context.WithValue(ctx, takenActionKey{}, action)
+}
+
+// takenAction returns the stored action behind ctx, or a zero one.
+func takenAction(ctx context.Context) chatstep.TakenAction {
+	action, _ := ctx.Value(takenActionKey{}).(chatstep.TakenAction)
+	return action
+}
+
+// resumeWatches returns the store of resume watches, or nil for a library
+// run: no scheduler settles the watches of a library.
+func (a *API) resumeWatches(ctx context.Context) dagrun.ResumeWatchStore {
+	if inLibraryScope(ctx) {
+		return nil
+	}
+	return a.dagRunRepository.ResumeWatches()
 }
 
 func (a *API) managedOpenCodeEnv(ctx context.Context, dag *ir.DAG) []string {
@@ -5016,70 +4510,9 @@ func (a *API) managedOpenCodeEnv(ctx context.Context, dag *ir.DAG) []string {
 }
 
 func (a *API) prepareRetryDAGForSubprocess(ctx context.Context, dag *ir.DAG, status *ir.DAGRunStatus) (*ir.DAG, error) {
-	if dag == nil || status == nil {
-		return dag, nil
-	}
-
-	result, err := runtimeenvtransport.Resolve(ctx, dag, status.ParamsList, runtimeenvtransport.Options{
+	return runtimeenvtransport.PrepareRetry(ctx, dag, status, runtimeenvtransport.Options{
 		BaseConfig: a.config.Paths.BaseConfig,
 	})
-	if err != nil {
-		return nil, err
-	}
-	for _, warning := range result.Warnings {
-		logger.Warn(ctx, warning)
-	}
-
-	prepared := dag.Clone()
-	prepared.Env = result.Env
-	if status.ParallelItem != "" {
-		prepared.Env = append(prepared.Env,
-			ir.ParallelItemVariable+"="+status.ParallelItem,
-			runenv.EnvKeyParallelItem+"="+status.ParallelItem,
-		)
-	}
-	prepared.RuntimeResolved = true
-	return prepared, nil
-}
-
-func (a *API) logStepApproval(ctx context.Context, dagName, dagRunID, subDAGRunID, stepName string, resumed bool) {
-	detailsMap := map[string]any{
-		"dag_name":   dagName,
-		"dag_run_id": dagRunID,
-		"step_name":  stepName,
-		"resumed":    resumed,
-	}
-	if subDAGRunID != "" {
-		detailsMap["sub_dag_run_id"] = subDAGRunID
-	}
-
-	action := "dag_step_approve"
-	if subDAGRunID != "" {
-		action = "sub_dag_step_approve"
-	}
-
-	a.logAudit(ctx, audit.CategoryDAG, action, detailsMap)
-}
-
-func (a *API) logStepRejection(ctx context.Context, dagName, dagRunID, subDAGRunID, stepName string, reason *string) {
-	detailsMap := map[string]any{
-		"dag_name":   dagName,
-		"dag_run_id": dagRunID,
-		"step_name":  stepName,
-	}
-	if subDAGRunID != "" {
-		detailsMap["sub_dag_run_id"] = subDAGRunID
-	}
-	if reason != nil {
-		detailsMap["reason"] = *reason
-	}
-
-	action := "dag_step_reject"
-	if subDAGRunID != "" {
-		action = "sub_dag_step_reject"
-	}
-
-	a.logAudit(ctx, audit.CategoryDAG, action, detailsMap)
 }
 
 func findStepByName(nodes []*ir.Node, stepName string) int {
@@ -5089,98 +4522,6 @@ func findStepByName(nodes []*ir.Node, stepName string) int {
 		}
 	}
 	return -1
-}
-
-func hasWaitingSteps(nodes []*ir.Node) bool {
-	for _, n := range nodes {
-		if n.Status == ir.NodeWaiting {
-			return true
-		}
-	}
-	return false
-}
-
-// requiredFieldsForStep returns the list of required input field names for a step.
-func requiredFieldsForStep(step ir.Step) []string {
-	if step.Approval != nil {
-		return step.Approval.Required
-	}
-	return nil
-}
-
-func validateRequiredInputs(step ir.Step, body *api.ApproveStepRequest) error {
-	required := requiredFieldsForStep(step)
-	if len(required) == 0 {
-		return nil
-	}
-	var provided map[string]string
-	if body != nil && body.Inputs != nil {
-		provided = *body.Inputs
-	}
-	return dagrun.CheckRequiredInputs(required, provided)
-}
-
-func validatePushBackInputs(step ir.Step, body *api.PushBackStepRequest) error {
-	var provided map[string]string
-	if body != nil && body.Inputs != nil {
-		provided = *body.Inputs
-	}
-	if step.Approval != nil && len(step.Approval.Required) > 0 {
-		if err := dagrun.CheckRequiredInputs(step.Approval.Required, provided); err != nil {
-			return err
-		}
-	}
-	return dagrun.ValidatePushBackInputsSize(dagrun.FilterPushBackInputs(pushBackAllowedInputs(step), provided))
-}
-
-func applyPushBack(ctx context.Context, node *ir.Node, status *ir.DAGRunStatus, body *api.PushBackStepRequest) error {
-	targetName := node.Step.Name
-	if node.Step.Approval != nil && strings.TrimSpace(node.Step.Approval.RewindTo) != "" {
-		targetName = strings.TrimSpace(node.Step.Approval.RewindTo)
-	}
-	var inputs map[string]string
-	if body != nil && body.Inputs != nil {
-		inputs = cloneStringMap(*body.Inputs)
-	}
-	actor, actorID := manualActionSubject(ctx)
-	if _, err := dagrun.ApplyPushBack(status, node, dagrun.PushBack{
-		TargetName:    targetName,
-		AllowedInputs: pushBackAllowedInputs(node.Step),
-		Inputs:        inputs,
-		By:            actor,
-		ByID:          actorID,
-		At:            time.Now().UTC().Format(time.RFC3339),
-	}); err != nil {
-		return fmt.Errorf("step %s approval.rewind_to: %w", node.Step.Name, err)
-	}
-	return nil
-}
-
-func pushBackAllowedInputs(step ir.Step) []string {
-	if step.Approval == nil {
-		return nil
-	}
-	return step.Approval.Input
-}
-
-func (a *API) logStepPushBack(ctx context.Context, dagName, dagRunID, subDAGRunID, stepName string, iteration int, resumed bool) {
-	detailsMap := map[string]any{
-		"dag_name":           dagName,
-		"dag_run_id":         dagRunID,
-		"step_name":          stepName,
-		"approval_iteration": iteration,
-		"resumed":            resumed,
-	}
-	if subDAGRunID != "" {
-		detailsMap["sub_dag_run_id"] = subDAGRunID
-	}
-
-	action := "dag_step_push_back"
-	if subDAGRunID != "" {
-		action = "sub_dag_step_push_back"
-	}
-
-	a.logAudit(ctx, audit.CategoryDAG, action, detailsMap)
 }
 
 // SSE Data Methods for DAG Runs
@@ -5274,6 +4615,28 @@ func (a *API) GetSubDAGRunDetailsData(ctx context.Context, identifier string) (a
 	return result.Details, nil
 }
 
+// setEndedChildRefusals tells which failed steps of the ended run child cannot be
+// retried while root runs. It reads other runs only when child has a failed step.
+func (a *API) setEndedChildRefusals(ctx context.Context, root ir.DAGRunRef, child *ir.DAGRunStatus, details *api.DAGRunDetails) {
+	if child.Status == ir.Running || child.Parent.Zero() ||
+		!slices.ContainsFunc(child.Nodes, func(node *ir.Node) bool { return node.Status == ir.NodeFailed }) {
+		return
+	}
+	rootStatus, err := a.dagRunMgr.GetSavedStatus(ctx, root)
+	if err == nil && rootStatus.Status != ir.Running {
+		return
+	}
+	var refusals map[string]rerun.Refusal
+	if err == nil {
+		refusals, err = rerun.ChildRefusals(ctx, a.dagRunRepository, rootStatus, child)
+	}
+	if err != nil {
+		logger.Warn(ctx, "Failed to read the callers of a failed child", tag.DAG(root.Name), tag.RunID(root.ID), tag.Error(err))
+		return
+	}
+	setRetryRefusals(details, refusals)
+}
+
 // getSubDAGRunDetails loads the details of a sub DAG run and, when
 // withOutputs is set, its outputs, under one read timeout.
 func (a *API) getSubDAGRunDetails(ctx context.Context, name, dagRunID, subDAGRunID string, withOutputs bool) (DAGRunDetailsWithOutputs, error) {
@@ -5302,6 +4665,7 @@ func (a *API) getSubDAGRunDetails(ctx context.Context, name, dagRunID, subDAGRun
 			return subRead{}, err
 		}
 		details := ToDAGRunDetails(*dagStatus)
+		a.setEndedChildRefusals(readCtx, root, dagStatus, &details)
 		a.resolveHumanTaskResumePending(readCtx, nil, nil, dagStatus, &details)
 		if !withOutputs || !dagStatus.Status.IsTerminal() {
 			return subRead{details: details}, nil
@@ -5428,12 +4792,22 @@ func (a *API) getDAGRunLogsData(ctx context.Context, identifier string) (DAGRunL
 // GetStepLogData returns the stdout log of a step for SSE.
 // Identifier format: "dagName/dagRunId/stepName"
 func (a *API) GetStepLogData(ctx context.Context, identifier string) (any, error) {
+	return a.stepLogStreamData(ctx, identifier, api.StreamStdout)
+}
+
+// GetStepErrorLogData returns the stderr log of a step for SSE.
+// Identifier format: "dagName/dagRunId/stepName"
+func (a *API) GetStepErrorLogData(ctx context.Context, identifier string) (any, error) {
+	return a.stepLogStreamData(ctx, identifier, api.StreamStderr)
+}
+
+func (a *API) stepLogStreamData(ctx context.Context, identifier string, stream api.Stream) (any, error) {
 	parts := strings.SplitN(identifier, "/", 3)
 	if len(parts) != 3 {
 		return nil, fmt.Errorf("invalid identifier format: %s (expected 'dagName/dagRunId/stepName')", identifier)
 	}
 	return a.GetStepLogDataByRef(ctx, ir.NewDAGRunRef(parts[0], parts[1]), parts[2], StepLogReadOptions{
-		Stream: string(api.StreamStdout),
+		Stream: string(stream),
 	})
 }
 
@@ -6087,7 +5461,19 @@ func clampInt(value, minVal, maxVal int) int {
 	return max(minVal, min(value, maxVal))
 }
 
-func (a *API) loadCurrentRescheduleDAG(ctx context.Context, sourceFile, nameOverride string) (*ir.DAG, error) {
+// loadCurrentRescheduleDAG loads the current definition of the DAG of a run
+// that was loaded from sourceFile. entryFile is the path of that file in its
+// DAG directory when links lead from there to sourceFile. The current file is
+// then the one that they lead to now, if the DAG store still finds it.
+func (a *API) loadCurrentRescheduleDAG(ctx context.Context, sourceFile, entryFile, nameOverride string) (*ir.DAG, error) {
+	if entryFile != "" {
+		current, err := a.dagRepository.GetDetails(ctx, entryFile, persis.DAGLoadOptions{AllowBuildErrors: true})
+		if err == nil {
+			sourceFile = current.SourceFile
+		} else {
+			entryFile = ""
+		}
+	}
 	if sourceFile == "" || !fileExists(sourceFile) {
 		return nil, &Error{
 			HTTPStatus: http.StatusBadRequest,
@@ -6097,11 +5483,12 @@ func (a *API) loadCurrentRescheduleDAG(ctx context.Context, sourceFile, nameOver
 	}
 
 	loadOpts := []spec.LoadOption{
-		spec.DeferQueue(),
+		spec.DeferAllParamEvals(),
 		spec.WithBaseConfig(a.config.Paths.BaseConfig),
 		spec.WithBaseConfigFallback(a.baseConfigFallback...),
 		spec.WithWorkspaceBaseConfigDir(a.config.WorkspaceBaseConfigDir()),
 		spec.WithDAGsDir(a.config.Paths.DAGsDir),
+		spec.WithEntryFile(entryFile),
 	}
 	if nameOverride != "" {
 		loadOpts = append(loadOpts, spec.WithName(nameOverride))
@@ -6127,12 +5514,17 @@ func (a *API) dagRunSourceInfo(ctx context.Context, attempt dagrun.Attempt) (spe
 	if err != nil || dag == nil {
 		return false, ""
 	}
-	if dag.SourceFile == "" || !fileExists(dag.SourceFile) {
+	// loadCurrentRescheduleDAG looks for the current file in the same order.
+	sourceFile := dag.SubjectFile()
+	if !fileExists(sourceFile) {
+		sourceFile = dag.SourceFile
+	}
+	if sourceFile == "" || !fileExists(sourceFile) {
 		return false, ""
 	}
 	// Only return sourceFileName if the file is under the DAGs directory,
 	// since the definition page route only resolves files within it.
-	absSource, err := filepath.Abs(dag.SourceFile)
+	absSource, err := filepath.Abs(sourceFile)
 	if err != nil {
 		return true, ""
 	}
@@ -6147,7 +5539,7 @@ func (a *API) dagRunSourceInfo(ctx context.Context, attempt dagrun.Attempt) (spe
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return true, ""
 	}
-	base := filepath.Base(dag.SourceFile)
+	base := filepath.Base(sourceFile)
 	ext := filepath.Ext(base)
 	return true, strings.TrimSuffix(base, ext)
 }

@@ -154,11 +154,11 @@ steps:
 			name: "RejectCamelCaseInlineField",
 			spec: `
 params:
-  - name: project_name
+  - name: namespace_name
     type: string
     minLength: 3
 steps:
-  - run: echo "${project_name}"
+  - run: echo "${namespace_name}"
 `,
 			wantErr: "params",
 		},
@@ -166,7 +166,7 @@ steps:
 			name: "RejectLegacyNestedMapInlineEntry",
 			spec: `
 params:
-  - project_name:
+  - namespace_name:
       type: string
       default: demo
 steps:
@@ -1005,12 +1005,46 @@ steps:
 			wantErr: "did not validate",
 		},
 		{
-			name: "RejectStateCustomScopeMissingNamespace",
+			name: "RejectStateCustomScopeMissingStore",
 			spec: `
 steps:
   - action: state.get
     with:
       scope: custom
+      key: cursor
+`,
+			wantErr: "did not validate",
+		},
+		{
+			name: "StateCustomScopeStore",
+			spec: `
+steps:
+  - action: state.get
+    with:
+      scope: custom
+      store: orders
+      key: cursor
+`,
+		},
+		{
+			name: "StateCustomScopeDeprecatedNamespace",
+			spec: `
+steps:
+  - action: state.get
+    with:
+      scope: custom
+      namespace: orders
+      key: cursor
+`,
+		},
+		{
+			name: "RejectStateStoreAndNamespace",
+			spec: `
+steps:
+  - action: state.get
+    with:
+      store: orders
+      namespace: orders
       key: cursor
 `,
 			wantErr: "did not validate",
@@ -2136,6 +2170,42 @@ steps:
     fail_on:
       output: failed
 `,
+		},
+		{
+			name: "NodesDAGRunExitCode",
+			spec: `
+steps:
+  - action: dag.run
+    with:
+      dag: child
+    nodes: web
+    fail_on:
+      exit_code: 0
+`,
+			valid: true,
+		},
+		{
+			name: "NodesDAGRunOutput",
+			spec: `
+steps:
+  - action: dag.run
+    with:
+      dag: child
+    nodes: web
+    fail_on:
+      output: failed
+`,
+		},
+		{
+			name: "NodesCommandOutput",
+			spec: `
+steps:
+  - run: echo hi
+    nodes: web
+    fail_on:
+      output: failed
+`,
+			valid: true,
 		},
 		{
 			name: "ForeachOutput",
@@ -4002,6 +4072,18 @@ steps: [{run: "true"}]
 tools: [jqlang/jq@latest#` + digest + `]
 steps: [{run: "true"}]
 `, false},
+		{"zero step policy values", `
+defaults: {repeat_policy: {repeat: while, exit_code: [1], interval_sec: 0, max_interval_sec: 0}}
+steps:
+  - {run: "true", retry_policy: {limit: 0, interval_sec: 0}}
+  - {run: "true", repeat_policy: {repeat: while, exit_code: [1], interval_sec: 0, max_interval_sec: 0}}
+`, true},
+		{"negative step policy values", `
+defaults: {repeat_policy: {repeat: while, exit_code: [1], interval_sec: -1, max_interval_sec: -1}}
+steps:
+  - {run: "true", retry_policy: {limit: -1, interval_sec: -1}}
+  - {run: "true", repeat_policy: {repeat: while, exit_code: [1], interval_sec: -1, max_interval_sec: -1}}
+`, true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -4019,7 +4101,7 @@ steps: [{run: "true"}]
 	}
 }
 
-func TestDAGSchemaSSHCredentials(t *testing.T) {
+func TestDAGSchemaCredentials(t *testing.T) {
 	t.Parallel()
 
 	resolved := mustResolveDAGSchema(t)
@@ -4046,6 +4128,27 @@ ssh:
 steps:
   - run: hostname
 `,
+		},
+		{
+			name: "RegistryAuths",
+			spec: `
+registry_auths:
+  ghcr.io: {username: puller, password: {secret: ci/ghcr}}
+  quay.io: {username: puller, password: "${env.QUAY_TOKEN}"}
+  registry.example.com: {auth: {secret: ci/example}}
+steps:
+  - run: hostname
+`,
+		},
+		{
+			name: "RegistryAuthsRejectFile",
+			spec: `
+registry_auths:
+  ghcr.io: {username: puller, password: {file: /token}}
+steps:
+  - run: hostname
+`,
+			wantErr: true,
 		},
 		{
 			name: "SSHRunCredentials",
