@@ -37,8 +37,6 @@ func TestHTTPHandlerModernDiscoveryAndToolsListAreStateless(t *testing.T) {
 	tools := postProtocolRoutingRequest(t, server.URL, version, "", "tools/list", nil)
 	require.Equal(t, http.StatusOK, tools.StatusCode)
 	require.Empty(t, tools.Header.Get("Mcp-Session-Id"))
-	// The current MCP SDK does not echo the session header on every response;
-	// successful tools/list with the original session ID proves continuity.
 	toolsResult := readProtocolRoutingResponse(t, tools)
 	require.Equal(t, "2.0", toolsResult["jsonrpc"])
 	require.Equal(t, "tools/list", toolsResult["id"])
