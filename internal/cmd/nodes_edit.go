@@ -25,7 +25,7 @@ var (
 		name:  "inventory",
 		usage: "Inventory to add the node to, given by name or ID; may be left out when there is one inventory",
 	}
-	nodesHostFlag      = commandLineFlag{name: "host", required: true, usage: "Hostname or IP address of the node"}
+	nodesHostFlag      = commandLineFlag{name: "host", required: true, usage: "Hostname or IP address of the node, or vsock/<CID>"}
 	nodesPortFlag      = commandLineFlag{name: "port", usage: "SSH port (default: the inventory's, or 22)"}
 	nodesUserFlag      = commandLineFlag{name: "user", usage: "SSH user (default: the inventory's)"}
 	nodesKeyFlag       = commandLineFlag{name: "key", usage: "Path of the SSH private key, or of the public key of a key in ssh-agent"}
@@ -196,7 +196,7 @@ type localAdder struct {
 	store   inventory.Store
 	target  inventory.Stored
 	node    inventory.Node
-	// nodes are the project's nodes with node added; staged are those with
+	// nodes are the namespace's nodes with node added; staged are those with
 	// the keys of the last test pinned, which add trusts.
 	nodes  []inventory.ResolvedNode
 	staged []inventory.ResolvedNode

@@ -30,7 +30,8 @@ const { useStepOutputsMock } = vi.hoisted(() => ({
 vi.mock('@/features/visual-editor/api/useStepOutputs', () => ({
   useStepOutputs: useStepOutputsMock,
 }));
-vi.mock('../../data/context', () => ({
+vi.mock('../../data/context', async (importOriginal) => ({
+  ...(await importOriginal<object>()),
   useWorkspaceData: () => ({ fileName: 'demo.yaml' }),
 }));
 const gates = vi.hoisted(() => ({ retry: false, setStatus: false }));
@@ -525,5 +526,19 @@ describe('StepFacts connection', () => {
 
     expect(screen.getByText('Reconnect required')).toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Reconnect' })).toBeNull();
+  });
+});
+
+describe('StepFacts sandbox', () => {
+  it('shows the sandbox of a step that ran in one', () => {
+    renderFacts(
+      node('test', NodeStatus.Success, {
+        sandbox: { name: 'dev', image: 'node:26' },
+      })
+    );
+
+    expect(screen.getByTestId('ww-step-sandbox')).toHaveTextContent(
+      'dev · node:26'
+    );
   });
 });

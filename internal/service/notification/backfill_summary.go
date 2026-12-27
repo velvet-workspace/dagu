@@ -91,7 +91,7 @@ func backfillSummaryText(summary BackfillSummary, links runLinks) (string, strin
 	if summary.Succeeded {
 		outcome = "succeeded"
 	}
-	title := links.withProject(fmt.Sprintf("Backfill %s of %s %s", summary.ID, summary.DAGName, outcome))
+	title := links.withNamespace(fmt.Sprintf("Backfill %s of %s %s", summary.ID, summary.DAGName, outcome))
 	counts := []string{countOf(summary.Slots, "slot")}
 	for _, part := range []struct {
 		n    int
@@ -248,7 +248,7 @@ func (s *Service) sendSummaryWebhook(ctx context.Context, target notificationmod
 	if target.Webhook == nil || target.Webhook.URL == "" {
 		return errors.New("webhook url is not configured")
 	}
-	if err := validateOutboundURL(ctx, target.Webhook.URL, target.Webhook.AllowInsecureHTTP, target.Webhook.AllowPrivateNetwork); err != nil {
+	if err := validateWebhookDestination(ctx, target.Webhook); err != nil {
 		return err
 	}
 	body, err := json.Marshal(map[string]any{

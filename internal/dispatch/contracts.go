@@ -76,8 +76,10 @@ type DispatchTask struct {
 	ScheduleWindow ir.ScheduleWindow
 	// Dates are the run's dates, or nil when the run resolves them as it
 	// starts.
-	Dates         []ir.DateValue
-	SourceFile    string
+	Dates      []ir.DateValue
+	SourceFile string
+	// IdentityFile is DAG.IdentityFile of the DAG of SourceFile.
+	IdentityFile  string `json:",omitempty"`
 	SourceWorkDir string
 	// Skills are the skills that the steps of Definition list, as the run
 	// received them when it was admitted. The worker and the coordinator
@@ -93,6 +95,8 @@ type DispatchTask struct {
 	// NodeStep names the command step with nodes of Definition that the run
 	// runs alone, or is empty.
 	NodeStep string
+	// CallPath is how a child run comes about, as its dispatcher says.
+	CallPath ir.CallPath `json:",omitzero"`
 
 	// HoldUntil is set when the task was accepted with no healthy worker
 	// matching it. Until then the task waits for one to register; after it
@@ -108,11 +112,18 @@ type DispatchTask struct {
 	// ConnectionConsumers are the connection consumers the run's DAG uses,
 	// so only a worker that runs each of them may claim the task.
 	ConnectionConsumers []string `json:",omitempty"`
+	// Starter is DAGRunLease.Starter of the lease that a claim of the task
+	// gets.
+	Starter *RunStarter `json:",omitempty"`
 
 	ExternalStepRetry   bool
 	IncludeDownstream   bool
 	BypassPreconditions bool
 	RetryPath           string
+	// LiveRetry and LiveRetryActor are Live and Actor of the dagrun.RetryPath that
+	// leads to the step to retry.
+	LiveRetry      bool   `json:",omitempty"`
+	LiveRetryActor string `json:",omitempty"`
 
 	WorkspaceBundleDigest      string
 	WorkspaceBundleSize        int64
@@ -123,18 +134,22 @@ type DispatchTask struct {
 	Owner      CoordinatorEndpoint
 	ClaimToken string
 
-	// Project is the project whose run the task starts or retries.
-	Project ProjectScope `json:",omitzero"`
+	// Namespace is the namespace whose run the task starts or retries. Its
+	// key keeps its old name, which stored tasks and older releases use.
+	Namespace NamespaceScope `json:"Project,omitzero"`
+	// NamespaceName is the name of Namespace, which the coordinator sets
+	// for the worker's sandboxes of the run.
+	NamespaceName string `json:",omitempty"`
 }
 
-// ProjectScope addresses the runs of one project: those of its own DAGs, or
+// NamespaceScope addresses the runs of one namespace: those of its own DAGs, or
 // those of the library DAGs that run in it. The zero value addresses the
-// runs of the default project's own DAGs.
-type ProjectScope struct {
-	// ID is the project's ID. It is empty for the default project.
+// runs of the default namespace's own DAGs.
+type NamespaceScope struct {
+	// ID is the namespace's ID. It is empty for the default namespace.
 	ID string `json:"id,omitempty"`
 	// Library addresses the runs of the library DAGs that run in the
-	// project.
+	// namespace.
 	Library bool `json:"library,omitempty"`
 }
 

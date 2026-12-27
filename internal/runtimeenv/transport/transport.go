@@ -8,6 +8,8 @@ import (
 	"context"
 
 	"github.com/dagucloud/dagu/v2/internal/cmn/buildenv"
+	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
+	"github.com/dagucloud/dagu/v2/internal/cmn/runenv"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/runtimeenv"
 	"github.com/dagucloud/dagu/v2/internal/spec"
@@ -25,20 +27,21 @@ func Resolve(ctx context.Context, dag *ir.DAG, params any, opts Options) (runtim
 		return runtimeenv.Result{}, nil
 	}
 	if canReuseCurrentEnv(dag, params) {
-		return runtimeenv.Result{Env: append([]string{}, dag.Env...)}, nil
+		return runtimeenv.Result{Env: append([]string{}, dag.Env...), Complete: true}, nil
 	}
 
 	reloadOpts := spec.ResolveRuntimeParamsOptions{
 		BaseConfig:             opts.BaseConfig,
 		WorkspaceBaseConfigDir: opts.WorkspaceBaseConfigDir,
 	}
-	runtimeParams, err := resolveRuntimeParams(ctx, dag, params, reloadOpts)
-	if err != nil {
-		return runtimeenv.Result{}, err
-	}
-
 	cloned := dag.Clone()
-	cloned.Params = runtimeParams
+	if hasDAGSource(dag) {
+		fresh, err := spec.ReloadRuntimeSnapshot(ctx, dag, params, reloadOpts, envReloadOptions()...)
+		if err != nil {
+			return runtimeenv.Result{}, err
+		}
+		cloned.Params, cloned.DeferredParams = fresh.Params, fresh.DeferredParams
+	}
 	cloned.RuntimeResolved = false
 	if shouldRecomputeEnv(dag, params) {
 		// Recompute DAG/base-config env entries when params or raw source-backed
@@ -53,8 +56,7 @@ func Resolve(ctx context.Context, dag *ir.DAG, params any, opts Options) (runtim
 	}
 
 	loadedEnv := resolved.Env
-	// The reloads read Env and Params only, so they read no skill folder.
-	additional := []spec.LoadOption{spec.SkipSkillRead()}
+	additional := envReloadOptions()
 	if env := buildenv.ToMap(loadedEnv); len(env) > 0 {
 		additional = append(additional, spec.WithBuildEnvSnapshot(buildenv.Snapshot{
 			Env:             env,
@@ -87,20 +89,10 @@ func hasDAGSource(dag *ir.DAG) bool {
 	return len(dag.YamlData) > 0 || dag.Location != "" || dag.SourceFile != ""
 }
 
-func resolveRuntimeParams(
-	ctx context.Context,
-	dag *ir.DAG,
-	params any,
-	opts spec.ResolveRuntimeParamsOptions,
-) ([]string, error) {
-	if !hasDAGSource(dag) {
-		return append([]string(nil), dag.Params...), nil
-	}
-	fresh, err := spec.ReloadRuntimeSnapshot(ctx, dag, params, opts, spec.SkipSkillRead())
-	if err != nil {
-		return nil, err
-	}
-	return append([]string(nil), fresh.Params...), nil
+// envReloadOptions returns the options of a reload that gives only Env and
+// Params: it reads no skill folder, and leaves a param's eval to the run.
+func envReloadOptions() []spec.LoadOption {
+	return []spec.LoadOption{spec.SkipSkillRead(), spec.DeferAllParamEvals()}
 }
 
 func hasRuntimeParams(params any) bool {
@@ -114,4 +106,30 @@ func hasRuntimeParams(params any) bool {
 	default:
 		return true
 	}
+}
+
+// PrepareRetry returns a copy of dag whose environment is resolved for a
+// retry process that continues status, as a resumed or retried DAG-run
+// starts. Warnings of the resolution are logged.
+func PrepareRetry(ctx context.Context, dag *ir.DAG, status *ir.DAGRunStatus, opts Options) (*ir.DAG, error) {
+	if dag == nil || status == nil {
+		return dag, nil
+	}
+	result, err := Resolve(ctx, dag, status.ParamsList, opts)
+	if err != nil {
+		return nil, err
+	}
+	for _, warning := range result.Warnings {
+		logger.Warn(ctx, warning)
+	}
+	prepared := dag.Clone()
+	prepared.Env = result.Env
+	if status.ParallelItem != "" {
+		prepared.Env = append(prepared.Env,
+			ir.ParallelItemVariable+"="+status.ParallelItem,
+			runenv.EnvKeyParallelItem+"="+status.ParallelItem,
+		)
+	}
+	prepared.RuntimeResolved = result.Complete
+	return prepared, nil
 }

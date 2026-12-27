@@ -63,14 +63,18 @@ func serveRemoteNodeRequestTo(t *testing.T, remote http.Handler, server config.S
 // configuration.
 func serveRemoteNodeRequestWith(t *testing.T, remote http.Handler, cfg *config.Config, user *auth.User, method, path, body string, header http.Header) int {
 	t.Helper()
-	server := &cfg.Server
+	return serveRemoteNodeAPIRequest(t, remote, &API{config: cfg, authService: remoteSyncAuthService{user: user}}, method, path, body, header)
+}
+
+// serveRemoteNodeAPIRequest is serveRemoteNodeRequestWith through the routes
+// of a, whose authentication service gives the caller.
+func serveRemoteNodeAPIRequest(t *testing.T, remote http.Handler, a *API, method, path, body string, header http.Header) int {
+	t.Helper()
+	server := &a.config.Server
 
 	server.APIBasePath = "/api/v1"
 	server.Auth = config.Auth{Mode: config.AuthModeBuiltin}
-	router := remoteNodeRouter(t, &API{
-		config:      cfg,
-		authService: remoteSyncAuthService{user: user},
-	}, remote)
+	router := remoteNodeRouter(t, a, remote)
 
 	request := httptest.NewRequest(method, path+"?remoteNode=edge", strings.NewReader(body))
 	maps.Copy(request.Header, header)
@@ -123,7 +127,6 @@ func TestRemoteDAGEnvRedaction(t *testing.T) {
 	}{
 		{name: "details", method: http.MethodGet, path: "/api/v1/dags/demo", role: auth.RoleViewer, remote: body, status: http.StatusOK, want: masked},
 		{name: "spec", method: http.MethodGet, path: "/api/v1/dags/demo/spec", role: auth.RoleOperator, remote: body, status: http.StatusOK, want: masked},
-		{name: "validation", method: http.MethodPost, path: "/api/v1/dags/validate", role: auth.RoleViewer, remote: body, status: http.StatusOK, want: masked},
 		{name: "developer", method: http.MethodGet, path: "/api/v1/dags/demo", role: auth.RoleDeveloper, remote: body, status: http.StatusOK, want: body},
 		{name: "invalid env", method: http.MethodGet, path: "/api/v1/dags/demo", role: auth.RoleViewer, remote: `{"dag":{"env":"TOKEN=secret"}}`, status: http.StatusBadGateway},
 	} {
@@ -179,6 +182,7 @@ func TestRemoteNodeAuthorization(t *testing.T) {
 	}{
 		{name: "viewer lists DAGs", method: http.MethodGet, path: "/api/v1/dags", user: viewer, wantCall: true},
 		{name: "viewer reads DAG list activity", method: http.MethodGet, path: "/api/v1/dag-list-activity", user: viewer, wantCall: true},
+		{name: "viewer reads DAG list missed slots", method: http.MethodGet, path: "/api/v1/dag-list-missed-slots", user: viewer, wantCall: true},
 		{name: "viewer reads DAG run changes", method: http.MethodGet, path: "/api/v1/dag-run-changes", user: viewer, wantCall: true},
 		{name: "viewer reads a step log", method: http.MethodGet, path: "/api/v1/dag-runs/deploy/run-1/steps/build/log", user: viewer, wantCall: true},
 		{name: "viewer reads missed slots", method: http.MethodGet, path: "/api/v1/dags/deploy/missed-slots", user: viewer, wantCall: true},
@@ -196,6 +200,9 @@ func TestRemoteNodeAuthorization(t *testing.T) {
 		{name: "run permission applies to admins", method: http.MethodPost, path: "/api/v1/dags/deploy/start", user: admin, permissions: writeOnly},
 		{name: "operator cannot edit a spec", method: http.MethodPut, path: "/api/v1/dags/deploy/spec", user: operator, permissions: writeAndRun},
 		{name: "developer edits a spec", method: http.MethodPut, path: "/api/v1/dags/deploy/spec", user: developer, permissions: writeAndRun, wantCall: true},
+		{name: "operator cannot validate a spec", method: http.MethodPost, path: "/api/v1/dags/validate", user: operator, permissions: writeAndRun},
+		{name: "developer validates a spec", method: http.MethodPost, path: "/api/v1/dags/validate", user: developer, permissions: writeOnly, wantCall: true},
+		{name: "validation needs write permission", method: http.MethodPost, path: "/api/v1/dags/validate", user: admin},
 		{name: "inline spec needs run permission", method: http.MethodPost, path: "/api/v1/dag-runs", user: developer, permissions: writeOnly},
 		{name: "operator previews a run", method: http.MethodPost, path: "/api/v1/dags/deploy/start-preview", user: operator, permissions: writeAndRun, wantCall: true},
 		{name: "viewer cannot preview a run", method: http.MethodPost, path: "/api/v1/dags/deploy/start-preview", user: viewer, permissions: writeAndRun},
@@ -238,7 +245,7 @@ func TestRemoteNodeAuthorization(t *testing.T) {
 		{name: "unknown endpoints need an admin", method: http.MethodGet, path: "/api/v1/not-an-endpoint", user: developer},
 		{name: "scoped user cannot read", method: http.MethodGet, path: "/api/v1/dags", user: scoped},
 		{name: "webhooks are never forwarded", method: http.MethodPost, path: "/api/v1/webhooks/deploy", user: admin},
-		{name: "project webhooks are never forwarded", method: http.MethodPost, path: "/api/v1/webhooks/ops/deploy", user: admin},
+		{name: "namespace webhooks are never forwarded", method: http.MethodPost, path: "/api/v1/webhooks/ops/deploy", user: admin},
 		{name: "password changes are never forwarded", method: http.MethodPost, path: "/api/v1/auth/change-password", user: admin},
 	}
 
@@ -248,6 +255,50 @@ func TestRemoteNodeAuthorization(t *testing.T) {
 			status, called := serveRemoteNodeRequest(t, config.Server{Permissions: test.permissions}, test.user, test.method, test.path)
 
 			assert.Equal(t, test.wantCall, called)
+			if !test.wantCall {
+				assert.Equal(t, http.StatusForbidden, status)
+			}
+		})
+	}
+}
+
+// A remote node serves its own sandboxes, with the rights that the local
+// endpoints need: a reader lists them and checks the host, a stop needs the
+// right to run DAGs, and a deletion an admin.
+func TestRemoteNodeSandboxAuthorization(t *testing.T) {
+	t.Parallel()
+	all := auth.AllWorkspaceAccess()
+	viewer := &auth.User{Role: auth.RoleViewer, WorkspaceAccess: all}
+	operator := &auth.User{Role: auth.RoleOperator, WorkspaceAccess: all}
+	admin := &auth.User{Role: auth.RoleAdmin, WorkspaceAccess: all}
+	run := map[config.Permission]bool{config.PermissionRunDAGs: true}
+
+	for _, test := range []struct {
+		name        string
+		method      string
+		path        string
+		user        *auth.User
+		permissions map[config.Permission]bool
+		wantCall    bool
+	}{
+		{name: "viewer lists sandboxes", method: http.MethodGet, path: "/api/v1/sandboxes", user: viewer, wantCall: true},
+		{name: "viewer checks the host", method: http.MethodGet, path: "/api/v1/sandboxes/check", user: viewer, wantCall: true},
+		{name: "viewer cannot stop a sandbox", method: http.MethodPost, path: "/api/v1/sandboxes/default/dev/stop", user: viewer, permissions: run},
+		{name: "operator stops a sandbox", method: http.MethodPost, path: "/api/v1/sandboxes/default/dev/stop", user: operator, permissions: run, wantCall: true},
+		{name: "a stop needs run permission", method: http.MethodPost, path: "/api/v1/sandboxes/default/dev/stop", user: admin},
+		{name: "operator cannot delete a sandbox", method: http.MethodDelete, path: "/api/v1/sandboxes/default/dev", user: operator, permissions: run},
+		{name: "admin deletes a sandbox", method: http.MethodDelete, path: "/api/v1/sandboxes/default/dev", user: admin, wantCall: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			var called atomic.Bool
+			cfg := &config.Config{Server: config.Server{Permissions: test.permissions}}
+			// The remote node serves the request, so the local host is
+			// never asked.
+			a := &API{config: cfg, authService: remoteSyncAuthService{user: test.user}, sandboxes: struct{ ServerSandboxHost }{}}
+			status := serveRemoteNodeAPIRequest(t, recordingRemoteNode(&called), a, test.method, test.path, "", nil)
+
+			assert.Equal(t, test.wantCall, called.Load())
 			if !test.wantCall {
 				assert.Equal(t, http.StatusForbidden, status)
 			}
@@ -344,9 +395,9 @@ func connectionAPIPath(path string) bool {
 	return false
 }
 
-// A remote node answers a project list with its stored credential, often an
+// A remote node answers a namespace list with its stored credential, often an
 // admin's, which shows host paths, so forwarding one needs a local admin.
-func TestRemoteNodeProjectListNeedsAdmin(t *testing.T) {
+func TestRemoteNodeNamespaceListNeedsAdmin(t *testing.T) {
 	all := auth.AllWorkspaceAccess()
 	for _, tc := range []struct {
 		user     *auth.User
@@ -359,10 +410,10 @@ func TestRemoteNodeProjectListNeedsAdmin(t *testing.T) {
 		remote := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			called.Store(true)
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"projects":[]}`))
+			_, _ = w.Write([]byte(`{"namespaces":[]}`))
 		})
-		status := serveRemoteNodeRequestWith(t, remote, &config.Config{ProjectsEnabled: true}, tc.user,
-			http.MethodGet, "/api/v1/projects", "", nil)
+		status := serveRemoteNodeRequestWith(t, remote, &config.Config{NamespacesEnabled: true}, tc.user,
+			http.MethodGet, "/api/v1/namespaces", "", nil)
 		assert.Equal(t, tc.wantCall, called.Load(), tc.user.Role)
 		if !tc.wantCall {
 			assert.Equal(t, http.StatusForbidden, status)
@@ -370,9 +421,9 @@ func TestRemoteNodeProjectListNeedsAdmin(t *testing.T) {
 	}
 }
 
-// A project delete forwards to a remote node only for an administrator
+// A namespace delete forwards to a remote node only for an administrator
 // on a server that allows DAG writes, as the local delete needs both.
-func TestRemoteNodeProjectDeleteNeedsDAGWrites(t *testing.T) {
+func TestRemoteNodeNamespaceDeleteNeedsDAGWrites(t *testing.T) {
 	admin := &auth.User{Role: auth.RoleAdmin, WorkspaceAccess: auth.AllWorkspaceAccess()}
 	for _, writes := range []bool{false, true} {
 		var called atomic.Bool
@@ -380,9 +431,9 @@ func TestRemoteNodeProjectDeleteNeedsDAGWrites(t *testing.T) {
 			called.Store(true)
 			w.WriteHeader(http.StatusNoContent)
 		})
-		cfg := &config.Config{ProjectsEnabled: true}
+		cfg := &config.Config{NamespacesEnabled: true}
 		cfg.Server.Permissions = map[config.Permission]bool{config.PermissionWriteDAGs: writes}
-		status := serveRemoteNodeRequestWith(t, remote, cfg, admin, http.MethodDelete, "/api/v1/projects/ops", "", nil)
+		status := serveRemoteNodeRequestWith(t, remote, cfg, admin, http.MethodDelete, "/api/v1/namespaces/ops", "", nil)
 		assert.Equal(t, writes, called.Load(), "DAG writes %t", writes)
 		if !writes {
 			assert.Equal(t, http.StatusForbidden, status)
@@ -778,6 +829,69 @@ func TestRemoteNodeProxyCopyProfileOnLegacyServer(t *testing.T) {
 	assert.Equal(t, copyPath, <-paths)
 }
 
+// A remote node of a release with projects reads and writes namespace grants
+// as projectGrants, each naming its namespace as project.
+func TestRemoteNodeLegacyGrants(t *testing.T) {
+	t.Parallel()
+	const (
+		grants       = `[{"namespace":"team","role":"developer"}]`
+		legacyGrants = `[{"project":"team","role":"developer"}]`
+	)
+	for _, test := range []struct {
+		name, method, path string
+		body, wantBody     string
+		remote, want       string
+	}{
+		{
+			name: "user update", method: http.MethodPatch, path: "/api/v1/users/u1",
+			body:     `{"namespaceGrants":` + grants + `}`,
+			wantBody: `{"namespaceGrants":` + grants + `,"projectGrants":` + legacyGrants + `}`,
+			remote:   `{"user":{"id":"u1","role":"viewer","projectGrants":` + legacyGrants + `}}`,
+			want:     `{"user":{"id":"u1","role":"viewer","namespaceGrants":` + grants + `}}`,
+		},
+		{
+			// A null list leaves the saved grants as they are.
+			name: "null grants", method: http.MethodPatch, path: "/api/v1/users/u1",
+			body:     `{"namespaceGrants":null}`,
+			wantBody: `{"namespaceGrants":null}`,
+			remote:   `{"user":{"id":"u1","role":"viewer"}}`,
+			want:     `{"user":{"id":"u1","role":"viewer"}}`,
+		},
+		{
+			name: "key list", method: http.MethodGet, path: "/api/v1/api-keys",
+			remote: `{"apiKeys":[{"id":"k1","projectGrants":` + legacyGrants + `,"effectiveAccess":{"projectGrants":` + legacyGrants + `}}]}`,
+			want:   `{"apiKeys":[{"id":"k1","namespaceGrants":` + grants + `,"effectiveAccess":{"namespaceGrants":` + grants + `}}]}`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+			requests := make(chan string, 1)
+			remote := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, _ := io.ReadAll(r.Body)
+				requests <- string(body)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, test.remote)
+			})
+			router := remoteNodeRouter(t, &API{
+				config:      &config.Config{Server: config.Server{APIBasePath: "/api/v1", Auth: config.Auth{Mode: config.AuthModeBuiltin}}},
+				authService: remoteSyncAuthService{user: &auth.User{Role: auth.RoleAdmin, WorkspaceAccess: auth.AllWorkspaceAccess()}},
+			}, remote)
+			request := httptest.NewRequest(test.method, test.path+"?remoteNode=edge", strings.NewReader(test.body))
+			request.Header.Set("Authorization", "Bearer caller-token")
+			request.Header.Set("Content-Type", "application/json")
+			recorder := httptest.NewRecorder()
+
+			router.ServeHTTP(recorder, request)
+
+			require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+			assert.JSONEq(t, test.want, recorder.Body.String())
+			if body := <-requests; test.wantBody != "" {
+				assert.JSONEq(t, test.wantBody, body)
+			}
+		})
+	}
+}
+
 func TestRemoteNodeProxyPreservesStructuredError(t *testing.T) {
 	t.Parallel()
 	const responseBody = `{
@@ -854,7 +968,7 @@ func TestLegacyWikiProxyPath(t *testing.T) {
 	}
 	for requestPath, expected := range tests {
 		t.Run(requestPath, func(t *testing.T) {
-			actual, ok := legacyWikiProxyPath(requestPath, "/api/v1")
+			actual, ok := legacyProxyPath(requestPath, "/api/v1")
 			require.True(t, ok)
 			assert.Equal(t, expected, actual)
 		})
@@ -918,15 +1032,17 @@ func TestRemoteLogDownloadStreams(t *testing.T) {
 	}
 }
 
-// A skill ZIP streams through a remote node with its headers, also past the
-// write deadline of the server, so the proxy never holds the whole ZIP.
-func TestRemoteSkillDownloadStreams(t *testing.T) {
+// Skill ZIPs and artifacts stream through a remote node with their headers, also
+// past the write deadline of the server, so the proxy never holds a whole file.
+func TestRemoteFileDownloadStreams(t *testing.T) {
 	t.Parallel()
 	for _, test := range []struct{ method, path string }{
 		{method: http.MethodGet, path: "/skills/demo/download"},
 		{method: http.MethodPost, path: "/skills-download"},
+		{method: http.MethodGet, path: "/dag-runs/example/run/artifacts/download"},
+		{method: http.MethodGet, path: "/dag-runs/example/run/sub-dag-runs/child/artifacts/download"},
 	} {
-		t.Run(test.method, func(t *testing.T) {
+		t.Run(test.method+test.path, func(t *testing.T) {
 			first := bytes.Repeat([]byte("zip bytes"), 4096)
 			release := make(chan struct{})
 			remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1147,17 +1263,19 @@ func TestIsLogDownload(t *testing.T) {
 	}
 }
 
-// A proxied project delete gets a timeout that covers its wait for every
-// process to release the project.
-func TestIsProjectDelete(t *testing.T) {
-	assert.True(t, isProjectDelete(httptest.NewRequest(http.MethodDelete, "/api/v1/projects/ops", nil), "/api/v1"))
+// A proxied namespace delete gets a timeout that covers its wait for every
+// process to release the namespace.
+func TestIsNamespaceDelete(t *testing.T) {
+	assert.True(t, isNamespaceDelete(httptest.NewRequest(http.MethodDelete, "/api/v1/namespaces/ops", nil), "/api/v1"))
+	// The path that a remote node of a release with projects serves.
+	assert.True(t, isNamespaceDelete(httptest.NewRequest(http.MethodDelete, "/api/v1/projects/ops", nil), "/api/v1"))
 	for _, request := range []*http.Request{
-		httptest.NewRequest(http.MethodPatch, "/api/v1/projects/ops", nil),
-		httptest.NewRequest(http.MethodDelete, "/api/v1/projects/", nil),
-		httptest.NewRequest(http.MethodDelete, "/api/v1/projects/ops/other", nil),
+		httptest.NewRequest(http.MethodPatch, "/api/v1/namespaces/ops", nil),
+		httptest.NewRequest(http.MethodDelete, "/api/v1/namespaces/", nil),
+		httptest.NewRequest(http.MethodDelete, "/api/v1/namespaces/ops/other", nil),
 		httptest.NewRequest(http.MethodDelete, "/api/v1/workspaces/ops", nil),
 	} {
-		assert.False(t, isProjectDelete(request, "/api/v1"), request.Method+" "+request.URL.Path)
+		assert.False(t, isNamespaceDelete(request, "/api/v1"), request.Method+" "+request.URL.Path)
 	}
 }
 

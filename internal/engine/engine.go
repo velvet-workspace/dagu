@@ -49,10 +49,10 @@ func New(ctx context.Context, opts Options) (*Engine, error) {
 		return nil, err
 	}
 	applyOptions(cfg, opts)
-	if cfg.ProjectsEnabled {
+	if cfg.NamespacesEnabled {
 		// The engine keeps runs where v2 does and migrates nothing, while
-		// a server with projects on reads them from each project's state.
-		return nil, errors.New("the embedded engine does not support projects: turn experimental_projects off")
+		// a server with namespaces on reads them from each namespace's state.
+		return nil, errors.New("the embedded engine does not support namespaces: turn experimental_namespaces, or experimental_projects where the config still uses it, off")
 	}
 
 	log := logger.NewLogger(logger.WithQuiet())
@@ -198,6 +198,7 @@ func (e *Engine) coordinatorClient(opts DistributedOptions) (coordinator.Client,
 	cfg.KeyFile = opts.TLS.KeyFile
 	cfg.SkipTLSVerify = opts.TLS.SkipTLSVerify
 	cfg.Insecure = opts.TLS.Insecure
+	cfg.Token = e.cfg.Core.Peer.Token
 	noTLSMaterial := cfg.CAFile == "" && cfg.CertFile == "" && cfg.KeyFile == ""
 	if !cfg.Insecure && !cfg.SkipTLSVerify && noTLSMaterial {
 		return nil, fmt.Errorf("coordinator TLS is not configured; provide TLS files or set TLS.Insecure=true for plaintext coordinator connections")
@@ -222,6 +223,7 @@ func (e *Engine) subWorkflowRunnerFactory(stores RuntimeStores) func(context.Con
 		SecretStore:        stores.SecretStore,
 		SecretResolver:     stores.subDAGSecretResolver(),
 		ConnectionChecker:  stores.subDAGConnectionChecker(),
+		NewIdentitySource:  stores.NewIdentitySource,
 		ProfileStore:       stores.ProfileStore,
 		ProfileResolver:    stores.subDAGProfileResolver(),
 		ServiceRegistry:    e.serviceRegistry,

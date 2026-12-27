@@ -9,6 +9,7 @@ import (
 	"math"
 	"net/http"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -52,6 +53,13 @@ func init() {
 			BridgeMissed:  bridgeUnreached,
 			GatewayMissed: gatewayUnreached,
 			ToolCalls:     streamCalls,
+			SystemDir:     droidSystemDir,
+		},
+		Sandbox: &Sandbox{
+			// droid exec reads but changes nothing without an option, and
+			// takes the option only without --auto.
+			Unattended: map[string]any{"skip-permissions-unsafe": true},
+			Permission: Refusal{"skippermissionsunsafe", "auto"},
 		},
 	})
 }
@@ -211,6 +219,10 @@ const (
 // starts with DAGU_ would not reach the process of an agent step.
 var droidServerAuthEnv = map[string]string{BridgeServer: "TOOL_BRIDGE_AUTH", GatewayServer: "MCP_GATEWAY_AUTH"}
 
+// droidSystemDir is the folder of the settings of the system that droid
+// reads on Linux.
+const droidSystemDir = "/etc/factory"
+
 // droidHostConfigs returns the settings file of the system that droid reads
 // on this OS, the settings of an organization for each user of the host.
 // droid ranks them above the settings of the attempt, and no switch of the
@@ -220,7 +232,7 @@ func droidHostConfigs() []string {
 	case "darwin":
 		return []string{"/Library/Application Support/Factory/settings.json"}
 	case "linux":
-		return []string{"/etc/factory/settings.json"}
+		return []string{droidSystemDir + "/settings.json"}
 	case "windows":
 		return []string{`C:\Program Files\Factory\settings.json`}
 	}
@@ -247,7 +259,7 @@ func checkDroidHost() error {
 // without asking anyone. It gets the system text as a file, and only the
 // tools of droidToolList.
 func droidCommand(in Input) (Command, error) {
-	args := []string{"exec", "--output-format", "stream-json", "--disable-builtin-skills", "--auto", "high"}
+	args := slices.Concat([]string{"exec"}, in.Args, []string{"--output-format", "stream-json", "--disable-builtin-skills", "--auto", "high"})
 	args = append(args, droidHarness.Flags(in.Attempt.Options)...)
 	args = append(args, "--only-tools", strings.Join(droidToolList(in), ","))
 	system, err := systemFile(in)

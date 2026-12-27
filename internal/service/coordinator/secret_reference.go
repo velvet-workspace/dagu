@@ -41,8 +41,8 @@ type WorkerAttempt struct {
 	// StepName is the step that fetches a registry secret of its list when it
 	// starts (Spec 103). It is empty at the start of the run.
 	StepName string
-	// Project is the project whose run the attempt runs.
-	Project dispatch.ProjectScope
+	// Namespace is the namespace whose run the attempt runs.
+	Namespace dispatch.NamespaceScope
 }
 
 const secretReferenceAccessDenied = "secret reference access denied"
@@ -175,12 +175,12 @@ func secretReferenceRequest(ref secretref.Ref, workspace string, checkOnly bool,
 		AttemptId:  run.AttemptID,
 		DagName:    run.DAGName,
 		StepName:   run.StepName,
-		Project:    convert.ProjectScopeToProto(run.Project),
+		Namespace:  convert.NamespaceScopeToProto(run.Namespace),
 	}
 }
 
 func (h *Handler) ResolveSecretReference(ctx context.Context, req *coordinatorv1.ResolveSecretReferenceRequest) (*coordinatorv1.ResolveSecretReferenceResponse, error) {
-	ctx, err := h.inProjectOf(ctx, req.GetProject())
+	ctx, err := h.inNamespaceOf(ctx, req.GetNamespace())
 	if err != nil {
 		return nil, err
 	}
@@ -226,10 +226,10 @@ func (h *Handler) ResolveSecretReference(ctx context.Context, req *coordinatorv1
 }
 
 // secretReferenceResolver returns the resolver for a request that names
-// workspace. While projects are on, the workspace adds no layer.
+// workspace. While namespaces are on, the workspace adds no layer.
 func (h *Handler) secretReferenceResolver(ctx context.Context, workspace string) *secretpkg.ReferenceResolver {
-	if h.projectsEnabled {
-		return secretpkg.NewProjectReferenceResolver(h.stores(ctx).SecretStore)
+	if h.namespacesEnabled {
+		return secretpkg.NewNamespaceReferenceResolver(h.stores(ctx).SecretStore)
 	}
 	return secretpkg.NewReferenceResolver(h.stores(ctx).SecretStore, workspace)
 }
@@ -315,7 +315,7 @@ func (h *Handler) authorizedAttempt(ctx context.Context, lease *dispatch.DAGRunL
 	if lease == nil {
 		return nil, status.Error(codes.PermissionDenied, deniedMessage)
 	}
-	if err := h.checkLeaseProject(ctx, lease); err != nil {
+	if err := h.checkLeaseNamespace(ctx, lease); err != nil {
 		return nil, err
 	}
 
@@ -340,6 +340,9 @@ func (h *Handler) authorizedAttempt(ctx context.Context, lease *dispatch.DAGRunL
 	return attempt, nil
 }
 
+// authorizedDAG returns the DAG of attempt, or the one called dagName that a
+// declared edge reaches from it. Its SourceFile and its IdentityWorkspace are
+// those of the file that holds it.
 func (h *Handler) authorizedDAG(ctx context.Context, attempt dagrun.Attempt, dagName, deniedMessage string) (*ir.DAG, error) {
 	dag, err := attempt.ReadDAG(ctx)
 	if err != nil {
@@ -352,8 +355,17 @@ func (h *Handler) authorizedDAG(ctx context.Context, attempt dagrun.Attempt, dag
 		return dag, nil
 	}
 	// Follow only declared DAG edges so repository contents do not grant access.
-	child := h.reachableDAG(ctx, dag, dagName, map[string]struct{}{dag.Name: {}})
+	var byCall *ir.DAG
+	child := h.reachableDAG(ctx, dag, dagName, map[string]struct{}{dag.Name: {}}, &byCall)
+	if child == nil {
+		child = byCall
+	}
 	if child != nil {
+		if localDAGByName(dag, dagName) == child {
+			// The snapshot alone records the file that holds them both.
+			child = child.Clone()
+			child.SourceFile, child.IdentityWorkspace = dag.SourceFile, dag.IdentityWorkspace
+		}
 		return child, nil
 	}
 	return nil, status.Error(codes.PermissionDenied, deniedMessage)
@@ -374,7 +386,11 @@ func localDAGByName(dag *ir.DAG, name string) *ir.DAG {
 	return nil
 }
 
-func (h *Handler) reachableDAG(ctx context.Context, dag *ir.DAG, name string, visited map[string]struct{}) *ir.DAG {
+// reachableDAG returns the DAG called name among dag and the DAGs that declared
+// edges reach from it, or nil. byCall gets the first child file that a step
+// calls by the text name, which is the name of its run on a worker without the
+// file. It counts only when no DAG has the name.
+func (h *Handler) reachableDAG(ctx context.Context, dag *ir.DAG, name string, visited map[string]struct{}, byCall **ir.DAG) *ir.DAG {
 	if dag == nil {
 		return nil
 	}
@@ -398,7 +414,10 @@ func (h *Handler) reachableDAG(ctx context.Context, dag *ir.DAG, name string, vi
 		if err != nil {
 			continue
 		}
-		if found := h.reachableDAG(ctx, child, name, visited); found != nil {
+		if childName == name && *byCall == nil {
+			*byCall = child
+		}
+		if found := h.reachableDAG(ctx, child, name, visited, byCall); found != nil {
 			return found
 		}
 	}
@@ -436,12 +455,20 @@ func eachLocalDAG(dag *ir.DAG, fn func(*ir.DAG)) {
 // one, foreach bodies and handlers included, but not with those of its local
 // DAGs.
 func eachOwnSubDAG(dag *ir.DAG, fn func(*ir.SubDAG)) {
+	eachOwnStep(dag, func(step *ir.Step) {
+		if step.SubDAG != nil {
+			fn(step.SubDAG)
+		}
+	})
+}
+
+// eachOwnStep calls fn with each step of dag, foreach bodies and handlers
+// included, but not with those of its local DAGs.
+func eachOwnStep(dag *ir.DAG, fn func(*ir.Step)) {
 	var visit func(steps []ir.Step)
 	visit = func(steps []ir.Step) {
 		for _, step := range steps {
-			if step.SubDAG != nil {
-				fn(step.SubDAG)
-			}
+			fn(&step)
 			if step.Foreach != nil {
 				visit(step.Foreach.Steps)
 			}
@@ -474,7 +501,7 @@ func secretReferenceDeclared(dag *ir.DAG, ref secretref.Ref) bool {
 			return true
 		}
 	}
-	// SSH credential refs are matched by ref alone; their names only label
+	// Credential refs are matched by ref alone; their names only label
 	// the field that uses them.
 	for _, declared := range dag.CredentialRefs {
 		if declared.Ref == ref.Ref {

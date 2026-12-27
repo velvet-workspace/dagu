@@ -59,6 +59,13 @@ func init() {
 			GatewayMissed: gatewayUnreached,
 			ToolCalls:     deepseekToolCalls,
 		},
+		Sandbox: &Sandbox{
+			// The other presets confine the shell with a sandbox of dsh
+			// itself. Where it cannot make one, as in a sandbox of Dagu,
+			// dsh runs no command and still exits 0.
+			Unattended: map[string]any{"permission-mode": "danger-full-access"},
+			Permission: Refusal{"permissionmode", "approvalpolicy", "adddir", deepseekPatchFlag},
+		},
 	})
 }
 
@@ -307,8 +314,8 @@ func deepseekCommand(in Input) (Command, error) {
 		return Command{}, fmt.Errorf("write the patch layer of the attempt: %w", err)
 	}
 	return Command{
-		Args: slices.Concat(deepseekProfile, in.MCP.Args,
-			[]string{"--" + deepseekPatchFlag, patch, "--approval-policy", "never", "--json", "--", "-"}),
+		Args: slices.Concat(deepseekProfile, in.MCP.Args, []string{"--" + deepseekPatchFlag, patch},
+			in.Args, []string{"--approval-policy", "never", "--json", "--", "-"}),
 		Stdin: []byte(in.Prompt),
 	}, nil
 }

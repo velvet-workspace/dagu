@@ -10,6 +10,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -54,6 +55,13 @@ func init() {
 			BridgeMissed:  bridgeUnreached,
 			GatewayMissed: gatewayUnreached,
 			ToolCalls:     streamCalls,
+			SystemDir:     geminiSystemDir,
+		},
+		Sandbox: &Sandbox{
+			Unattended:  map[string]any{"yolo": true},
+			Permission:  Refusal{"yolo", "approvalmode", "allowedtools"},
+			NotSignedIn: "Please set an Auth method",
+			KeyEnv:      "GEMINI_API_KEY",
 		},
 	})
 }
@@ -89,6 +97,10 @@ func useGeminiConnection(a *Attempt, route Route) {
 	}
 }
 
+// geminiSystemDir is the folder of the system that gemini reads on Linux,
+// which holds its policies.
+const geminiSystemDir = "/etc/gemini-cli"
+
 // geminiHostPolicies returns the folder of the policies of the system that
 // gemini reads on this OS. gemini ranks them above the policies of the
 // attempt, and no switch of the CLI skips them.
@@ -99,7 +111,7 @@ func geminiHostPolicies() []string {
 	case "windows":
 		return []string{`C:\ProgramData\gemini-cli\policies`}
 	}
-	return []string{"/etc/gemini-cli/policies"}
+	return []string{geminiSystemDir + "/policies"}
 }
 
 // checkGeminiHost is the HostCheck of gemini: a policy of the system that
@@ -275,7 +287,7 @@ func geminiCommand(in Input) (Command, error) {
 		}
 	}
 	return Command{
-		Args: []string{"--output-format", "stream-json", "--" + geminiSkipTrustFlag, "--model", in.Model},
+		Args: append(slices.Clone(in.Args), "--output-format", "stream-json", "--"+geminiSkipTrustFlag, "--model", in.Model),
 		Env: []string{
 			geminiHomeEnv + "=" + filepath.Join(in.ConfigDir, geminiAgentHome),
 			// No .env file replaces the system prompt of the CLI.

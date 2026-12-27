@@ -32,9 +32,13 @@ type Agent interface {
 // capability that the CLI lacks is nil, and a step that needs it fails when
 // Dagu loads the DAG.
 type Driver struct {
-	// Preflight, when set, fails an attempt before its CLI starts. It checks
-	// the host that runs the step.
+	// Preflight, when set, fails an attempt on the host before its CLI
+	// starts. It checks the host that runs the step.
 	Preflight func() error
+	// SystemDir is the folder of a Linux system from which the CLI loads
+	// settings, rules, hooks or skills that no argument removes, or "". A
+	// CLI in a sandbox finds the folder empty (Spec 117, "Agents").
+	SystemDir string
 	// Build and Read are Command and Parse of the driver.
 	Build func(in Input) (Command, error)
 	Read  func(stdout io.Reader, exitCode int) (Transcript, error)
@@ -72,8 +76,12 @@ type Driver struct {
 	ToolCalls func(t Transcript, calls []Call) []string
 }
 
-// Command implements Agent.
-func (d *Driver) Command(in Input) (Command, error) { return d.Build(in) }
+// Command implements Agent. The CLI gets the stdin of the step after the
+// prompt, a blank line apart.
+func (d *Driver) Command(in Input) (Command, error) {
+	in.Prompt, in.Stdin = FoldScript(in.Prompt, in.Stdin), ""
+	return d.Build(in)
+}
 
 // bridgeUnreached is the BridgeMissed of a CLI that connects to its MCP
 // servers before its first model request and runs on, telling nothing,
@@ -191,9 +199,12 @@ type TextAgent struct {
 // maxTextResult is the most bytes of stdout that a text agent reads.
 const maxTextResult = maxStreamLine
 
-// Command implements Agent: the command of harness.run for the prompt.
+// Command implements Agent: the command of harness.run for the prompt and
+// the stdin of the step, with the args of the step before the arguments
+// that Dagu builds.
 func (t TextAgent) Command(in Input) (Command, error) {
-	args, stdin, err := t.Invocation.Args(in.Attempt, in.Prompt, "")
+	attempt := Attempt{Options: in.Attempt.Options, Args: slices.Concat(in.Args, in.Attempt.Args)}
+	args, stdin, err := t.Invocation.Args(attempt, in.Prompt, in.Stdin)
 	return Command{Args: args, Stdin: stdin}, err
 }
 
@@ -249,7 +260,14 @@ type Input struct {
 	// Files writes the files of the attempt.
 	Files  Files
 	Prompt string
-	Model  string
+	// Stdin is the text that the agent gets after the prompt, or "" for
+	// none. A driven CLI gets it in its prompt, a blank line apart.
+	Stdin string
+	// Args are the arguments of the key args of the attempt. The CLI gets
+	// them as written, after any subcommand and before the arguments that
+	// Dagu builds.
+	Args  []string
+	Model string
 	// Effort is empty when the step has no key effort.
 	Effort string
 	// System is the text of the key system with the list of the skills that

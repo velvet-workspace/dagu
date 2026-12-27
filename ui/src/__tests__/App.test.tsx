@@ -7,9 +7,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import type { Config } from '@/contexts/ConfigContext';
 import { AppBarContext } from '@/contexts/AppBarContext';
-import { ProjectState, UserRole } from '@/api/v1/schema';
-import { ProjectSelector } from '@/components/project/ProjectSelector';
-import { useProjects } from '@/contexts/ProjectContext';
+import { NamespaceState, UserRole } from '@/api/v1/schema';
+import { NamespaceSelector } from '@/components/namespace/NamespaceSelector';
+import { useNamespaces } from '@/contexts/NamespaceContext';
 import App from '../App';
 import { useLicense } from '@/hooks/useLicense';
 import { useWorkflowOverlay } from '@/features/peek/WorkflowOverlay';
@@ -60,10 +60,10 @@ vi.mock('../layouts/Layout', () => ({
     const license = useLicense();
     const { selectRemoteNode } = React.useContext(AppBarContext);
     const overlay = useWorkflowOverlay();
-    const { enabled: projectsEnabled } = useProjects();
+    const { enabled: namespacesEnabled } = useNamespaces();
     return (
       <main>
-        {projectsEnabled && <ProjectSelector />}
+        {namespacesEnabled && <NamespaceSelector />}
         <output aria-label="Current license">
           {license.valid ? license.plan : 'unavailable'}
         </output>
@@ -195,6 +195,9 @@ vi.mock('../pages/system-status', () => ({
   default: () => <h1>System Status</h1>,
 }));
 vi.mock('../pages/terminal', () => ({ default: () => <h1>Terminal</h1> }));
+vi.mock('../pages/worker-screens', () => ({
+  default: () => <h1>Worker Screens</h1>,
+}));
 vi.mock('../pages/remote-nodes', () => ({
   default: () => <h1>Remote Nodes</h1>,
 }));
@@ -297,15 +300,15 @@ beforeEach(() => {
   );
 });
 
-it('loads the project picker on the first external login return', async () => {
+it('loads the namespace picker on the first external login return', async () => {
   clientGetMock.mockResolvedValue({
     response: { status: 200 },
     data: {
-      projects: ['default', 'ops'].map((name) => ({
+      namespaces: ['default', 'ops'].map((name) => ({
         name,
         displayName: name,
         createdAt: '2026-01-01T00:00:00Z',
-        state: ProjectState.active,
+        state: NamespaceState.active,
         role: UserRole.admin,
       })),
     },
@@ -328,12 +331,12 @@ it('loads the project picker on the first external login return', async () => {
       config={makeConfig({
         authMode: 'builtin',
         oidcEnabled: true,
-        projectsEnabled: true,
+        namespacesEnabled: true,
       })}
     />
   );
 
-  const picker = await screen.findByRole('combobox', { name: 'Project' });
+  const picker = await screen.findByRole('combobox', { name: 'Namespace' });
   await userEvent.click(picker);
   expect(screen.getByRole('option', { name: 'ops' })).toBeVisible();
   expect(window.location.hash).toBe('');
@@ -450,6 +453,19 @@ describe('legacy Wiki routing', () => {
       expect(window.location.pathname).toBe('/wiki/runbooks/deploy');
       expect(window.location.search).toBe('?workspace=ops');
       expect(window.location.hash).toBe('#rollback');
+    });
+  });
+});
+
+// Releases with projects served the namespaces pages under /projects.
+describe('legacy namespaces routing', () => {
+  it('keeps the path, query, and hash when redirecting from projects', async () => {
+    renderAt('/projects/migration-report?remoteNode=local#groups');
+
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/namespaces/migration-report');
+      expect(window.location.search).toBe('?remoteNode=local');
+      expect(window.location.hash).toBe('#groups');
     });
   });
 });
@@ -616,6 +632,46 @@ describe('App remote node names', () => {
       expect(remoteNodeLists()).toHaveLength(0);
     }
   });
+});
+
+// A worker's screen shows the runs of every namespace, so while this server
+// serves namespaces only admins open the page.
+describe('App worker screens route', () => {
+  it.each([
+    { namespacesEnabled: false, role: UserRole.developer, opens: true },
+    { namespacesEnabled: true, role: UserRole.developer, opens: false },
+    { namespacesEnabled: true, role: UserRole.admin, opens: true },
+  ])(
+    'opens with namespaces $namespacesEnabled for a $role: $opens',
+    async ({ namespacesEnabled, role, opens }) => {
+      localStorage.setItem(TOKEN_KEY, 'token');
+      vi.mocked(fetch).mockImplementation(async (input) =>
+        Response.json(
+          String(input).endsWith('/auth/me')
+            ? { user: { id: 'u1', username: 'u1', role } }
+            : { remoteNodes: [], type: 'object', properties: {} }
+        )
+      );
+
+      renderAt(
+        '/screens',
+        makeConfig({ authMode: 'builtin', namespacesEnabled })
+      );
+
+      if (opens) {
+        expect(
+          await screen.findByRole('heading', { name: 'Worker Screens' })
+        ).toBeVisible();
+      } else {
+        await waitFor(() =>
+          expect(window.location.pathname).not.toBe('/screens')
+        );
+        expect(
+          screen.queryByRole('heading', { name: 'Worker Screens' })
+        ).not.toBeInTheDocument();
+      }
+    }
+  );
 });
 
 describe('App in a desktop session', () => {

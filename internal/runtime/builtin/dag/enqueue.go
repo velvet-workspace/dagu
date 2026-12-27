@@ -5,7 +5,6 @@ package dag
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
@@ -230,7 +229,7 @@ func (e *enqueueExecutor) enqueueOne(ctx context.Context, runParams executor.Run
 
 	dagCopy, err := spec.ResolveRuntimeParams(ctx, child.DAG, runParams.Params, spec.ResolveRuntimeParamsOptions{
 		BaseConfig:    config.GetConfig(ctx).Paths.BaseConfig,
-		Skills:        childSkills(ctx, child.DAG),
+		Skills:        executor.ChildSkills(ctx, child.DAG),
 		QueueOverride: e.queueOverride(),
 	})
 	if err != nil {
@@ -311,7 +310,7 @@ func (e *enqueueExecutor) writeOutput(outputs []enqueueRunOutput, parallel bool)
 		payload = summary
 	}
 
-	data, err := json.MarshalIndent(payload, "", "  ")
+	data, err := marshalOutput(payload)
 	if err != nil {
 		return fmt.Errorf("failed to marshal enqueue output: %w", err)
 	}

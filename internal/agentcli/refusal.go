@@ -6,6 +6,8 @@ package agentcli
 import (
 	"slices"
 	"strings"
+
+	"github.com/dagucloud/dagu/v2/internal/ir"
 )
 
 // Refusal names the options of a CLI that a kind of harness.run step
@@ -46,10 +48,24 @@ func (r Refusal) Args(args []string) []string {
 	return options
 }
 
+// In reports whether options, the keys of an attempt with those in its args,
+// hold an option that Keys or Args returns.
+func (r Refusal) In(options map[string]any) bool {
+	literal, _ := options[ir.HarnessArgsKey].([]string)
+	return len(r.Keys(options)) > 0 || len(r.Args(literal)) > 0
+}
+
 // refuses reports whether key, a key of an attempt or a long option in its
 // args, names a refused option, or no option at all.
 func (r Refusal) refuses(key string) bool {
-	name, _, _ := strings.Cut(strings.TrimLeft(strings.TrimSpace(key), "-"), "=")
-	name = strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(name))
+	name := optionKey(key)
 	return name == "" || slices.Contains(r, name)
+}
+
+// optionKey returns the name of the option that key, a key of an attempt
+// or a long option in its args, names: without leading dashes, an "=" and
+// what follows it, letter case, "-", and "_".
+func optionKey(key string) string {
+	name, _, _ := strings.Cut(strings.TrimLeft(strings.TrimSpace(key), "-"), "=")
+	return strings.NewReplacer("-", "", "_", "").Replace(strings.ToLower(name))
 }

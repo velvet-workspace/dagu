@@ -23,6 +23,7 @@ import (
 	daguapi "github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/auth"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/schema"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/dagsettings"
 	"github.com/dagucloud/dagu/v2/internal/dispatch"
@@ -63,7 +64,7 @@ func TestServerExposesCompactToolSurface(t *testing.T) {
 	}
 	slices.Sort(names)
 
-	require.Equal(t, []string{toolChange, toolExecute, toolRead}, names)
+	require.Equal(t, []string{toolChange, toolExecute, toolRead, toolSync}, names)
 }
 
 func TestChangeToolRenamesAndDeletesDAG(t *testing.T) {
@@ -405,8 +406,7 @@ func TestProfileScopedScheduleWarning(t *testing.T) {
 	result := callTool(t, ctx, session, toolChange, changeInput{
 		Type: changeTypeUpsertDAG,
 		Name: "scheduled-dag",
-		Spec: `name: scheduled-dag
-schedule:
+		Spec: `schedule:
   stop:
     - expression: "15 * * * *"
       profile: zeta
@@ -429,10 +429,83 @@ steps:
 	result = callTool(t, ctx, session, toolChange, changeInput{
 		Type: changeTypeUpsertDAG,
 		Name: "scheduled-dag",
-		Spec: "name: scheduled-dag\nschedule: [\"0 * * * *\"]\nsteps:\n  - run: echo ok\n",
+		Spec: "schedule: [\"0 * * * *\"]\nsteps:\n  - run: echo ok\n",
 	})
 	require.False(t, result.IsError)
 	require.NotContains(t, structuredMap(t, result), "warnings")
+}
+
+// A client that shows only the text of a result must see the warnings too.
+func TestChangeToolReturnsWarnings(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	dagStore := testutil.NewFileDAGRepository(t.TempDir(), filedag.WithSkipExamples(true))
+	cfg := &config.Config{}
+	cfg.Server.Permissions = map[config.Permission]bool{config.PermissionWriteDAGs: true}
+	api := frontendapi.New(dagStore, nil, nil, nil, runtime.Manager{}, cfg, nil, nil, prometheus.NewRegistry(), nil)
+	session := connectTestClient(t, ctx, NewServer(api))
+
+	// ${env.UNSET} can have a value in a run, so it is no warning.
+	const dagSpec = `max_active_runs: 3
+steps:
+  - id: fetch
+    command: echo ${env.UNSET}
+  - id: report
+    run: echo ${steps.fetched.outputs.total}
+`
+	const (
+		dagWarning       = "max_active_runs=3 is deprecated for local queues and will be ignored. Use a global queue with 'queue:' field for concurrency control."
+		syntaxWarning    = `Step "fetch": command is deprecated. Use run.`
+		referenceWarning = "${steps.fetched.outputs.total} was left unchanged because the referenced step id does not exist when steps[1].run was evaluated."
+	)
+	for _, mode := range []string{changeModePreview, changeModeApply} {
+		result := callTool(t, ctx, session, toolChange, changeInput{Mode: mode, Name: "warned", Spec: dagSpec})
+		require.False(t, result.IsError)
+		output := structuredMap(t, result)
+		require.Equal(t, true, output["valid"])
+		require.Equal(t, mode == changeModeApply, output["applied"])
+		warnings, ok := output["warnings"].([]any)
+		require.True(t, ok)
+		require.ElementsMatch(t, []any{
+			map[string]any{"code": "warning", "message": dagWarning},
+			map[string]any{"code": "deprecated_syntax", "message": syntaxWarning},
+			map[string]any{"code": "unknown_step_id", "message": referenceWarning},
+		}, warnings)
+
+		text, ok := result.Content[0].(*mcpsdk.TextContent)
+		require.True(t, ok)
+		for _, warning := range []string{dagWarning, syntaxWarning, referenceWarning} {
+			require.Contains(t, text.Text, "\n- "+warning)
+		}
+	}
+}
+
+// The authoring reference is where a client learns which actions exist, so a
+// new builtin action needs a line in it.
+func TestAuthoringReferenceListsActions(t *testing.T) {
+	t.Parallel()
+
+	var dagSchema struct {
+		Definitions struct {
+			ActionName struct {
+				AnyOf []struct {
+					Enum []string `json:"enum"`
+				} `json:"anyOf"`
+			} `json:"actionName"`
+		} `json:"definitions"`
+	}
+	require.NoError(t, json.Unmarshal(schema.DAGSchemaJSON, &dagSchema))
+	require.NotEmpty(t, dagSchema.Definitions.ActionName.AnyOf)
+	actions := dagSchema.Definitions.ActionName.AnyOf[0].Enum
+	require.NotEmpty(t, actions)
+
+	authoring, ok := referenceByTopic("authoring")
+	require.True(t, ok)
+	missing := slices.DeleteFunc(slices.Clone(actions), func(action string) bool {
+		return strings.Contains(authoring.text, "\n- "+action+": ")
+	})
+	require.Empty(t, missing)
 }
 
 func TestRetryRequiresStepNameForIncludeDownstream(t *testing.T) {
@@ -475,6 +548,12 @@ func TestChildRetryInput(t *testing.T) {
 		{`"action":"retry","subDAGRunId":"leaf"`, executeFieldStepName},
 		{`"action":"retry","subDAGRunId":"invalid/child","stepName":"build"`, executeFieldSubDAGRunID},
 		{`"action":"retry","dryRun":true`, executeFieldStepName},
+		{`"action":"retry","attemptId":"a","stepName":"build"`, executeFieldAttemptID},
+		{`"action":"retry","expectedIteration":0,"stepName":"build"`, executeFieldExpectedIteration},
+		{`"action":"end_chat","expectedIteration":0,"stepName":"build"`, executeFieldExpectedIteration},
+		{`"action":"approve","expectedIteration":"0","stepName":"build"`, executeFieldExpectedIteration},
+		{`"action":"stop","failureId":"failed"`, executeFieldFailureID},
+		{`"action":"retry","failureId":"failed"`, executeFieldStepName},
 		{`"action":"retry","stepName":"build","dryRun":true,"wait":true`, executeFieldWait},
 		{`"action":"stop","subDAGRunId":"leaf"`, executeFieldSubDAGRunID},
 		{`"action":"stop","dryRun":true`, executeFieldDryRun},
@@ -482,6 +561,16 @@ func TestChildRetryInput(t *testing.T) {
 		_, err := parseExecuteToolInput(json.RawMessage(`{"name":"example","dagRunId":"root",`+tt.args+`}`), false)
 		require.NotNil(t, err, tt.args)
 		require.Equal(t, tt.field, err.Field, tt.args)
+	}
+
+	// Null and empty fields are absent, whatever the action.
+	for _, args := range []string{
+		`"action":"retry","attemptId":null,"failureId":"","bypassPreconditions":null`,
+		`"action":"approve","stepName":"gate","attemptId":null`,
+		`"action":"stop","attemptId":""`,
+	} {
+		_, err := parseExecuteToolInput(json.RawMessage(`{"name":"example","dagRunId":"root",`+args+`}`), false)
+		require.Nil(t, err, args)
 	}
 }
 
@@ -671,6 +760,19 @@ func TestNestedChildRetry(t *testing.T) {
 	}
 	denied := connectTestClient(t, ctx, NewServer(newAPI(false)))
 	viewer := auth.WithUser(ctx, &auth.User{Role: auth.RoleViewer, AuthProvider: auth.AuthProviderCloud})
+	staleRetry := maps.Clone(args)
+	delete(staleRetry, "dryRun")
+	staleRetry["failureId"] = ir.FailureID(leafAttempt.ID(), 0)
+	for _, target := range []*mcpsdk.ClientSession{denied, session} {
+		result := callTool(t, ctx, target, toolExecute, staleRetry)
+		require.True(t, result.IsError)
+		want := executeErrorConflict
+		if target == denied {
+			want = executeErrorUnauthorized
+		}
+		require.Equal(t, want, structuredMap(t, result)["code"])
+		require.Empty(t, dispatches.tasks)
+	}
 	for _, preview := range []bool{true, false} {
 		args["dryRun"] = preview
 		result := callTool(t, ctx, denied, toolExecute, args)
@@ -934,7 +1036,7 @@ func TestExecuteInputValidation(t *testing.T) {
 		{name: "reject rejects inputs", input: `{"action":"reject","name":"etl","dagRunId":"run-1","stepName":"gate","inputs":{}}`, wantField: executeFieldInputs},
 		{name: "approve rejects reason", input: `{"action":"approve","name":"etl","dagRunId":"run-1","stepName":"gate","reason":"no"}`, wantField: executeFieldReason},
 		{name: "approve rejects downstream", input: `{"action":"approve","name":"etl","dagRunId":"run-1","stepName":"gate","includeDownstream":true}`, wantField: executeFieldIncludeDownstream},
-		{name: "retry rejects attempt ID", input: `{"action":"retry","name":"etl","dagRunId":"run-1","attemptId":"a-1"}`, wantField: executeFieldAttemptID},
+		{name: "retry rejects attempt", input: `{"action":"retry","name":"etl","dagRunId":"run-1","attemptId":"a-1"}`, wantField: executeFieldAttemptID},
 		{name: "stop rejects sub-DAG run ID", input: `{"action":"stop","name":"etl","dagRunId":"run-1","subDAGRunId":"child-1"}`, wantField: executeFieldSubDAGRunID},
 	}
 
@@ -1177,6 +1279,26 @@ func TestInstructionsNameReadableReferences(t *testing.T) {
 	}
 }
 
+// The authoring reference sends agents to files of the bundled skill, so each
+// one must be there.
+func TestAuthoringNamesReadableSkillFiles(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	session := connectTestClient(t, ctx, NewServer(nil))
+	authoring, ok := referenceByTopic("authoring")
+	require.True(t, ok)
+
+	uris := regexp.MustCompile(`skill://[a-z/-]+\.md`).FindAllString(authoring.text, -1)
+	require.Contains(t, uris, "skill://dagu/references/identity.md")
+	for _, uri := range uris {
+		got, err := session.ReadResource(ctx, &mcpsdk.ReadResourceParams{URI: uri})
+		require.NoError(t, err, uri)
+		require.Len(t, got.Contents, 1)
+		require.NotEmpty(t, got.Contents[0].Text)
+	}
+}
+
 func TestServerExposesMCPAppRunInspector(t *testing.T) {
 	t.Parallel()
 
@@ -1344,7 +1466,7 @@ func TestHTTPHandlerServesEveryRevision(t *testing.T) {
 
 			result, err := session.ListTools(ctx, nil)
 			require.NoError(t, err)
-			require.Len(t, result.Tools, 3)
+			require.Len(t, result.Tools, 4)
 			resource, err := session.ReadResource(ctx, &mcpsdk.ReadResourceParams{URI: runInspectorURI})
 			require.NoError(t, err)
 			require.Len(t, resource.Contents, 1)
@@ -1430,7 +1552,7 @@ func TestCloudHandlerIsStateless(t *testing.T) {
 
 	result, err := session.ListTools(ctx, nil)
 	require.NoError(t, err)
-	require.Len(t, result.Tools, 3)
+	require.Len(t, result.Tools, 4)
 
 	res, err := http.Get(httpServer.URL)
 	require.NoError(t, err)
@@ -1974,10 +2096,12 @@ func TestNormalizeRunDetailsIncludesStepsAndFailureDetails(t *testing.T) {
 					FinishedAt:  "2026-08-23T01:00:06Z",
 				},
 				{
-					Step:        daguapi.Step{Name: "load"},
-					Status:      2,
-					StatusLabel: "failed",
-					Error:       &stepError,
+					Step:         daguapi.Step{Name: "load"},
+					Status:       2,
+					StatusLabel:  "failed",
+					Error:        &stepError,
+					FailureId:    new("failed-load"),
+					RetryRefusal: new("The run is stopping."),
 				},
 			},
 			OnFailure: &daguapi.Node{
@@ -2009,6 +2133,10 @@ func TestNormalizeRunDetailsIncludesStepsAndFailureDetails(t *testing.T) {
 	require.NotContains(t, steps[0], "error")
 	require.Equal(t, "load", steps[1]["name"])
 	require.Equal(t, stepError, steps[1]["error"])
+	require.Equal(t, "failed-load", steps[1]["failureId"])
+	require.Equal(t, "The run is stopping.", steps[1]["retryRefusal"])
+	require.NotContains(t, steps[0], "failureId")
+	require.NotContains(t, steps[0], "retryRefusal")
 	require.Equal(t, "dagu://runs/etl/run-1/steps/load/logs", steps[1]["logUri"])
 	require.NotContains(t, steps[1], "startedAt")
 
@@ -2131,8 +2259,18 @@ func TestNormalizeRunDetailsDescribesWaitingSteps(t *testing.T) {
 							RewindTo: &rewindTo,
 						},
 					},
-					Status:      daguapi.NodeStatusWaiting,
-					StatusLabel: "waiting",
+					ApprovalIteration: new(2),
+					Status:            daguapi.NodeStatusWaiting,
+					StatusLabel:       "waiting",
+				},
+				{
+					// A step on hold has not opened its task yet.
+					Step: daguapi.Step{
+						Name:      "held",
+						HumanTask: &daguapi.HumanTaskConfig{Prompt: "Confirm the rollout"},
+					},
+					Status:      daguapi.NodeStatusOnHold,
+					StatusLabel: "on_hold",
 				},
 			},
 		},
@@ -2144,15 +2282,18 @@ func TestNormalizeRunDetailsDescribesWaitingSteps(t *testing.T) {
 	steps, ok := data["steps"].([]map[string]any)
 	require.True(t, ok)
 	require.Equal(t, map[string]any{
-		"prompt": "Choose the release target",
-		"form":   form,
+		"prompt":    "Choose the release target",
+		"form":      form,
+		"iteration": 0,
 	}, steps[0]["humanTask"])
-	require.Equal(t, map[string]any{"prompt": "Confirm maintenance has started"}, steps[1]["humanTask"])
+	require.Equal(t, map[string]any{"prompt": "Confirm maintenance has started", "iteration": 0}, steps[1]["humanTask"])
 	require.Equal(t, map[string]any{
-		"prompt":   approvalPrompt,
-		"input":    approvalInput,
-		"required": approvalInput,
+		"prompt":    approvalPrompt,
+		"input":     approvalInput,
+		"required":  approvalInput,
+		"iteration": 2,
 	}, steps[2]["approval"])
+	require.NotContains(t, steps[3], "humanTask")
 }
 
 // A run whose human-task input was accepted still reports itself as waiting
@@ -2241,6 +2382,7 @@ func TestHasWaitingStep(t *testing.T) {
 	}{
 		{name: "open human task", nodes: []daguapi.Node{answered, waitingHumanTask}, want: true},
 		{name: "open approval gate", nodes: []daguapi.Node{answered, waitingApproval}, want: true},
+		{name: "step on hold", nodes: []daguapi.Node{answered, {Status: daguapi.NodeStatusOnHold}}, want: true},
 		// The run still reports itself as waiting here, but it resumes on its
 		// own once the retry is queued, so there is nobody to prompt.
 		{name: "answered with resume not yet queued", nodes: []daguapi.Node{answered}, want: false},
@@ -2252,7 +2394,7 @@ func TestHasWaitingStep(t *testing.T) {
 			t.Parallel()
 
 			run := daguapi.DAGRunDetails{Status: daguapi.StatusWaiting, Nodes: tt.nodes}
-			require.Equal(t, tt.want, hasWaitingStep(run))
+			require.Equal(t, tt.want, hasWaitingStep(run, false))
 		})
 	}
 }

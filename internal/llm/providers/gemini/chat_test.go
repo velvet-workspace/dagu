@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/dagucloud/dagu/v2/internal/llm"
+	"github.com/dagucloud/dagu/v2/internal/llm/llmtest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -89,11 +90,10 @@ func TestThinkingRequests(t *testing.T) {
 	}
 }
 
-// toolTurnParts is a model turn whose function call carries a thought
-// signature, as Gemini 3 returns it.
+// The parallel calls share a name, so only their IDs distinguish the results.
 const toolTurnParts = `[
-	{"functionCall":{"name":"lookup","args":{"q":"a"}},"thoughtSignature":"c2lnLTE="},
-	{"functionCall":{"name":"lookup","args":{"q":"b"}}}
+	{"functionCall":{"id":"fc-a","name":"lookup","args":{"q":"a"}},"thoughtSignature":"c2lnLTE="},
+	{"functionCall":{"id":"fc-b","name":"lookup","args":{"q":"b"}}}
 ]`
 
 // A model turn goes back exactly as received, so its thought signatures
@@ -120,8 +120,8 @@ func TestChatReplaysModelTurn(t *testing.T) {
 		Messages: []llm.Message{
 			user,
 			{Role: llm.RoleAssistant, ToolCalls: first.ToolCalls, ProviderState: first.ProviderState},
-			{Role: llm.RoleTool, ToolCallID: first.ToolCalls[0].ID, Content: "A"},
 			{Role: llm.RoleTool, ToolCallID: first.ToolCalls[1].ID, Content: "B"},
+			{Role: llm.RoleTool, ToolCallID: first.ToolCalls[0].ID, Content: "A"},
 		},
 	})
 	require.NoError(t, err)
@@ -136,8 +136,8 @@ func TestChatReplaysModelTurn(t *testing.T) {
 	results, err := json.Marshal(contents[2])
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"role":"user","parts":[
-		{"functionResponse":{"name":"lookup","response":{"result":"A"}}},
-		{"functionResponse":{"name":"lookup","response":{"result":"B"}}}
+		{"functionResponse":{"id":"fc-b","name":"lookup","response":{"result":"B"}}},
+		{"functionResponse":{"id":"fc-a","name":"lookup","response":{"result":"A"}}}
 	]}`, string(results))
 }
 
@@ -195,4 +195,54 @@ func TestChat_PromptBlocked(t *testing.T) {
 	assert.Equal(t, usageRecords{{Provider: "gemini", Model: "gemini-3.8-flash", Usage: llm.Usage{
 		PromptTokens: 12, TotalTokens: 12,
 	}}}, records)
+}
+
+// A candidate blocked without content is an error, not an empty answer.
+func TestBlockedCandidate(t *testing.T) {
+	t.Parallel()
+
+	for reason, blocked := range map[string]bool{
+		"SAFETY": true, "RECITATION": true, "BLOCKLIST": true, "PROHIBITED_CONTENT": true, "SPII": true,
+		"STOP": false, "MAX_TOKENS": false, "MALFORMED_FUNCTION_CALL": false,
+	} {
+		t.Run(reason, func(t *testing.T) {
+			t.Parallel()
+
+			response := `{"candidates":[{"finishReason":"` + reason + `"}],"usageMetadata":{"promptTokenCount":12,"totalTokenCount":12}}`
+			server := generateServer(response)
+			provider, err := llm.NewProvider(llm.ProviderGemini, llm.Config{APIKey: "test-key", BaseURL: server.Start(t)})
+			require.NoError(t, err)
+			var records usageRecords
+
+			resp, err := provider.Chat(llm.WithUsageSink(context.Background(), &records), &llm.ChatRequest{
+				Model:    "gemini-3.8-flash",
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: "prompt"}},
+			})
+
+			streamServer := &llmtest.Server{Path: "/models/gemini-3.8-flash:streamGenerateContent", Responses: []string{"data: " + response + "\n\n"}}
+			streaming, err2 := llm.NewProvider(llm.ProviderGemini, llm.Config{APIKey: "test-key", BaseURL: streamServer.Start(t)})
+			require.NoError(t, err2)
+			events, err2 := streaming.ChatStream(context.Background(), &llm.ChatRequest{
+				Model:    "gemini-3.8-flash",
+				Messages: []llm.Message{{Role: llm.RoleUser, Content: "prompt"}},
+			})
+			require.NoError(t, err2)
+			event := <-events
+
+			if !blocked {
+				require.NoError(t, err)
+				assert.Equal(t, reason, resp.FinishReason)
+				require.NoError(t, event.Error)
+				return
+			}
+			for _, err := range []error{err, event.Error} {
+				require.ErrorContains(t, err, "blocked: "+reason)
+				assert.False(t, llm.IsRetryable(err))
+			}
+			// The billed usage is still reported.
+			assert.Len(t, records, 1)
+			require.NotNil(t, event.Usage)
+			assert.Equal(t, 12, event.Usage.PromptTokens)
+		})
+	}
 }

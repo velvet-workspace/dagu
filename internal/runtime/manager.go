@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -21,22 +22,14 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/sock"
 	"github.com/dagucloud/dagu/v2/internal/cmn/stringutil"
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
-	"github.com/dagucloud/dagu/v2/internal/dispatch"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/launcher"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	"github.com/dagucloud/dagu/v2/internal/proc"
-	"github.com/dagucloud/dagu/v2/internal/project"
 )
 
 const staleLocalRunStartupGrace = 2 * time.Second
-
-// A stop of a waiting run waits up to waitingStopSettleTimeout for the process
-// that recorded the checkpoint to release the run.
-const (
-	waitingStopSettleTimeout = 5 * time.Second
-	waitingStopPollInterval  = 50 * time.Millisecond
-)
 
 // ServiceRunStartTimeout is how long a run of a DAG that sets restart_policy may
 // stay queued or not started before the scheduler checks whether anything will
@@ -66,17 +59,21 @@ func WithLatestStatusAllHistory() ManagerOption {
 	}
 }
 
-// WithManagerProject binds the Manager to the runs of the named project: it
-// reaches their control sockets, starts each child process with --project,
-// and gives each run it executes the project's name.
-func WithManagerProject(name string) ManagerOption {
+// WithManagerNamespace binds the Manager to the runs of the namespace p: it
+// reaches their control sockets, starts each child process with --namespace,
+// and gives each run it executes the namespace's name, and its ID unless p is
+// the default namespace.
+func WithManagerNamespace(p namespace.Namespace) ManagerOption {
 	return func(m *Manager) {
-		m.project = name
-		m.subCmdBuilder = m.subCmdBuilder.ForProject(name)
+		m.namespace = p.Name
+		if !strings.EqualFold(p.Name, namespace.DefaultName) {
+			m.namespaceID = p.ID
+		}
+		m.subCmdBuilder = m.subCmdBuilder.ForNamespace(p.Name)
 	}
 }
 
-// WithManagerWikiDir sets the wiki directory of the Manager's project. Each
+// WithManagerWikiDir sets the wiki directory of the Manager's namespace. Each
 // run the Manager executes gives its steps their DAG's directory there as
 // DAG_WIKI_DIR.
 func WithManagerWikiDir(dir string) ManagerOption {
@@ -86,12 +83,20 @@ func WithManagerWikiDir(dir string) ManagerOption {
 }
 
 // WithManagerLibrary binds the Manager to the runs of the library DAGs of
-// its project, whose control sockets are apart from those of the project's
+// its namespace, whose control sockets are apart from those of the namespace's
 // own runs of the same names.
 func WithManagerLibrary() ManagerOption {
 	return func(m *Manager) {
 		m.library = true
 	}
+}
+
+// WithWorkerBell returns a Manager that rings the runs on workers with bell, which
+// tells their coordinator that the control log of run holds a command with the
+// operation op.
+func (m Manager) WithWorkerBell(bell func(ctx context.Context, run *ir.DAGRunStatus, op string) error) Manager {
+	m.workerBell = bell
+	return m
 }
 
 // AllHistory returns a Manager whose latest-status lookups search all retained
@@ -126,33 +131,43 @@ type Manager struct {
 	subCmdBuilder        *launcher.SubCmdBuilder // Command builder for constructing command specs
 	nowFunc              func() time.Time
 	latestAttemptOptions persis.DAGRunLatestAttemptOptions
-	// project names the project whose runs the Manager handles. It is
-	// empty while projects are off.
-	project string
-	// wikiDir is the wiki directory of the project, or empty when the runs
+	// namespace names the namespace whose runs the Manager handles. It is
+	// empty while namespaces are off.
+	namespace string
+	// namespaceID is the ID of the namespace, or empty for the default one.
+	namespaceID string
+	// wikiDir is the wiki directory of the namespace, or empty when the runs
 	// use the configured one.
 	wikiDir string
 	// library reports that the Manager handles the runs of the library DAGs
-	// of its project.
+	// of its namespace.
 	library bool
+	// workerBell rings a run on a worker. It is nil when no coordinator is known.
+	workerBell func(ctx context.Context, run *ir.DAGRunStatus, op string) error
 	// dataDir is the data directory of the install, which keeps the control
 	// sockets of its runs apart from those of other installs on the host.
 	dataDir string
 }
 
-// Project returns the name of the project whose runs the Manager handles,
+// Namespace returns the name of the namespace whose runs the Manager handles,
 // or "" when it is bound to none.
-func (m Manager) Project() string {
-	return m.project
+func (m Manager) Namespace() string {
+	return m.namespace
+}
+
+// NamespaceID returns the ID of the namespace whose runs the Manager handles,
+// or "" for the default namespace and when it is bound to none.
+func (m Manager) NamespaceID() string {
+	return m.namespaceID
 }
 
 // Library reports whether the Manager handles the runs of the library DAGs
-// of its project.
+// of its namespace.
 func (m Manager) Library() bool {
 	return m.library
 }
 
-// WikiDir returns the wiki directory of the project whose runs the Manager
+// WikiDir returns the wiki directory of the namespace whose runs the Manager
 // handles, or "" when its runs use the configured one.
 func (m Manager) WikiDir() string {
 	return m.wikiDir
@@ -162,10 +177,10 @@ func (m Manager) WikiDir() string {
 // listens for control requests.
 func (m Manager) SocketAddr(dagRun ir.DAGRunRef) string {
 	if m.library {
-		// A project name holds no ".", so no project has this name.
-		return proc.ProjectDAGSocketAddr(m.dataDir, m.project+".library", dagRun)
+		// A namespace name holds no ".", so no namespace has this name.
+		return proc.NamespaceDAGSocketAddr(m.dataDir, m.namespace+".library", dagRun)
 	}
-	return proc.ProjectDAGSocketAddr(m.dataDir, m.project, dagRun)
+	return proc.NamespaceDAGSocketAddr(m.dataDir, m.namespace, dagRun)
 }
 
 type processRepository interface {
@@ -304,20 +319,18 @@ func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID, a
 		run, findErr = nil, fmt.Errorf("%w: attempt %s is not the latest", dagrun.ErrNoStatusData, attemptID)
 	}
 
-	if findErr == nil {
-		status, statusErr := run.ReadStatus(ctx)
-		if statusErr == nil && dagrun.CanCancelFailedAutoRetryPendingRun(status) {
-			if err := m.dagRunRepository.CancelFailedAutoRetryPendingRun(ctx, status); err != nil {
-				return fmt.Errorf("failed to cancel pending auto-retry for dag-run %s: %w", dagRunID, err)
-			}
-			logger.Info(ctx, "Canceled pending auto-retry for failed DAG run")
-			return nil
-		}
-		if statusErr == nil && status.Status == ir.Waiting {
-			return m.abortWaitingRun(ctx, dag, run, status)
-		}
+	signal := func() error { return m.signalStop(ctx, dag, runRef, attemptID, run, findErr) }
+	if findErr != nil {
+		return signal()
 	}
+	return m.submitStop(ctx, run, signal)
+}
 
+// signalStop tells the process or the coordinator of a run to stop it. findErr
+// tells why run, its latest attempt, is unknown.
+func (m *Manager) signalStop(
+	ctx context.Context, dag *ir.DAG, runRef ir.DAGRunRef, attemptID string, run dagrun.Attempt, findErr error,
+) error {
 	// Check if the process is running locally using proc store
 	var (
 		alive bool
@@ -341,7 +354,7 @@ func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID, a
 			return nil
 		}
 		if err := run.Abort(ctx); err != nil {
-			return fmt.Errorf("failed to request cancel for dag-run %s: %w", dagRunID, err)
+			return fmt.Errorf("failed to request cancel for dag-run %s: %w", runRef.ID, err)
 		}
 		abortRequested = true
 		logger.Info(ctx, "Abort flag created for DAG run")
@@ -349,11 +362,13 @@ func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID, a
 	}
 
 	// Running local attempts receive a durable cancel request before the
-	// live socket is notified for immediate process termination.
+	// live socket is notified for immediate process termination. Older
+	// versions read only this request. A full disk must not keep the stop from
+	// the socket.
 	if alive {
 		if findErr == nil {
 			if err := requestAbort(); err != nil {
-				return err
+				logger.Warn(ctx, "Failed to create the abort flag", tag.Error(err))
 			}
 		}
 		for _, addr := range m.stopSocketCandidates(runRef, dag) {
@@ -364,7 +379,11 @@ func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID, a
 			_, requestErr := client.Request("POST", "/stop")
 			if requestErr == nil {
 				logger.Info(ctx, "Successfully stopped DAG via socket")
-				return nil
+				if findErr != nil {
+					return nil
+				}
+				// Without the flag, a restart policy would start the DAG again.
+				return requestAbort()
 			}
 			logger.Debug(ctx, "Socket stop request failed",
 				tag.Addr(addr),
@@ -389,15 +408,25 @@ func (m *Manager) stopSingleDAGRun(ctx context.Context, dag *ir.DAG, dagRunID, a
 	return fmt.Errorf("failed to find dag-run attempt: %w", findErr)
 }
 
-// abortWaitingRun ends a waiting DAG-run once the process that recorded its
-// checkpoint has released it, so that process's last status write cannot
-// replace the stop.
-func (m *Manager) abortWaitingRun(ctx context.Context, dag *ir.DAG, run dagrun.Attempt, status *ir.DAGRunStatus) error {
-	status, err := m.settledWaitingStatus(ctx, dag, run, status)
+// submitStop sends a stop command to the owner of the run. When that does not
+// end the run, signal tells the run to stop.
+func (m *Manager) submitStop(ctx context.Context, run dagrun.Attempt, signal func() error) error {
+	cmd, err := dagrun.NewStopCommand(m.nowFunc())
 	if err != nil {
 		return err
 	}
-	if err := m.dagRunRepository.AbortWaitingRun(ctx, status, m.nowFunc()); err != nil {
+	status, err := m.dagRunRepository.SubmitCommand(ctx, run, cmd, signal)
+	if status == nil || !dagrun.StopEndsParked(status) {
+		return err
+	}
+	if status.Status == ir.Failed {
+		if err != nil {
+			return fmt.Errorf("failed to cancel pending auto-retry for dag-run %s: %w", status.DAGRunID, err)
+		}
+		logger.Info(ctx, "Canceled pending auto-retry for failed DAG run")
+		return nil
+	}
+	if err != nil {
 		return err
 	}
 	// The cancel request marks an operator stop, which keeps a DAG with a
@@ -407,56 +436,6 @@ func (m *Manager) abortWaitingRun(ctx context.Context, dag *ir.DAG, run dagrun.A
 	}
 	logger.Info(ctx, "Stopped waiting DAG run")
 	return nil
-}
-
-// settledWaitingStatus returns the latest status of a waiting run once the
-// process that recorded the checkpoint has exited and its final status landed.
-func (m *Manager) settledWaitingStatus(
-	ctx context.Context, dag *ir.DAG, run dagrun.Attempt, status *ir.DAGRunStatus,
-) (*ir.DAGRunStatus, error) {
-	ctx, cancel := context.WithTimeout(ctx, waitingStopSettleTimeout)
-	defer cancel()
-	ticker := time.NewTicker(waitingStopPollInterval)
-	defer ticker.Stop()
-	for {
-		settled, err := m.waitingCheckpointSettled(ctx, dag, status)
-		if err != nil {
-			return nil, err
-		}
-		if settled {
-			return status, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, fmt.Errorf("%w: dag-run %s is still recording its waiting checkpoint",
-				dagrun.ErrWaitingAbortStateChanged, status.DAGRunID)
-		case <-ticker.C:
-		}
-		if status, err = run.ReadStatus(ctx); err != nil {
-			return nil, fmt.Errorf("reload status of dag-run %s: %w", run.ID(), err)
-		}
-	}
-}
-
-func (m *Manager) waitingCheckpointSettled(ctx context.Context, dag *ir.DAG, status *ir.DAGRunStatus) (bool, error) {
-	if status.Status != ir.Waiting {
-		return true, nil
-	}
-	if status.FinishedAt == "" {
-		return false, nil
-	}
-	if dispatch.IsRemoteWorkerID(status.WorkerID) {
-		return true, nil
-	}
-	procGroup := status.ProcGroup
-	if procGroup == "" {
-		procGroup = dag.ProcGroup()
-	}
-	alive, err := m.procRepository.IsAttemptAlive(ctx, procGroup, status.DAGRun(), status.AttemptID)
-	if err != nil {
-		return false, fmt.Errorf("check whether dag-run %s is still recording its waiting checkpoint: %w", status.DAGRunID, err)
-	}
-	return !alive, nil
 }
 
 // IsRunning checks if a dag-run is currently running. It prefers the live socket
@@ -599,6 +578,36 @@ func (m *Manager) FindSubDAGRunStatus(ctx context.Context, rootDAGRun ir.DAGRunR
 	return m.resolveRunningStatus(ctx, dag, attempt, status, false), nil
 }
 
+// ChangeSubDAGRun applies mutate to status, the latest one of a sub dag-run of
+// root. It returns false when the sub dag-run has another attempt or status by now.
+func (m *Manager) ChangeSubDAGRun(
+	ctx context.Context, root ir.DAGRunRef, status *ir.DAGRunStatus, mutate func(*ir.DAGRunStatus) error,
+) (bool, error) {
+	_, swapped, err := m.dagRunRepository.CompareAndSwapLatestAttemptStatus(
+		ctx, status.DAGRun(), status.AttemptID, status.Status, mutate, persis.DAGRunCompareAndSwapOptions{RootDAGRun: root})
+	return swapped, err
+}
+
+// AttemptAlive implements dagrun.AttemptLiveness: the attempt runs while it
+// is the latest attempt of its DAG-run and the run's status, with a stale
+// local run repaired, is running.
+func (m *Manager) AttemptAlive(ctx context.Context, root, dagRun ir.DAGRunRef, attemptID string) (bool, error) {
+	if m.dagRunRepository == nil {
+		return false, dagrun.ErrNoStatusData
+	}
+	var status *ir.DAGRunStatus
+	var err error
+	if dagRun == root {
+		status, err = m.GetSavedStatus(ctx, dagRun)
+	} else {
+		status, err = m.FindSubDAGRunStatus(ctx, root, dagRun.ID)
+	}
+	if err != nil {
+		return false, err
+	}
+	return status.AttemptID == attemptID && status.Status == ir.Running, nil
+}
+
 // currentStatus retrieves the current status of a running DAG by querying its
 // socket. The caller holds a stored Running status of this install, so an
 // address of an earlier version reaches a run that such a version started.
@@ -628,8 +637,8 @@ func (m *Manager) currentStatusAt(dagRunID string, addrs ...string) (*ir.DAGRunS
 // own, then those of earlier versions, which named no data directory.
 func (m *Manager) dagSocketCandidates(dagRun ir.DAGRunRef, dag *ir.DAG) []string {
 	addrs := []string{m.SocketAddr(dagRun)}
-	// Earlier versions served the default project's own runs only.
-	if m.library || m.project != "" && !strings.EqualFold(m.project, project.DefaultName) {
+	// Earlier versions served the default namespace's own runs only.
+	if m.library || m.namespace != "" && !strings.EqualFold(m.namespace, namespace.DefaultName) {
 		return addrs
 	}
 	addrs = append(addrs, sock.LegacyAddr(dagRun.Name, dagRun.ID))
@@ -650,6 +659,42 @@ func (m *Manager) stopSocketCandidates(dagRun ir.DAGRunRef, dag *ir.DAG) []strin
 		return []string{own}
 	}
 	return m.dagSocketCandidates(dagRun, dag)
+}
+
+const (
+	// CommandsPath is the request that makes a run read its control log.
+	CommandsPath = "/commands"
+	// StepsEndedReply answers CommandsPath once no step of the run can start.
+	StepsEndedReply = "steps ended"
+)
+
+// RingRun makes the process of the DAG-run of status read its control log, which
+// holds cmd: now on this host, and with the next heartbeat on a worker. It returns
+// dagrun.ErrCommandUnsupported when that process does not take cmd, and
+// dagrun.ErrStepsEnded once no step of a run on this host can start. After any
+// other error the run can still read the log later.
+func (m *Manager) RingRun(ctx context.Context, status *ir.DAGRunStatus, cmd dagrun.Command) error {
+	if !isLocalWorkerID(status.WorkerID) {
+		if m.workerBell == nil {
+			return dagrun.ErrCommandUnsupported
+		}
+		return m.workerBell(ctx, status, cmd.Op)
+	}
+	err := sock.ErrNotSent
+	for _, addr := range m.stopSocketCandidates(status.DAGRun(), nil) {
+		var reply string
+		if reply, err = sock.NewClient(addr).RequestContext(ctx, http.MethodPost, CommandsPath, nil); errors.Is(err, sock.ErrNotSent) {
+			continue
+		}
+		switch {
+		case errors.Is(err, sock.ErrRejected):
+			return dagrun.ErrCommandUnsupported
+		case reply == StepsEndedReply:
+			return dagrun.ErrStepsEnded
+		}
+		return err
+	}
+	return err
 }
 
 func isLocalWorkerID(workerID string) bool {

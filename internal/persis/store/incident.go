@@ -26,7 +26,7 @@ var (
 	_ incident.ProviderStore = (*IncidentProviderStore)(nil)
 )
 
-// IncidentStore persists a project's incident policies and incident states in
+// IncidentStore persists a namespace's incident policies and incident states in
 // a collection, and reaches the server-wide providers through an
 // incident.ProviderStore.
 type IncidentStore struct {
@@ -65,7 +65,7 @@ func (s *IncidentStore) DeleteProvider(ctx context.Context, providerID string) e
 	return s.providers.DeleteProvider(ctx, providerID)
 }
 
-// IncidentProviderStore persists the incident providers that every project
+// IncidentProviderStore persists the incident providers that every namespace
 // shares in a collection.
 type IncidentProviderStore struct {
 	recordHelper
@@ -259,10 +259,14 @@ func incidentPolicySetID(scope incident.PolicyScope, workspaceName, dagName stri
 	case incident.PolicyScopeWorkspace:
 		return "policies/workspaces/" + hashRecordID(workspaceName), nil
 	case incident.PolicyScopeDAG:
-		return "policies/dags/" + hashRecordID(dagName), nil
+		return incidentDAGPolicySetID(dagName), nil
 	default:
 		return "", fmt.Errorf("%w: invalid incident policy scope %q", incident.ErrInvalidPolicySet, scope)
 	}
+}
+
+func incidentDAGPolicySetID(dagName string) string {
+	return "policies/dags/" + hashRecordID(dagName)
 }
 
 func incidentStateID(providerID, dedupKey string) string {

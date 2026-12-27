@@ -62,6 +62,8 @@ var (
 	WithDAGLoader = runctx.WithDAGLoader
 	// WithRootDAGRun sets the root DAG run reference for sub-DAG execution.
 	WithRootDAGRun = runctx.WithRootDAGRun
+	// WithCallPath sets how a child run came about.
+	WithCallPath = runctx.WithCallPath
 	// WithRetryPath sets a targeted child DAG retry path.
 	WithRetryPath = runctx.WithRetryPath
 	// WithIncludeDownstream records that a targeted step retry should also
@@ -74,11 +76,13 @@ var (
 	WithAttemptID = runctx.WithAttemptID
 	// WithWorkerID sets the execution host identifier.
 	WithWorkerID = runctx.WithWorkerID
-	// WithProject sets the name of the run's project.
-	WithProject = runctx.WithProject
+	// WithNamespace sets the name of the run's namespace.
+	WithNamespace = runctx.WithNamespace
+	// WithNamespaceID sets the ID of the run's namespace.
+	WithNamespaceID = runctx.WithNamespaceID
 	// WithLibrary records that the run is a run of a library DAG.
 	WithLibrary = runctx.WithLibrary
-	// WithWikiDir sets the wiki directory of the run's project.
+	// WithWikiDir sets the wiki directory of the run's namespace.
 	WithWikiDir = runctx.WithWikiDir
 	// WithTriggerType sets the DAG-run trigger type.
 	WithTriggerType = runctx.WithTriggerType
@@ -107,6 +111,9 @@ var (
 	WithDefaultEnvVars = runctx.WithDefaultEnvVars
 	// WithEnvVars sets additional execution-scoped environment variables.
 	WithEnvVars = runctx.WithEnvVars
+	// WithToolEnvs sets the variables through which steps use the tools of
+	// the DAG on this host.
+	WithToolEnvs = runctx.WithToolEnvs
 	// WithWebhookPayloadFile sets the file with the request body of a webhook run.
 	WithWebhookPayloadFile = runctx.WithWebhookPayloadFile
 	// WithInheritedEnvs sets environment entries a child run inherits from the
@@ -130,6 +137,12 @@ var (
 	WithRunStateStore = runctx.WithRunStateStore
 	// WithStateStore sets the persistent DAG state store.
 	WithStateStore = runctx.WithStateStore
+	// WithConversations sets the store of the agent conversations.
+	WithConversations = runctx.WithConversations
+	// WithAttemptLiveness sets what tells whether an attempt still runs.
+	WithAttemptLiveness = runctx.WithAttemptLiveness
+	// WithRunStatuses sets what reads the status of the root DAG-run.
+	WithRunStatuses = runctx.WithRunStatuses
 	// WithMaterializationStore sets the build materialization store.
 	WithMaterializationStore = runctx.WithMaterializationStore
 	// WithNodeSelector sets where steps with nodes find their nodes.
@@ -140,11 +153,14 @@ var (
 	WithHostKeys = runctx.WithHostKeys
 	// WithConnections sets where the run's steps get their connections.
 	WithConnections = runctx.WithConnections
+	// WithIdentitySource sets what mints the identity tokens of the run's
+	// steps.
+	WithIdentitySource = runctx.WithIdentitySource
 	// WithModelGateway sets the gateway of the run's model requests.
 	WithModelGateway = runctx.WithModelGateway
 	// WithMCPGateway sets the gateway of the MCP servers of the run's steps.
 	WithMCPGateway = runctx.WithMCPGateway
-	// WithSkillsDir sets the skills directory of the run's project.
+	// WithSkillsDir sets the skills directory of the run's namespace.
 	WithSkillsDir = runctx.WithSkillsDir
 	// WithSkillFiles sets the source of the files of the run's skills.
 	WithSkillFiles = runctx.WithSkillFiles

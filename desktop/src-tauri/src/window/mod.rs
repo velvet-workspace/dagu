@@ -19,6 +19,8 @@
 //! This module also runs the app: the window, the tray and Settings of
 //! [`crate::tray`], and the startup of [`crate::startup`].
 
+#[cfg(target_os = "macos")]
+pub(crate) mod activation;
 mod downloads;
 mod http;
 #[cfg_attr(unix, path = "os_unix.rs")]
@@ -87,14 +89,15 @@ const PATH_SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'_')
     .remove(b'~');
 
-/// The project whose runs the app follows (crate::runs). A link names it, so
-/// that the UI opens the run there whichever project the user chose.
-const RUN_PROJECT: &str = "default";
+/// The namespace whose runs the app follows (crate::runs). A link names it,
+/// so that the UI opens the run there whichever namespace the user chose.
+const RUN_NAMESPACE: &str = "default";
 /// The node whose runs the app follows. A run link names it, so that the UI
 /// reads the run there whichever node the user chose.
 const RUN_NODE: &str = "local";
-/// The tab of a run page that shows its approval.
-const APPROVAL_TAB: &str = "approval";
+/// What a run link asks the UI to show: the step that waits or failed, as
+/// the run is when the link opens.
+const RUN_FOCUS: &str = "attention";
 
 /// Goes to the page __PATH__ as a link of the UI does, without a reload that
 /// would lose unsaved edits. React Router reads the entry it finds on
@@ -136,11 +139,18 @@ pub(crate) fn run(hidden: bool) {
             }))
             .plugin(crate::update::plugin())
             .setup(move |app| {
-                crate::update::setup(app.handle());
+                let installed = crate::update::setup(app.handle());
                 STARTED.get_or_init(Instant::now);
+                // A restart for an update leaves the window as it was.
+                let hidden = installed.as_ref().map_or(hidden, |update| !update.window);
                 // Without a tray, nothing but the window shows the app.
-                if !tray::setup(app.handle()) || !hidden {
+                let hidden = tray::setup(app.handle()) && hidden;
+                if !hidden {
                     show(app.handle());
+                }
+                #[cfg(target_os = "macos")]
+                if hidden {
+                    activation::accessory();
                 }
                 crate::notify::setup(app.handle());
                 crate::runs::watch(app.handle());
@@ -200,7 +210,11 @@ pub(crate) fn build(builder: tauri::Builder<Wry>) -> App<Wry> {
             tray::settings::show_shortcuts,
             crate::i18n::read_messages,
             crate::i18n::set_locale,
-            crate::tray::update_app,
+            crate::update::update_app,
+            crate::update::show_update,
+            crate::update::follow_update,
+            crate::update::leave_update,
+            crate::update::dismiss_update,
             crate::notify::read_notifications,
             crate::notify::set_up_notifications,
             crate::notify::set_notified,
@@ -221,6 +235,7 @@ pub(crate) fn build(builder: tauri::Builder<Wry>) -> App<Wry> {
         .on_page_load(move |webview, payload| {
             if matches!(payload.event(), PageLoadEvent::Started) {
                 loading.close_page(webview.label());
+                crate::update::leave(webview.app_handle(), webview.label());
                 return;
             }
             #[cfg(windows)]
@@ -236,6 +251,7 @@ pub(crate) fn build(builder: tauri::Builder<Wry>) -> App<Wry> {
             }
             if matches!(event, WindowEvent::Destroyed) {
                 closing.close_page(window.label());
+                crate::update::leave(window.app_handle(), window.label());
             }
         })
         .build(tauri::generate_context!())
@@ -297,16 +313,13 @@ pub(crate) fn show(app: &AppHandle) {
 }
 
 /// Shows the page of the run dag_run_id of the DAG name in the window of
-/// Dagu, at its approval with approval.
-pub(crate) fn show_run(app: &AppHandle, name: &str, dag_run_id: &str, approval: bool) {
-    let mut page = format!(
-        "/dag-runs/{}/{}?project={RUN_PROJECT}&remoteNode={RUN_NODE}",
+/// Dagu, at the step that needs the user.
+pub(crate) fn show_run(app: &AppHandle, name: &str, dag_run_id: &str) {
+    let page = format!(
+        "/dag-runs/{}/{}?namespace={RUN_NAMESPACE}&remoteNode={RUN_NODE}&focus={RUN_FOCUS}",
         utf8_percent_encode(name, PATH_SEGMENT),
         utf8_percent_encode(dag_run_id, PATH_SEGMENT)
     );
-    if approval {
-        page.push_str(&format!("&tab={APPROVAL_TAB}"));
-    }
     show_page(app, &page);
 }
 
@@ -314,7 +327,7 @@ pub(crate) fn show_run(app: &AppHandle, name: &str, dag_run_id: &str, approval: 
 pub(crate) fn show_activity(app: &AppHandle) {
     // The overview at / opens the tab the user last chose, which may not
     // list runs.
-    show_page(app, &format!("/dashboard?project={RUN_PROJECT}"));
+    show_page(app, &format!("/dashboard?namespace={RUN_NAMESPACE}"));
 }
 
 /// Shows page, a path under the base path of the server, in the window of
@@ -371,9 +384,7 @@ pub(crate) fn present(
     };
     // Restore the Dock, app switcher and menu before requesting focus.
     #[cfg(target_os = "macos")]
-    window
-        .app_handle()
-        .set_activation_policy(tauri::ActivationPolicy::Regular)?;
+    window.run_on_main_thread(activation::regular)?;
     let _ = window.unminimize();
     let _ = window.show();
     let _ = window.set_focus();
@@ -394,6 +405,13 @@ pub(crate) fn is_open(app: &AppHandle) -> bool {
     app.webview_windows()
         .keys()
         .any(|label| label.starts_with(LABEL_PREFIX))
+}
+
+/// Reports whether a window of Dagu has the focus.
+pub(crate) fn is_focused(app: &AppHandle) -> bool {
+    app.webview_windows().iter().any(|(label, window)| {
+        label.starts_with(LABEL_PREFIX) && window.is_focused().unwrap_or(false)
+    })
 }
 
 /// Loads the page of each window of Dagu again.

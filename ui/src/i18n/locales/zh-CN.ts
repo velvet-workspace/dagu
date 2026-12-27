@@ -3,13 +3,17 @@
 
 import { backfillMessages } from '@/features/backfills/messages';
 import { addWorkerMessages } from '@/features/workers/add-worker/messages';
+import { workerScreenMessages } from '@/features/workers/screens/messages';
+import { identityMessages } from '@/features/identities/messages';
 import { mcpClientMessages } from '@/features/mcp-clients/messages';
 import { workspaceMessages } from '@/features/workflow-workspace/messages';
 import { connectionMessages } from '@/pages/connections/messages';
 import { libraryMessages } from '@/pages/library/messages';
 import { skillMessages } from '@/pages/skills/messages';
+import { sandboxMessages } from '@/pages/sandboxes/messages';
+import { terminalMessages } from '@/features/terminal/messages';
 import { gitSyncMessages } from '@/pages/git-sync/messages';
-import { projectMessages } from '@/pages/projects/messages';
+import { namespaceMessages } from '@/pages/namespaces/messages';
 import { inventoryMessages } from '@/pages/nodes/inventories/messages';
 import { nodeTestMessages, workerNodeMessages } from '@/pages/nodes/messages';
 import { workerAdminMessages } from '@/features/workers/messages';
@@ -76,7 +80,7 @@ export const baseChinese = {
     '只有管理员可以更改或测试本地命令通道。',
   'This server does not run local commands. Enable permissions.write_dags and permissions.run_dags to deliver to this channel.':
     '此服务器不运行本地命令。启用 permissions.write_dags 和 permissions.run_dags 后才能向此通道发送通知。',
-  'Set the rules of the selected project.': '设置所选项目的规则。',
+  'Set the rules of the selected namespace.': '设置所选命名空间的规则。',
   'Set Global defaults and workspace overrides.':
     '设置全局默认规则和工作区覆盖规则。',
   'Manage Slack, email, webhook, Telegram, and local command destinations.':
@@ -157,7 +161,7 @@ export const baseChinese = {
     '每个通道一条规则，可为每个目标选择多个事件。',
   'All changes saved': '所有更改已保存',
   'Rules take effect after saving.': '规则将在保存后生效。',
-  'Project rules saved': '项目规则已保存',
+  'Namespace rules saved': '命名空间规则已保存',
   'Global rules saved': '全局规则已保存',
   'Workspace rules saved': '工作区规则已保存',
   'Workspace now inherits Global rules': '工作区现已继承全局规则',
@@ -314,6 +318,8 @@ export const baseChinese = {
   Apply: '应用',
   Approval: '审批',
   Approve: '批准',
+  'Approve: {step}': '批准: {step}',
+  'Approving...': '正在批准...',
   'Approved by:': '审批人:',
   'Are you sure you want to': '您确定要',
   'Are you sure you want to delete': '确定要删除吗：',
@@ -471,8 +477,8 @@ export const baseChinese = {
   Connection: '连接',
   'Connection disabled': '连接已禁用',
   Connections: '连接',
-  'Connections are configured once, then selected by project or workflow incident routing.':
-    '连接只需配置一次，随后通过项目或工作流事件路由进行选择。',
+  'Connections are configured once, then selected by namespace or workflow incident routing.':
+    '连接只需配置一次，随后通过命名空间或工作流事件路由进行选择。',
   'Connections are configured once, then selected by Global, workspace, or workflow incident routing.':
     '连接只需配置一次，随后通过全局、工作区或工作流事件路由进行选择。',
   'console.dagu.sh': 'console.dagu.sh',
@@ -487,14 +493,15 @@ export const baseChinese = {
   'Copy message': '复制消息',
   'Copy URL': '复制 URL',
   'Copy value': '复制值',
+  'Copy value for {name}': '复制 {name} 的值',
   'Copy YAML': '复制 YAML',
   'Correlation ID': '关联 ID',
   'CPU Usage': 'CPU 使用',
   Create: '创建',
   'Create a channel before adding notification routes.':
     '在添加通知路由之前，请先创建频道。',
-  'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then project.':
-    '仅当此工作流需要不同的事件或目标时，才创建工作流覆盖。生效顺序为工作流，然后是项目。',
+  'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then namespace.':
+    '仅当此工作流需要不同的事件或目标时，才创建工作流覆盖。生效顺序为工作流，然后是命名空间。',
   'Create a workflow override only when this workflow needs different events or destinations. The effective order is workflow, then workspace, then Global.':
     '仅当此工作流需要不同的事件或目标时，才创建工作流覆盖。生效顺序为工作流，然后是工作区，最后是全局。',
   'Create an incoming-webhook Workflow in Teams, select its destination, save it, and copy the generated URL. Dagu sends the compatible MessageCard format automatically.':
@@ -557,6 +564,7 @@ export const baseChinese = {
   'DAGRun is queued for execution': 'DAG 运行已加入执行队列',
   'Execution was aborted': '执行已中止',
   'Waiting for manual action': '等待手动操作',
+  'Waiting for a worker': '正在等待 Worker',
   'Execution was rejected': '执行已被拒绝',
   Workflow: '工作流',
   DAGs: 'DAG 列表',
@@ -657,7 +665,9 @@ export const baseChinese = {
   'Double-click: Navigate to sub dagRun': '双击：导航到子 DAG 运行',
   Download: '下载',
   'Download full log': '下载完整日志',
-  'Downstream steps keep their current status.': '下游步骤保持当前状态。',
+  'Could not request download': '无法请求下载',
+  'Downstream steps keep their current status. If any of them is aborted, the run does not succeed.':
+    '下游步骤保持当前状态。如果其中有步骤已中止，本次运行不会成功。',
   'Due now': '即将到期',
   Duration: '持续时间',
   'Duration:': '持续时间：',
@@ -676,8 +686,8 @@ export const baseChinese = {
   'Edit workflow': '编辑工作流',
   Edited: '已编辑',
   'Effective Inherited Routes': '生效的继承路由',
-  'Effective order is workflow, then project.':
-    '生效顺序为工作流，然后是项目。',
+  'Effective order is workflow, then namespace.':
+    '生效顺序为工作流，然后是命名空间。',
   'Effective order is workflow, workspace, then Global.':
     '生效顺序为工作流、工作区，然后是全局。',
   'Eligible steps execute and replace their materializations only after success.':
@@ -702,6 +712,7 @@ export const baseChinese = {
     '请输入新 Wiki 页面的路径。目录请使用 /。',
   'Enter a search term and press Enter or click Search':
     '输入搜索词并按回车或点击搜索',
+  'Enter {field}': '输入 {field}',
   'Enter a custom run ID': '输入自定义运行 ID',
   'Enter your license or trial key to activate Dagu features. You can obtain a key from':
     '输入您的许可证或试用密钥以激活 Dagu 功能。您可以从以下位置获取密钥：',
@@ -733,6 +744,8 @@ export const baseChinese = {
   Examples: '示例',
   'Execute permission is required to answer or restart this session.':
     '回答或重启此会话需要执行权限。',
+  'Execute permission is required to act on this approval.':
+    '处理此批准需要执行权限。',
   'Execute permission is required to complete this task.':
     '完成此任务需要执行权限。',
   Execution: '执行',
@@ -755,6 +768,11 @@ export const baseChinese = {
   failed: '失败',
   Failed: '失败',
   'Failed audit entries': '失败的审计条目',
+  'Failed to approve step': '无法批准步骤',
+  'Failed to reject the run': '无法拒绝运行',
+  'Failed to retry step': '无法重试步骤',
+  'Failed to complete the human task.': '无法完成人工任务。',
+  'Failed to push back the human task.': '无法退回人工任务。',
   'Failed to load DAG run details': '加载 DAG 运行详情失败',
   'Failed to load DAG spec:': '加载 DAG 规范失败：',
   'Failed to load data': '加载数据失败',
@@ -808,14 +826,14 @@ export const baseChinese = {
   'Generate HMAC': '生成 HMAC',
   'Git Sync': 'Git 同步',
   Global: '全局',
-  '{project} project defaults inherited by its workflows':
-    '{project} 项目的默认设置，由其工作流继承',
-  'Choose where the {project} project sends workflow updates, and when.':
-    '选择 {project} 项目将工作流通知发送到哪里，以及何时发送。',
-  'Manage the environment profiles and secret references that runs in the {project} project use.':
-    '管理 {project} 项目中的运行使用的环境配置文件和密钥引用。',
-  'The secret ref belongs to project {project}.':
-    '该密钥引用属于项目 {project}。',
+  '{namespace} namespace defaults inherited by its workflows':
+    '{namespace} 命名空间的默认设置，由其工作流继承',
+  'Choose where the {namespace} namespace sends workflow updates, and when.':
+    '选择 {namespace} 命名空间将工作流通知发送到哪里，以及何时发送。',
+  'Manage the environment profiles and secret references that runs in the {namespace} namespace use.':
+    '管理 {namespace} 命名空间中的运行使用的环境配置文件和密钥引用。',
+  'The secret ref belongs to namespace {namespace}.':
+    '该密钥引用属于命名空间 {namespace}。',
   'Global defaults inherited by all workflows': '所有工作流继承的全局默认值',
   'Global rules apply by default. Workspace and workflow settings override them only when configured.':
     '默认应用全局规则。仅当配置了工作区和工作流设置时，它们才会覆盖全局规则。',
@@ -840,7 +858,6 @@ export const baseChinese = {
   'Hide events': '隐藏事件',
   History: '历史',
   'Connection: {id}': '连接：{id}',
-  'Command: {command}': '命令：{command}',
   'N/A': '无',
   '{key}: {count} item': '{key}：{count} 项',
   '{key}: {count} items': '{key}：{count} 项',
@@ -853,13 +870,18 @@ export const baseChinese = {
   '{count} queues': '{count} 个队列',
   worker: '个 Worker',
   task: '任务',
-  '({count} up)': '（{count} 个在线）',
   '{count} item': '{count} 项',
   '{count} items': '{count} 项',
   '{count} match shown': '显示 {count} 处匹配',
   '{count} matches shown': '显示 {count} 处匹配',
   'Pulled {synced}, removed {deleted}':
     '已拉取 {synced} 项，已移除 {deleted} 项',
+  'Suspended, as renames of a suspended DAG: {names}':
+    '已作为已暂停 DAG 的重命名而暂停：{names}',
+  'Not suspended, since another DAG has the new name of a suspended DAG: {names}':
+    '未暂停，因为另一个 DAG 已使用被暂停 DAG 的新名称：{names}',
+  'Webhooks still point to the old names of renamed DAGs: {names}. Create new ones and give senders their URLs.':
+    'Webhook 仍指向重命名前的 DAG 名称：{names}。请创建新的 Webhook，并将其 URL 告知发送方。',
   'Published {item}': '已发布 {item}',
   'Published {count} item': '已发布 {count} 项',
   'Published {count} items': '已发布 {count} 项',
@@ -904,6 +926,16 @@ export const baseChinese = {
     '在此工作流覆盖存在期间，继承的规则不会被使用。请添加频道或重置以继承。',
   'Inline preview is truncated. Use Copy or Download for the full file.':
     '内联预览已截断。使用复制或下载获取完整文件。',
+  '{count} changed file': '{count} 个已更改的文件',
+  '{count} changed files': '{count} 个已更改的文件',
+  'New file': '新文件',
+  'Deleted file': '已删除的文件',
+  'Renamed file': '已重命名的文件',
+  'Copied file': '已复制的文件',
+  'Binary file': '二进制文件',
+  Executable: '可执行',
+  'Symbolic link': '符号链接',
+  Submodule: '子模块',
   'Inputs:': '输入：',
   'Inspect step': '检查步骤',
   'Interactive shell connection to local server as':
@@ -1106,7 +1138,7 @@ export const baseChinese = {
   'No path information available': '无可用路径信息',
   'No profile': '无配置',
   'No profiles found.': '未找到配置文件。',
-  'No project roles': '无项目角色',
+  'No namespace roles': '无命名空间角色',
   'No workspace roles': '无工作区角色',
   'No queued items in this queue.': '此队列中没有排队项。',
   'No remote nodes configured': '未配置远程节点',
@@ -1172,9 +1204,21 @@ export const baseChinese = {
   'No Wiki pages reference this DAG yet.': '还没有 Wiki 页面引用此 DAG。',
   'No Wiki pages yet.': '还没有百科页面',
   'No workers connected': '暂无连接的 Worker',
+  'Late heartbeat': '心跳延迟',
+  'Not responding': '无响应',
+  Standby: '待命',
+  'Older version': '旧版本',
+  'Newer version': '新版本',
+  'Default namespace only': '仅默认命名空间',
+  Platform: '平台',
+  'Last heartbeat': '最近心跳',
+  '{running} of {total}': '{running} / {total}',
+  '{running} of {total} running': '{running} / {total} 运行中',
+  '{count} not responding': '{count} 个无响应',
+  'Details of {name}': '{name} 的详情',
   'Version not reported': '未报告版本',
   'older than the server': '比服务器旧',
-  'gets only default-project runs': '只接收默认项目的运行',
+  'gets only default-namespace runs': '只接收默认命名空间的运行',
   'newer than the server': '比服务器新',
   '{count} worker runs an older Dagu version than the server.':
     '{count} 个 Worker 运行的 Dagu 版本比服务器旧。',
@@ -1307,6 +1351,7 @@ export const baseChinese = {
   'Lifecycle handlers': '生命周期处理器',
   'Copy run ID': '复制运行 ID',
   'Run ID copied to clipboard': '运行 ID 已复制到剪贴板',
+  'Please fill in all required fields': '请填写所有必填字段',
   'Please check the following errors:': '请检查以下错误：',
   pollers: '轮询器',
   Port: '端口',
@@ -1384,6 +1429,7 @@ export const baseChinese = {
   rejected: '已拒绝',
   Rejected: '已拒绝',
   'Rejected by:': '拒绝者:',
+  'Rejecting...': '正在拒绝...',
   'Rejection reason (optional)': '拒绝原因（可选）',
   'Relative path without .md extension. Use / for directories.':
     '不带 .md 扩展名的相对路径。目录请使用 /。',
@@ -1497,14 +1543,14 @@ export const baseChinese = {
   '{name} was added but is not connected yet.': '已添加 {name}，但尚未连接。',
   'Only a manager of this workspace adds or reconnects connections.':
     '只有此工作区的管理者可以添加或重新连接连接。',
-  'Only a manager of this project adds or reconnects connections.':
-    '只有此项目的管理者可以添加或重新连接连接。',
+  'Only a manager of this namespace adds or reconnects connections.':
+    '只有此命名空间的管理者可以添加或重新连接连接。',
   "Couldn't load the connections.": '无法加载连接。',
   'Edit the other fields in YAML': '请在 YAML 中编辑其他字段',
-  'Project default ({name})': '项目默认值 ({name})',
+  'Namespace default ({name})': '命名空间默认值 ({name})',
   "The CLI's own sign-in": 'CLI 自己的登录',
   "No connection: the step's provider settings": '无连接：步骤自己的提供商设置',
-  'Project default model ({model})': '项目默认模型 ({model})',
+  'Namespace default model ({model})': '命名空间默认模型 ({model})',
   'Choose a model': '选择模型',
   'Search models': '搜索模型',
   'No matching models': '没有匹配的模型',
@@ -1661,7 +1707,7 @@ export const baseChinese = {
   'No error recorded': '未记录错误',
   'Run of {time}': '{time} 的运行',
   'Backfill {id}': '回填 {id}',
-  'This run belongs to project {project}': '此运行属于项目 {project}',
+  'This run belongs to namespace {namespace}': '此运行属于命名空间 {namespace}',
   Slot: '时段',
   'the latest fire': '最近一次触发',
   'from the clock': '取自当前时间',
@@ -1799,8 +1845,8 @@ export const baseChinese = {
   'Remove incident connection': '移除事件连接',
   'Remove the license from this machine and return to community mode.':
     '从此机器移除许可证并返回社区模式。',
-  'Remove this workflow override and inherit the project notification rules?':
-    '移除此工作流覆盖并继承项目通知规则？',
+  'Remove this workflow override and inherit the namespace notification rules?':
+    '移除此工作流覆盖并继承命名空间通知规则？',
   'Remove this workflow override and inherit workspace or Global notification rules?':
     '移除此工作流覆盖并继承工作区或全局通知规则？',
   Rename: '重命名',
@@ -1832,6 +1878,8 @@ export const baseChinese = {
   'Resize step details': '调整步骤详情大小',
   'Maximize panel': '最大化面板',
   'Restore panel': '还原面板',
+  'Full screen': '全屏',
+  'Exit full screen': '退出全屏',
   'Resize sub-run view': '调整子运行视图大小',
   'Resize workflow view': '调整工作流视图大小',
   'Cmd/Ctrl+Click for new tab': 'Cmd/Ctrl+点击在新标签页打开',
@@ -1875,15 +1923,41 @@ export const baseChinese = {
   'Retry loading more': '重试加载更多',
   'Retry queue': '重试队列',
   'Retry request accepted': '已接受重试请求',
+  'Only a failed step can be retried while its run is running.':
+    '运行中仅可重试失败的步骤。',
+  'Only a failed step can be set by hand while its run is running.':
+    '运行中仅可手动设置失败步骤的状态。',
+  'This router failed to choose its next steps, so it cannot be set by hand while its run is running.':
+    '此路由器未能选定后续步骤，因此运行中无法手动设置其状态。',
+  'This server runs an older version of Dagu, so the step can be retried once the run ends.':
+    '此服务器运行的是旧版 Dagu，因此该步骤只能在运行结束后重试。',
+  'The outputs of this step could not be loaded.': '无法加载此步骤的输出。',
+  'Success publishes these values. They are stored as plain text.':
+    '设为“成功”会发布这些值。它们以明文保存。',
+  'Read by {readers}': '读取方：{readers}',
+  'Read by {readers}. No value yet.': '读取方：{readers}。还没有值。',
+  'The stored value is kept': '保留已保存的值',
+  'workflow outputs': '工作流输出',
+  'The steps that this failure blocked run after it.':
+    '因此次失败而被阻断的步骤将随后运行。',
+  'This retry is no longer available. Close this dialog and check the run.':
+    '此重试已不可用。请关闭此对话框并检查运行。',
   'Retry scope': '重试范围',
   'Retry selected': '重试所选',
   'Retry step': '重试步骤',
+  'Retry: {step}': '重试: {step}',
   'Retry this step?': '重试此步骤？',
-  'Retry unavailable while the DAG run is running.':
-    'DAG 运行正在运行，无法重试。',
-  'Retry unavailable while the root DAG run is running.':
-    '顶层 DAG 运行正在运行，无法重试。',
   'Retrying...': '正在重试...',
+  Hold: '搁置',
+  Release: '放行',
+  'On hold': '已搁置',
+  'Hold set': '已设置搁置',
+  'On hold by {name}': '由 {name} 搁置',
+  'Hold set by {name}': '由 {name} 设置搁置',
+  'The step does not start until it is released. Other steps go on.':
+    '放行前此步骤不会启动。其他步骤继续运行。',
+  'The step can start again.': '此步骤可以再次启动。',
+  'Failed to change the hold': '无法更改搁置状态',
   'Reuse previous output': '重用上次输出',
   Revert: '还原',
   'Revert to last saved version': '还原到上次保存的版本',
@@ -2178,8 +2252,8 @@ export const baseChinese = {
     '此工作流不在所选工作区中。',
   'This workflow override has no destinations. Inherited rules are not used while the override exists.':
     '此工作流覆盖没有目标。在覆盖存在期间，继承的规则不会被使用。',
-  'This workflow override replaces the project rules for future runs. Send test verifies delivery now.':
-    '此工作流覆盖将替换未来运行的项目规则。发送测试以立即验证投递。',
+  'This workflow override replaces the namespace rules for future runs. Send test verifies delivery now.':
+    '此工作流覆盖将替换未来运行的命名空间规则。发送测试以立即验证投递。',
   'This workflow override replaces workspace and Global rules for future runs. Send test verifies delivery now.':
     '此工作流覆盖将替换未来运行的工作区和全局规则。发送测试以立即验证投递。',
   'This DAG uses': '此 DAG 使用',
@@ -2198,6 +2272,10 @@ export const baseChinese = {
     '此作用域使用下一个已配置的父级路由。',
   'This starts a new conversation and retries this step with its original prompt. The previous conversation is retained until this DAG run is deleted. Files already changed in the workspace are not reverted.':
     '这将开始新的对话，并使用原始提示重试此步骤。之前的对话将保留，直到删除此 DAG 运行。工作区中已修改的文件不会被还原。',
+  'Runs this step again, then waits for approval again.':
+    '再次运行此步骤，然后重新等待批准。',
+  'Runs {step} and every step that depends on it again, then waits for approval again.':
+    '再次运行 {step} 及所有依赖它的步骤，然后重新等待批准。',
   'This step and all downstream steps': '此步骤及所有下游步骤',
   'This step only': '仅此步骤',
   'This webhook currently accepts the existing token only. HMAC signing is off until you enable it.':
@@ -2518,7 +2596,7 @@ export const baseChinese = {
   '{title} column': '{title}列',
   '{workspace} overrides layered on top of global defaults':
     '{workspace} 的覆盖配置叠加在全局默认值之上',
-  '{project} project': '{project} 项目',
+  '{namespace} namespace': '{namespace} 命名空间',
   '{workspace} workspace': '{workspace} 工作区',
   '{workspace} override': '{workspace} 覆盖配置',
   'Actions for {name}': '{name} 的操作',
@@ -2580,7 +2658,7 @@ export const baseChinese = {
   'Reschedule {count} Run': '重新调度 {count} 个 DAG 运行',
   'Reschedule {count} Runs': '重新调度 {count} 个 DAG 运行',
   'Reset Password for {username}': '重置 {username} 的密码',
-  'Resolved during a run ({count})': '运行时解析（{count}）',
+  'May resolve during a run ({count})': '可能在运行期间解析（{count}）',
   'Retry {count} Run': '重试 {count} 个 DAG 运行',
   'Retry {count} Runs': '重试 {count} 个 DAG 运行',
   'Reuse previous output for {step}': '复用 {step} 的上次输出',
@@ -2593,6 +2671,9 @@ export const baseChinese = {
   'Step references its own output': '步骤引用了自己的输出',
   'Sibling Properties ({count})': '同级属性（{count}）',
   'Step id does not exist': '步骤 ID 不存在',
+  'Step property does not exist': '步骤属性不存在',
+  'Param is not declared': '参数未声明',
+  'Step does not depend on the referenced step': '步骤未依赖所引用的步骤',
   'Supporting files': '支持文件',
   'A2A publishing file': 'A2A 发布文件',
   'A2A publishing files': 'A2A 发布文件',
@@ -2748,7 +2829,7 @@ export const baseChinese = {
   'Retrying steps': '重试中的步骤',
   'Failed steps': '失败的步骤',
   'Partial Success': '部分成功',
-  '{project} project rules': '{project} 项目规则',
+  '{namespace} namespace rules': '{namespace} 命名空间规则',
   'Global rules': '全局规则',
   '{workspace} workspace rules': '{workspace} 工作区规则',
   'No events': '无事件',
@@ -2918,8 +2999,8 @@ export const baseChinese = {
   'Run status': '运行状态',
   'Error messages': '错误消息',
   'Dagu sends no telemetry.': 'Dagu 不发送遥测数据。',
-  'Get an email when a workflow fails or this server goes down. Free for one server.':
-    '工作流失败或此服务器宕机时发送邮件通知。一台服务器免费。',
+  'Get an email when a workflow fails or this server goes down. Free for up to 3 servers.':
+    '工作流失败或此服务器宕机时发送邮件通知。最多 3 台服务器免费。',
   'Remote MCP through Dagu Cloud': '通过 Dagu Cloud 的远程 MCP',
   'Remote MCP': '远程 MCP',
   'Remote MCP role': '远程 MCP 角色',
@@ -2950,8 +3031,8 @@ export const baseChinese = {
   "Dagu Cloud emails alerts to the workspace's owners and admins.":
     'Dagu Cloud 会通过电子邮件向工作区的所有者和管理员发送告警。',
   'Dagu Cloud alerts': 'Dagu Cloud 告警',
-  'Watches this server from outside and alerts you when it goes down or a workflow fails. Free for one server.':
-    '从外部监控此服务器，在其宕机或工作流失败时通知你。一台服务器免费。',
+  'Watches this server from outside and alerts you when it goes down or a workflow fails. Free for up to 3 servers.':
+    '从外部监控此服务器，在其宕机或工作流失败时通知你。最多 3 台服务器免费。',
   'This server reports nothing to Dagu Cloud, so Dagu Cloud sends no alerts.':
     '此服务器未向 Dagu Cloud 报告任何内容，因此 Dagu Cloud 不会发送告警。',
   'Alerts when this server goes down. Report run status to also get failed workflows.':
@@ -3139,6 +3220,40 @@ export const baseChinese = {
   '{count} more sub-runs are waiting': '还有 {count} 个子运行正在等待',
   'Action required': '需要处理',
   'An agent is waiting for an answer.': '有代理正在等待回答。',
+  Send: '发送',
+  'Message to {step}': '发给 {step} 的消息',
+  'The chat has ended.': '聊天已结束。',
+  'Continue to {step}': '继续执行 {step}',
+  Continue: '继续',
+  'Finish chat': '完成聊天',
+  'Ask for a change': '请求修改',
+  'Back to chat': '返回聊天',
+  'Back to approval': '返回审批',
+  'You cannot come back to the chat after this.': '此后将无法返回聊天。',
+  'The chat goes on with your message.': '发送消息后聊天将继续。',
+  'Finish without answering': '不回答并结束',
+  'The last reply is the result of this step.': '最后一条回复就是此步骤的结果。',
+  'The last reply becomes {output}.': '最后一条回复将成为 {output}。',
+  'You can send the next message after the reply.': '收到回复后即可发送下一条消息。',
+  'The agent continues after your answer.': '您回答后代理将继续。',
+  'Answer the question': '回答问题',
+  'Or ask for a change': '或要求修改',
+  'Working on the reply': '正在生成回复',
+  'Message saved. Waits for a worker': '消息已保存。正在等待 Worker',
+  'Message saved. Waits for a worker with {selector}':
+    '消息已保存。正在等待带有 {selector} 的 Worker',
+  'Step prompt': '步骤提示词',
+  'System prompt': '系统提示词',
+  'Tool result': '工具结果',
+  '{count} tokens': '{count} 个 token',
+  '{step} continues the conversation': '{step} 继续此对话',
+  '{step} is waiting for your reply.': '{step} 正在等待您的回复。',
+  'Chat: {step}': '聊天：{step}',
+  Reply: '回复',
+  'Failed to send the message': '发送消息失败',
+  'Failed to end the chat': '结束聊天失败',
+  'Execute permission is required to chat with this step.':
+    '与此步骤聊天需要执行权限。',
   'Queue wait': '排队等待',
   Manual: '手动',
   'Sub-DAG': '子工作流',
@@ -3188,7 +3303,7 @@ export const baseChinese = {
   'Dagu Cloud': 'Dagu Cloud',
   'Notification channel': '通知渠道',
   'Local MCP': '本地 MCP',
-  'Free for one server': '一台服务器免费',
+  'Free for up to 3 servers': '最多 3 台服务器免费',
   'Paid plan or trial': '付费计划或试用',
   'Watches this server from outside: alerts when it goes down or a workflow fails.':
     '从外部监控此服务器，在其宕机或工作流失败时发出通知。',
@@ -3204,8 +3319,8 @@ export const baseChinese = {
   'Remote MCP status unavailable': '无法获取远程 MCP 状态',
   Access: '访问',
   Approvals: '审批',
-  'Let MCP calls complete human tasks. Needs the Operator or Developer role.':
-    '允许 MCP 调用完成人工任务。需要“操作员”或“开发者”角色。',
+  'Let MCP calls complete human tasks, release held steps, and set step status. Needs the Operator or Developer role.':
+    '允许 MCP 调用完成人工任务、放行已搁置的步骤以及更改步骤状态。需要“操作员”或“开发者”角色。',
   On: '开启',
   'cloud.remote_access and cloud.remote_approvals in the server configuration set these. Change them there and restart Dagu.':
     '服务器配置中的 cloud.remote_access 和 cloud.remote_approvals 设置了这些选项。请在配置中更改并重启 Dagu。',
@@ -3278,6 +3393,26 @@ export const baseChinese = {
   'Update available: v{current} → {latest} {guideLink} · {updateNow}':
     '有可用更新：v{current} → {latest} {guideLink} · {updateNow}',
   'Update now': '立即更新',
+  'Checking for updates…': '正在检查更新…',
+  'Downloading Dagu Desktop {version}': '正在下载 Dagu Desktop {version}',
+  'Download progress': '下载进度',
+  'Dagu Desktop {version} is ready': 'Dagu Desktop {version} 已就绪',
+  'Restart to update. Runs in progress keep running.':
+    '重启即可更新。进行中的运行会继续。',
+  'Restart to update': '重启以更新',
+  Later: '稍后',
+  "What's new": '新功能',
+  'Discard and restart': '放弃并重启',
+  'This page has unsaved changes. The restart discards them.':
+    '此页面有未保存的更改。重启会放弃这些更改。',
+  'Installing Dagu Desktop {version}…': '正在安装 Dagu Desktop {version}…',
+  'Dagu Desktop restarts by itself when it is done.':
+    '完成后 Dagu Desktop 会自动重启。',
+  'Dagu Desktop is up to date': 'Dagu Desktop 已是最新版本',
+  'Version {version}': '版本 {version}',
+  'Dagu Desktop was not updated': 'Dagu Desktop 未能更新',
+  'Dagu Desktop was updated to {version}': 'Dagu Desktop 已更新到 {version}',
+  Hide: '隐藏',
   'The update did not start: {error}': '更新未能开始：{error}',
   'Update Dagu': '更新 Dagu',
   'Dagu downloads {latest}, verifies its checksum, replaces its binary, and restarts. The restart also ends runs in progress.':
@@ -3461,8 +3596,8 @@ export const baseChinese = {
   'A service account holds at most 10 keys. Delete one of its keys to create another.':
     '一个服务账号最多有 10 个密钥。请先删除一个密钥再创建新的。',
   'An API key with this name already exists.': '已存在同名的 API 密钥。',
-  'Only an admin can give a service account a server-wide role, a workspace grant, or a grant on a project you do not manage.':
-    '只有管理员可以为服务账号授予全局角色、工作区权限或你不管理的项目的权限。',
+  'Only an admin can give a service account a server-wide role, a workspace grant, or a grant on a namespace you do not manage.':
+    '只有管理员可以为服务账号授予全局角色、工作区权限或你不管理的命名空间的权限。',
   'The request failed.': '请求失败。',
   'Edit service account': '编辑服务账号',
   'Create service account': '创建服务账号',
@@ -3512,15 +3647,19 @@ export const chinese = {
   ...workspaceMessages['zh-CN'],
   ...backfillMessages['zh-CN'],
   ...addWorkerMessages['zh-CN'],
+  ...workerScreenMessages['zh-CN'],
   ...mcpClientMessages['zh-CN'],
   ...nodeTestMessages['zh-CN'],
   ...workerNodeMessages['zh-CN'],
   ...workerAdminMessages['zh-CN'],
   ...inventoryMessages['zh-CN'],
   ...connectionMessages['zh-CN'],
-  ...projectMessages['zh-CN'],
+  ...identityMessages['zh-CN'],
+  ...namespaceMessages['zh-CN'],
   ...libraryMessages['zh-CN'],
   ...skillMessages['zh-CN'],
+  ...sandboxMessages['zh-CN'],
+  ...terminalMessages['zh-CN'],
   ...gitSyncMessages['zh-CN'],
   ...baseChinese,
 } as const satisfies Record<StaticMessage, string>;

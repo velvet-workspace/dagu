@@ -51,6 +51,7 @@ const CATEGORIES = [
   { value: 'mcp', label: 'MCP' },
   { value: 'secret', label: 'Secret' },
   { value: 'connection', label: 'Connection' },
+  { value: 'sandbox', label: 'Sandbox' },
   { value: 'workspace', label: 'Workspace' },
   { value: 'system', label: 'System' },
 ];
@@ -146,10 +147,9 @@ export default function AuditLogsPage() {
   const { ts } = useI18n();
   const config = useConfig();
   // While connections are off, the filter does not offer them.
-  const categories =
-    config.connectionsEnabled === true
-      ? CATEGORIES
-      : CATEGORIES.filter((item) => item.value !== 'connection');
+  const categories = CATEGORIES.filter(
+    (item) => item.value !== 'connection' || config.connectionsEnabled === true
+  );
   const canViewAuditLogs = useCanViewAuditLogs();
   const appBarContext = useContext(AppBarContext);
   const [entries, setEntries] = useState<AuditEntry[]>([]);
@@ -581,11 +581,6 @@ export default function AuditLogsPage() {
         return details.reason
           ? `${connection} (${details.reason})`
           : connection;
-      }
-      if (entry.action === 'command') {
-        return ts('Command: {command}', {
-          command: String(details.command || ts('N/A')),
-        });
       }
     }
     if (entry.category === 'mcp') {
@@ -1139,9 +1134,9 @@ export default function AuditLogsPage() {
                       <div className="break-all text-xs font-medium">
                         {entry.username || '—'}
                       </div>
-                      {entry.project || entry.workspace ? (
+                      {entry.namespace || entry.workspace ? (
                         <div className="mt-0.5 break-all text-xs text-muted-foreground">
-                          {entry.project || entry.workspace}
+                          {entry.namespace || entry.workspace}
                         </div>
                       ) : null}
                     </div>

@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +23,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/dagrun"
 	"github.com/dagucloud/dagu/v2/internal/ir"
 	"github.com/dagucloud/dagu/v2/internal/launcher"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	procctrl "github.com/dagucloud/dagu/v2/internal/proc"
 	"github.com/dagucloud/dagu/v2/internal/runtime"
@@ -31,6 +31,22 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/test"
 	"github.com/dagucloud/dagu/v2/internal/testutil"
 )
+
+// TestManagerNamespaceID checks that a Manager bound to a namespace gives
+// its runs the namespace's ID, and none for the default namespace, whose
+// sandboxes stay the same while namespaces are on and off.
+func TestManagerNamespaceID(t *testing.T) {
+	t.Parallel()
+	cfg := &config.Config{}
+	team := runtime.NewManager(nil, nil, cfg,
+		runtime.WithManagerNamespace(namespace.Namespace{ID: "7f3c2e10-9a4b-4c5d-8e6f-1a2b3c4d5e6f", Name: "team"}))
+	require.Equal(t, "team", team.Namespace())
+	require.Equal(t, "7f3c2e10-9a4b-4c5d-8e6f-1a2b3c4d5e6f", team.NamespaceID())
+	byDefault := runtime.NewManager(nil, nil, cfg,
+		runtime.WithManagerNamespace(namespace.Namespace{ID: "0b6d1a3e-5c1f-4e7a-9d0b-2f8c1e6a7b3d", Name: namespace.DefaultName}))
+	require.Equal(t, namespace.DefaultName, byDefault.Namespace())
+	require.Empty(t, byDefault.NamespaceID())
+}
 
 // TestManager exercises DAG run manager status and control behavior.
 func TestManager(t *testing.T) {
@@ -174,9 +190,9 @@ func TestManager(t *testing.T) {
 		require.Error(t, err, "a Manager does not reach the run of another install")
 		require.False(t, th.DAGRunMgr.IsRunning(ctx, dag.DAG, dagRunID))
 	})
-	t.Run("GetCurrentStatusReachesOnlyItsProjectSocket", func(t *testing.T) {
+	t.Run("GetCurrentStatusReachesOnlyItsNamespaceSocket", func(t *testing.T) {
 		t.Parallel()
-		// Runs of DAGs of one name in two projects, which share a slot seed
+		// Runs of DAGs of one name in two namespaces, which share a slot seed
 		// and so a run ID, listen on two addresses.
 		dag := th.DAG(t, `steps:
   - name: "1"
@@ -185,11 +201,11 @@ func TestManager(t *testing.T) {
 		ctx := th.Context
 		dagRunID := uuid.Must(uuid.NewV7()).String()
 		weather := runtime.NewManager(th.DAGRunRepository, th.ProcRepository, th.Config,
-			runtime.WithManagerProject("weather"))
+			runtime.WithManagerNamespace(namespace.Namespace{Name: "weather"}))
 		weatherStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
 		weatherStatus.Error = "weather"
 		stopSocket := startStatusSocketServer(t, ctx,
-			procctrl.ProjectDAGSocketAddr(th.Config.Paths.DataDir, "weather", ir.NewDAGRunRef(dag.Name, dagRunID)), weatherStatus)
+			procctrl.NamespaceDAGSocketAddr(th.Config.Paths.DataDir, "weather", ir.NewDAGRunRef(dag.Name, dagRunID)), weatherStatus)
 		defer stopSocket()
 
 		current, err := weather.GetCurrentStatus(ctx, dag.DAG, dagRunID)
@@ -197,20 +213,20 @@ func TestManager(t *testing.T) {
 		require.Equal(t, "weather", current.Error)
 
 		_, err = th.DAGRunMgr.GetCurrentStatus(ctx, dag.DAG, dagRunID)
-		require.Error(t, err, "the default project's Manager does not reach the run of another project")
+		require.Error(t, err, "the default namespace's Manager does not reach the run of another namespace")
 
-		// The address of an older version belongs to the default project.
+		// The address of an older version belongs to the default namespace.
 		stopSocket()
 		legacyStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
 		stopLegacy := startStatusSocketServer(t, ctx, sock.LegacyAddr(dag.Location, dagRunID), legacyStatus)
 		defer stopLegacy()
 		_, err = weather.GetCurrentStatus(ctx, dag.DAG, dagRunID)
-		require.Error(t, err, "another project's Manager does not reach the default project's run")
+		require.Error(t, err, "another namespace's Manager does not reach the default namespace's run")
 	})
 	t.Run("GetCurrentStatusKeepsLibraryRunsApart", func(t *testing.T) {
 		t.Parallel()
-		// A library run and a project run of one DAG name and run ID in one
-		// project listen on two addresses.
+		// A library run and a namespace run of one DAG name and run ID in one
+		// namespace listen on two addresses.
 		dag := th.DAG(t, `steps:
   - name: "1"
     run: "exit 0"
@@ -219,9 +235,9 @@ func TestManager(t *testing.T) {
 		dagRunID := uuid.Must(uuid.NewV7()).String()
 		for _, name := range []string{"weather", "default"} {
 			own := runtime.NewManager(th.DAGRunRepository, th.ProcRepository, th.Config,
-				runtime.WithManagerProject(name))
+				runtime.WithManagerNamespace(namespace.Namespace{Name: name}))
 			library := runtime.NewManager(th.DAGRunRepository, th.ProcRepository, th.Config,
-				runtime.WithManagerProject(name), runtime.WithManagerLibrary())
+				runtime.WithManagerNamespace(namespace.Namespace{Name: name}), runtime.WithManagerLibrary())
 			ref := ir.NewDAGRunRef(dag.Name, dagRunID)
 			require.NotEqual(t, own.SocketAddr(ref), library.SocketAddr(ref), name)
 
@@ -232,7 +248,7 @@ func TestManager(t *testing.T) {
 			require.NoError(t, err, name)
 			require.Equal(t, "library", current.Error)
 			_, err = own.GetCurrentStatus(ctx, dag.DAG, dagRunID)
-			require.Error(t, err, "the project's Manager does not reach the library run of %s", name)
+			require.Error(t, err, "the namespace's Manager does not reach the library run of %s", name)
 			stopSocket()
 		}
 
@@ -240,7 +256,7 @@ func TestManager(t *testing.T) {
 		// never falls back to the address of one, which another install's
 		// run may hold.
 		library := runtime.NewManager(th.DAGRunRepository, th.ProcRepository, th.Config,
-			runtime.WithManagerProject("default"), runtime.WithManagerLibrary())
+			runtime.WithManagerNamespace(namespace.Namespace{Name: "default"}), runtime.WithManagerLibrary())
 		legacyStatus := testNewStatus(dag.DAG, dagRunID, ir.Waiting, ir.NodeWaiting)
 		stopLegacy := startStatusSocketServer(t, ctx, sock.LegacyAddr(dag.Location, dagRunID), legacyStatus)
 		defer stopLegacy()
@@ -404,51 +420,6 @@ func TestManager(t *testing.T) {
 		aborting, err := attempt.IsAborting(ctx)
 		require.NoError(t, err)
 		require.True(t, aborting)
-	})
-	// The process that recorded the checkpoint may still be exiting; its last
-	// status write must land before the stop, or it would replace the stop.
-	t.Run("StopWaitsForWaitingCheckpointProcessToExit", func(t *testing.T) {
-		t.Parallel()
-		dag := th.DAG(t, `steps:
-  - name: "1"
-    run: "exit 0"
-`)
-		ctx := th.Context
-		dagRunID := uuid.Must(uuid.NewV7()).String()
-		attempt := createWaitingRootAttempt(t, th, dag.DAG, dagRunID)
-		procs := newCheckpointProcesses()
-		mgr := runtime.NewManager(th.DAGRunRepository, procs, th.Config)
-
-		// A stop that never checks liveness fails here instead of hanging.
-		waitCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		defer cancel()
-		statusWhileAlive := make(chan ir.Status, 1)
-		go func() {
-			select {
-			case <-procs.observedAlive:
-			case <-waitCtx.Done():
-				return
-			}
-			status, err := attempt.ReadStatus(ctx)
-			if err != nil {
-				statusWhileAlive <- ir.NotStarted
-			} else {
-				statusWhileAlive <- status.Status
-			}
-			close(procs.released)
-		}()
-
-		require.NoError(t, mgr.Stop(ctx, dag.DAG, dagRunID))
-		select {
-		case status := <-statusWhileAlive:
-			require.Equal(t, ir.Waiting, status)
-		case <-waitCtx.Done():
-			require.FailNow(t, "stop did not check whether the checkpoint process was alive")
-		}
-
-		status, err := attempt.ReadStatus(ctx)
-		require.NoError(t, err)
-		require.Equal(t, ir.Aborted, status.Status)
 	})
 	t.Run("StopFallsBackToLegacyRootSocket", func(t *testing.T) {
 		t.Parallel()
@@ -1445,44 +1416,6 @@ func createLiveRootAttempt(t *testing.T, th test.Helper, dag *ir.DAG, dagRunID s
 	return attempt
 }
 
-// checkpointProcesses reports every attempt alive until released, and signals
-// the first liveness check that saw an attempt alive.
-type checkpointProcesses struct {
-	observedAlive chan struct{}
-	released      chan struct{}
-	observe       sync.Once
-}
-
-func newCheckpointProcesses() *checkpointProcesses {
-	return &checkpointProcesses{observedAlive: make(chan struct{}), released: make(chan struct{})}
-}
-
-func (p *checkpointProcesses) IsAttemptAlive(context.Context, string, ir.DAGRunRef, string) (bool, error) {
-	select {
-	case <-p.released:
-		return false, nil
-	default:
-	}
-	p.observe.Do(func() { close(p.observedAlive) })
-	return true, nil
-}
-
-func (p *checkpointProcesses) IsRunAlive(context.Context, string, ir.DAGRunRef) (bool, error) {
-	return false, nil
-}
-
-func (p *checkpointProcesses) ListAlive(context.Context, string) ([]ir.DAGRunRef, error) {
-	return nil, nil
-}
-
-func (p *checkpointProcesses) ListAllAlive(context.Context) (map[string][]ir.DAGRunRef, error) {
-	return nil, nil
-}
-
-func (p *checkpointProcesses) FreshEntriesByDAGName(context.Context, string, string) ([]procctrl.ProcEntry, error) {
-	return nil, nil
-}
-
 // StopAttempt acts on the attempt it names alone. While an earlier attempt
 // that failed with retries left reads as the run's latest, a stop of a later
 // attempt that no process holds leaves the earlier one and its retry as they
@@ -1798,4 +1731,66 @@ func writeServiceRun(t *testing.T, th test.Helper, dag *ir.DAG, runID string, cr
 	}))
 	require.NoError(t, attempt.Close(th.Context))
 	return attempt.ID()
+}
+
+// An attempt of a root or child DAG-run is alive while it is the run's
+// latest attempt and the run runs. A run whose status says running but
+// whose process is gone, past the startup grace, is not alive.
+func TestManagerAttemptAlive(t *testing.T) {
+	t.Parallel()
+
+	th := test.Setup(t)
+	rootDAG := th.DAG(t, "name: alive-root\nsteps:\n  - run: echo child\n")
+	childDAG := th.DAG(t, "name: alive-child\nsteps:\n  - run: echo ok\n")
+	// run records a running root and child DAG-run that no process holds,
+	// read by a Manager whose clock is the start of the runs plus after.
+	run := func(t *testing.T, after time.Duration) (mgr runtime.Manager, root, child ir.DAGRunRef, rootAttempt string, childAttempt dagrun.Attempt) {
+		t.Helper()
+		rootRunID, childRunID := uuid.Must(uuid.NewV7()).String(), uuid.Must(uuid.NewV7()).String()
+		start := time.Now().UTC()
+		mgr = runtime.NewManager(th.DAGRunRepository, th.ProcRepository, th.Config,
+			runtime.WithManagerClock(func() time.Time { return start.Add(after) }))
+		status := testNewStatus(childDAG.DAG, childRunID, ir.Running, ir.NodeRunning)
+		status.WorkerID, status.StartedAt, status.CreatedAt = "local", stringutil.FormatTime(start), start.UnixMilli()
+		childAttempt = createRunningSubAttempt(t, th, rootDAG.DAG, childDAG.DAG, rootRunID, childRunID, status)
+		root, child = ir.NewDAGRunRef(rootDAG.Name, rootRunID), ir.NewDAGRunRef(childDAG.Name, childRunID)
+		attempt, err := th.DAGRunRepository.FindAttempt(th.Context, root)
+		require.NoError(t, err)
+		rootStatus, err := attempt.ReadStatus(th.Context)
+		require.NoError(t, err)
+		rootStatus.StartedAt, rootStatus.CreatedAt = status.StartedAt, status.CreatedAt
+		require.NoError(t, attempt.Open(th.Context))
+		require.NoError(t, attempt.Write(th.Context, *rootStatus))
+		require.NoError(t, attempt.Close(th.Context))
+		return mgr, root, child, attempt.ID(), childAttempt
+	}
+	alive := func(t *testing.T, mgr runtime.Manager, root, dagRun ir.DAGRunRef, attemptID string) bool {
+		t.Helper()
+		alive, err := mgr.AttemptAlive(th.Context, root, dagRun, attemptID)
+		require.NoError(t, err)
+		return alive
+	}
+
+	t.Run("Running", func(t *testing.T) {
+		t.Parallel()
+		// The startup grace keeps the runs running.
+		mgr, root, child, rootAttempt, childAttempt := run(t, 0)
+		require.True(t, alive(t, mgr, root, root, rootAttempt))
+		require.True(t, alive(t, mgr, root, child, childAttempt.ID()))
+		require.False(t, alive(t, mgr, root, child, "another-attempt"))
+
+		finished, err := childAttempt.ReadStatus(th.Context)
+		require.NoError(t, err)
+		finished.Status = ir.Succeeded
+		require.NoError(t, childAttempt.Open(th.Context))
+		require.NoError(t, childAttempt.Write(th.Context, *finished))
+		require.NoError(t, childAttempt.Close(th.Context))
+		require.False(t, alive(t, mgr, root, child, childAttempt.ID()))
+	})
+	t.Run("Crashed", func(t *testing.T) {
+		t.Parallel()
+		mgr, root, child, rootAttempt, childAttempt := run(t, time.Minute)
+		require.False(t, alive(t, mgr, root, root, rootAttempt))
+		require.False(t, alive(t, mgr, root, child, childAttempt.ID()))
+	})
 }

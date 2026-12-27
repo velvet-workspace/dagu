@@ -14,9 +14,9 @@ import {
 } from '@/api/v1/schema';
 import { ConfigContext, type Config } from '@/contexts/ConfigContext';
 import {
-  ProjectContext,
-  type ProjectContextValue,
-} from '@/contexts/ProjectContext';
+  NamespaceContext,
+  type NamespaceContextValue,
+} from '@/contexts/NamespaceContext';
 import { UserPreferencesProvider } from '@/contexts/UserPreference';
 import { I18nProvider } from '@/i18n/I18nProvider';
 import WorkersSummary from '../WorkersSummary';
@@ -70,32 +70,34 @@ function Where() {
   );
 }
 
-// Renders the list on a page of the default project while projects are on.
-function renderInProject(workers: Worker[]) {
-  const projects = {
+// Renders the list on a page of the default namespace while namespaces are on.
+function renderInNamespace(workers: Worker[]) {
+  const namespaces = {
     enabled: true,
     loaded: true,
-    project: 'default',
-    projects: [],
-  } as unknown as ProjectContextValue;
+    namespace: 'default',
+    namespaces: [],
+  } as unknown as NamespaceContextValue;
   return render(
     <MemoryRouter initialEntries={['/system-status']}>
       <ConfigContext.Provider value={{ version: '2.28.0' } as Config}>
-        <ProjectContext.Provider value={projects}>
+        <NamespaceContext.Provider value={namespaces}>
           <UserPreferencesProvider>
             <I18nProvider>
               <WorkersSummary workers={workers} isLoading={false} />
               <Where />
             </I18nProvider>
           </UserPreferencesProvider>
-        </ProjectContext.Provider>
+        </NamespaceContext.Provider>
       </ConfigContext.Provider>
     </MemoryRouter>
   );
 }
 
 describe('WorkersSummary', () => {
-  it('shows every worker label', () => {
+  // Every worker sets os and arch by itself, so they are its platform, apart
+  // from the labels someone gave it.
+  it('shows the labels of a worker and its platform', () => {
     renderSummary([
       worker({
         pool: 'general',
@@ -110,11 +112,74 @@ describe('WorkersSummary', () => {
       'pool=general',
       'label1=test',
       'label2=another-test',
-      'os=linux',
-      'arch=amd64',
+      'linux/amd64',
     ]) {
       expect(screen.getByText(label)).toBeInTheDocument();
     }
+  });
+
+  // Healthy workers carry no mark, so the one with a problem stands out.
+  it('marks only the workers whose heartbeat is late', () => {
+    const ago = (seconds: number) =>
+      new Date(Date.now() - seconds * 1000).toISOString();
+    renderSummary([
+      { ...worker({}), connection: WorkerConnection.certificate },
+      {
+        ...worker({}),
+        id: 'late',
+        healthStatus: WorkerHealthStatus.warning,
+        lastHeartbeatAt: ago(8),
+      },
+      {
+        ...worker({}),
+        id: 'lost',
+        healthStatus: WorkerHealthStatus.unhealthy,
+        lastHeartbeatAt: ago(20),
+      },
+    ]);
+
+    expect(screen.getByText('worker-1').parentElement).toHaveTextContent(
+      /^worker-1$/
+    );
+    expect(screen.getByText('late').parentElement).toHaveTextContent(
+      /^lateLate heartbeat\d+s$/
+    );
+    expect(screen.getByText('lost').parentElement).toHaveTextContent(
+      /^lostNot responding\d+s$/
+    );
+    expect(screen.getByText('1 not responding')).toBeInTheDocument();
+  });
+
+  // The runs of a worker against its capacity, for each and for all of them.
+  it('counts the runs against the capacity', () => {
+    const run = { dagName: 'etl', dagRunId: 'run-1', startedAt: '' };
+    renderSummary([
+      { ...worker({}), runningTasks: [run] },
+      { ...worker({}), id: 'worker-2' },
+    ]);
+
+    expect(screen.getByText('1 of 4')).toBeInTheDocument();
+    expect(screen.getByText('0 of 4')).toBeInTheDocument();
+    expect(screen.getByText('1 of 8 running')).toBeInTheDocument();
+  });
+
+  // What every healthy worker has in common stays out of the list.
+  it('shows the version, connection, and heartbeat of an open worker', () => {
+    renderSummary([
+      { ...worker({}), connection: WorkerConnection.certificate },
+    ]);
+    expect(screen.queryByText('v2.27.0')).not.toBeInTheDocument();
+
+    const toggle = screen.getByRole('button', { name: 'Details of worker-1' });
+    fireEvent.click(toggle);
+
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(screen.getByText('v2.27.0')).toBeInTheDocument();
+    expect(screen.getByText('Certificate')).toBeInTheDocument();
+    expect(screen.getByText('Now')).toBeInTheDocument();
+
+    fireEvent.click(toggle);
+    expect(screen.queryByText('v2.27.0')).not.toBeInTheDocument();
   });
 
   it('counts the workers on an older version than the server', () => {
@@ -124,6 +189,7 @@ describe('WorkersSummary', () => {
     ]);
 
     expect(screen.getByText('1 on an older version')).toBeInTheDocument();
+    expect(screen.getAllByText('Older version')).toHaveLength(1);
   });
 
   it('leaves the count out when every worker matches the server', () => {
@@ -137,7 +203,7 @@ describe('WorkersSummary', () => {
     renderSummary([], true);
 
     expect(screen.getByText('Loading workers...')).toBeInTheDocument();
-    expect(screen.queryByText('pollers')).not.toBeInTheDocument();
+    expect(screen.queryByText(/^0/)).not.toBeInTheDocument();
   });
 
   it('shows how each worker connects', () => {
@@ -146,14 +212,16 @@ describe('WorkersSummary', () => {
       { ...worker({}), id: 'worker-2', connection: WorkerConnection.tls },
       { ...worker({}), id: 'worker-3' },
     ]);
+    openWorkers();
 
-    expectConnection('Certificate');
-    expectConnection('TLS');
-    expectConnection('Connection not reported');
+    for (const text of ['Certificate', 'TLS', 'Connection not reported']) {
+      expect(screen.getByText(text)).toBeInTheDocument();
+    }
   });
 
-  // Plaintext can be on purpose, as behind a service mesh, so the line names
-  // the reason and the change to make, linked to the docs.
+  // Plaintext can be on purpose, as behind a service mesh, so the list only
+  // marks it. An open worker names the reason and the change to make, linked
+  // to the docs.
   it('names why a plaintext worker uses h2c and what to change', () => {
     renderSummary([
       {
@@ -169,48 +237,55 @@ describe('WorkersSummary', () => {
       },
     ]);
 
-    for (const link of screen.getAllByRole('link', { name: 'Plaintext' })) {
+    expect(screen.getAllByText('Plaintext')).toHaveLength(2);
+    openWorkers();
+
+    const links = screen.getAllByRole('link', { name: 'Plaintext' });
+    expect(links).toHaveLength(2);
+    for (const link of links) {
       expect(link).toHaveAttribute(
         'href',
         'https://docs.dagu.sh/server-admin/distributed/transport-security'
       );
     }
-    expectConnection(/peer\.insecure: true in its config/);
-    expectConnection('Remove peer.insecure: true to use TLS');
-    expectConnection(/older version/);
-    expectConnection('Upgrade it to use TLS');
+    for (const text of [
+      /peer\.insecure: true in its config/,
+      'Remove peer.insecure: true to use TLS',
+      /older version$/,
+      'Upgrade it to use TLS',
+    ]) {
+      expect(screen.getByText(text)).toBeInTheDocument();
+    }
   });
 
-  // A worker older than projects takes only the default project's runs, so
-  // the runs of other projects wait for another worker.
-  it('marks a worker that gets only default-project runs', () => {
+  // A worker older than namespaces takes only the default namespace's runs, so
+  // the runs of other namespaces wait for another worker.
+  it('marks a worker that gets only default-namespace runs', () => {
     renderSummary([
-      { ...worker({}), defaultProjectOnly: true },
+      { ...worker({}), defaultNamespaceOnly: true },
       { ...worker({}), id: 'worker-2' },
     ]);
 
-    expect(
-      screen.getAllByText('gets only default-project runs')
-    ).toHaveLength(1);
+    expect(screen.getAllByText('Default namespace only')).toHaveLength(1);
   });
 
-  // Workers run the tasks of every project, so a task names its project and
-  // opens its run there, not in the page's project.
-  it('opens the run of a task in its project', () => {
-    renderInProject([
+  // Workers run the tasks of every namespace, so a task names its namespace and
+  // opens its run there, not in the page's namespace.
+  it('opens the run of a task in its namespace', () => {
+    renderInNamespace([
       {
         ...worker({}),
         runningTasks: [
           {
             dagName: 'etl',
             dagRunId: 'run-weather',
-            project: 'weather',
+            namespace: 'weather',
             startedAt: new Date().toISOString(),
           },
           {
             dagName: 'etl',
             dagRunId: 'run-default',
-            project: 'default',
+            namespace: 'default',
             startedAt: new Date().toISOString(),
           },
         ],
@@ -221,7 +296,7 @@ describe('WorkersSummary', () => {
     expect(screen.getAllByText('weather')).toHaveLength(1);
     fireEvent.click(screen.getByText('run-weather'));
     expect(screen.getByTestId('where')).toHaveTextContent(
-      '/dags/etl?remoteNode=local&run=run-weather&project=weather'
+      '/dags/etl?remoteNode=local&run=run-weather&namespace=weather'
     );
 
     fireEvent.click(screen.getByText('run-default'));
@@ -229,12 +304,12 @@ describe('WorkersSummary', () => {
       /^\/dags\/etl\?remoteNode=local&run=run-default$/
     );
 
-    // A new tab keeps the task's project too.
+    // A new tab keeps the task's namespace too.
     const open = vi.spyOn(window, 'open').mockReturnValue(null);
     try {
       fireEvent.click(screen.getByText('run-weather'), { metaKey: true });
       expect(open).toHaveBeenCalledWith(
-        '/dags/etl?remoteNode=local&run=run-weather&project=weather',
+        '/dags/etl?remoteNode=local&run=run-weather&namespace=weather',
         '_blank',
         'noopener'
       );
@@ -252,7 +327,10 @@ describe('WorkersSummary', () => {
       plaintextReason: PlaintextReason.no_TLS_source,
     };
     const { unmount } = renderSummary([plaintext]);
-    expectConnection('Restart it with an invite to use TLS');
+    openWorkers();
+    expect(
+      screen.getByText('Restart it with an invite to use TLS')
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole('button', {
         name: 'Restart it with an invite to use TLS',
@@ -263,10 +341,11 @@ describe('WorkersSummary', () => {
     auth.admin = true;
     try {
       renderSummary([plaintext]);
+      openWorkers();
       fireEvent.click(
-        screen.getAllByRole('button', {
+        screen.getByRole('button', {
           name: 'Restart it with an invite to use TLS',
-        })[0]!
+        })
       );
       expect(
         screen.getByRole('dialog', { name: 'Add worker' })
@@ -277,8 +356,8 @@ describe('WorkersSummary', () => {
   });
 });
 
-// The list renders each connection line twice, in the Connection column and
-// under the worker ID, and its width shows one of them.
-function expectConnection(text: string | RegExp) {
-  expect(screen.getAllByText(text)).toHaveLength(2);
+function openWorkers() {
+  for (const toggle of screen.getAllByRole('button', { name: /^Details of/ })) {
+    fireEvent.click(toggle);
+  }
 }

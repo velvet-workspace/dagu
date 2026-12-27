@@ -3,19 +3,16 @@
 
 import React from 'react';
 import { components } from '@/api/v1/schema';
+import { namespaceOf } from '@/lib/namespace';
 
 export type QueueSelectionItem = Pick<
   components['schemas']['DAGRunSummary'],
-  'name' | 'dagRunId' | 'project'
+  'name' | 'dagRunId' | 'namespace'
 >;
 
-/** Tells runs apart: runs of two projects can share a name and a run ID. */
-export const getQueueSelectionKey = ({
-  name,
-  dagRunId,
-  project,
-}: QueueSelectionItem): string =>
-  `${project ?? ''}\u0000${name}\u0000${dagRunId}`;
+/** Tells runs apart: runs of two namespaces can share a name and a run ID. */
+export const getQueueSelectionKey = (item: QueueSelectionItem): string =>
+  `${namespaceOf(item) ?? ''}\u0000${item.name}\u0000${item.dagRunId}`;
 
 const areSetsEqual = (a: Set<string>, b: Set<string>): boolean => {
   if (a.size !== b.size) {
@@ -96,7 +93,7 @@ export function useQueueSelection(
         .map((dagRun) => ({
           name: dagRun.name,
           dagRunId: dagRun.dagRunId,
-          project: dagRun.project,
+          namespace: namespaceOf(dagRun),
         })),
     [dagRuns, selectedKeys]
   );

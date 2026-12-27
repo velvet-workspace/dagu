@@ -10,9 +10,10 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
 	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
 	"github.com/dagucloud/dagu/v2/internal/persis"
 	filedag "github.com/dagucloud/dagu/v2/internal/persis/file/dag"
-	"github.com/dagucloud/dagu/v2/internal/project"
+	"github.com/dagucloud/dagu/v2/internal/persis/store"
 	"github.com/dagucloud/dagu/v2/internal/spec"
 )
 
@@ -65,40 +66,46 @@ func WithDAGSkipDirectoryCreation(skip bool) DAGRepositoryOption {
 
 // NewDAGRepository connects the file-backed definition store to the shared repository.
 func NewDAGRepository(cfg *config.Config, opts ...DAGRepositoryOption) (*persis.DAGRepository, error) {
-	return newDAGRepository(cfg, dagSource{
-		paths:                  v2ProjectPaths(cfg.Paths),
+	src := dagSource{
+		paths:                  v2NamespacePaths(cfg.Paths),
 		baseConfig:             cfg.Paths.BaseConfig,
 		workspaceBaseConfigDir: cfg.WorkspaceBaseConfigDir(),
 		calendars:              spec.NewCalendarSource(cfg.Paths.CalendarsDir),
-		records:                dagRecords(cfg.Paths),
-	}, opts...)
+	}
+	if cfg.Paths.DataDir != "" {
+		backend := NewBackend(cfg.Paths)
+		src.records = backend.Collection(persis.CollectionSchedulerState)
+		src.data = store.NewDAGData(backend, true)
+	}
+	return newDAGRepository(cfg, src, opts...)
 }
 
-// dagSource places the DAG files of one project and what goes with them.
+// dagSource places the DAG files of one namespace and what goes with them.
 type dagSource struct {
-	paths      config.ProjectPaths
+	paths      config.NamespacePaths
 	baseConfig string
 	// baseConfigFallback is the base config while baseConfig does not
-	// exist, as v2 read it for a migrated project.
+	// exist, as v2 read it for a migrated namespace.
 	baseConfigFallback     []string
 	workspaceBaseConfigDir string
 	// calendars serves the store and the repository, so every load shares
 	// the parsed calendars.
 	calendars *spec.CalendarSource
-	// records holds the scheduler records that move with a DAG; nil keeps
-	// none.
+	// records holds the scheduler records that go with a deleted DAG, and data
+	// moves what is kept for a DAG that is renamed; nil keeps none.
 	records persis.Collection
+	data    persis.DAGData
 	// library is searched after the search paths of the options.
 	library string
-	// project names the project whose lookups the repository resolves,
-	// by owners. Both are empty while projects are off.
-	project string
-	owners  *filedag.Owners
+	// namespace names the namespace whose lookups the repository resolves,
+	// by owners. Both are empty while namespaces are off.
+	namespace string
+	owners    *filedag.Owners
 	// loadDir is the DAG directory that loaded DAGs resolve skills against,
 	// when it is not paths.DAGsDir.
 	loadDir string
 	// confined makes the repository follow no file symlink out of its DAG
-	// directory, as a project's does.
+	// directory, as a namespace's does.
 	confined bool
 	// unseeded keeps every repository from making the DAG directory or
 	// seeding it with example DAGs, whatever its options say.
@@ -123,10 +130,10 @@ func newDAGRepository(cfg *config.Config, src dagSource, opts ...DAGRepositoryOp
 	if src.unseeded {
 		skipExamples, options.SkipDirectoryCreation = true, true
 	}
-	// A project's Git sync writes publishing files to <dir>/a2a; the library
+	// A namespace's Git sync writes publishing files to <dir>/a2a; the library
 	// has no such sync, so its DAGs may live in a folder of that name.
 	skipRoots := cfg.DiscoverySkipRoots()
-	if src.project != "" {
+	if src.namespace != "" {
 		skipRoots = cfg.DiscoverySkipRootsFor(src.paths.DAGsDir)
 	}
 	storeOpts := []filedag.Option{
@@ -145,8 +152,9 @@ func newDAGRepository(cfg *config.Config, src dagSource, opts ...DAGRepositoryOp
 		filedag.WithSkipDirs(cfg.DAGDiscovery.SkipDirs),
 		filedag.WithSkipRoots(skipRoots),
 		filedag.WithSkipDirectoryCreation(options.SkipDirectoryCreation),
+		filedag.WithDAGData(src.data),
 		filedag.WithDAGRecords(src.records),
-		filedag.WithProject(src.project, src.owners),
+		filedag.WithNamespace(src.namespace, src.owners),
 	}
 	specLockDir, err := dagSpecLockDir(cfg)
 	if err != nil {
@@ -173,15 +181,6 @@ func newDAGRepository(cfg *config.Config, src dagSource, opts ...DAGRepositoryOp
 	}), nil
 }
 
-// dagRecords returns the scheduler state collection that holds the records
-// that move and go with a DAG, or nil without a data directory.
-func dagRecords(paths config.PathsConfig) persis.Collection {
-	if paths.DataDir == "" {
-		return nil
-	}
-	return NewBackend(paths).Collection(persis.CollectionSchedulerState)
-}
-
 // dagIndexDir keeps the rebuildable DAG index out of the DAGs directory, which
 // may be read-only. Without a state directory the store's default applies.
 func dagIndexDir(stateDir string) string {
@@ -192,13 +191,13 @@ func dagIndexDir(stateDir string) string {
 }
 
 // dagSpecLockDir returns the directory of the locks that order the writes of
-// DAG files. Every project's DAG store uses the default project's: the
-// stores of two projects reach the same file in the library, and git_sync
-// reaches the files of another project that run in place in the default
-// project's DAG directory. Without a state directory it is "", and the
+// DAG files. Every namespace's DAG store uses the default namespace's: the
+// stores of two namespaces reach the same file in the library, and git_sync
+// reaches the files of another namespace that run in place in the default
+// namespace's DAG directory. Without a state directory it is "", and the
 // store's default applies.
 func dagSpecLockDir(cfg *config.Config) (string, error) {
-	paths, err := cfg.ProjectPaths(project.DefaultName)
+	paths, err := cfg.NamespacePaths(namespace.DefaultName)
 	if err != nil {
 		return "", err
 	}
@@ -209,10 +208,10 @@ func dagSpecLockDir(cfg *config.Config) (string, error) {
 	return filedag.SpecLockDir(indexDir), nil
 }
 
-// v2ProjectPaths returns the directories where v2 keeps the stores of its one
-// project, which are the default project's while projects are off.
-func v2ProjectPaths(paths config.PathsConfig) config.ProjectPaths {
-	// The default project always resolves while projects are off.
-	p, _ := (&config.Config{Paths: paths}).ProjectPaths(project.DefaultName)
+// v2NamespacePaths returns the directories where v2 keeps the stores of its one
+// namespace, which are the default namespace's while namespaces are off.
+func v2NamespacePaths(paths config.PathsConfig) config.NamespacePaths {
+	// The default namespace always resolves while namespaces are off.
+	p, _ := (&config.Config{Paths: paths}).NamespacePaths(namespace.DefaultName)
 	return p
 }

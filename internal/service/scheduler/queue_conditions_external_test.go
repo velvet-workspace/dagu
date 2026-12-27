@@ -468,7 +468,7 @@ func TestQueueProcessorModelConnectionRun(t *testing.T) {
 			dag.Steps[0].ExecutorConfig = ir.ExecutorConfig{Type: "harness", Config: map[string]any{
 				"provider": "opencode", "connection": "anthropic-main", "model": "claude-sonnet-4-6",
 			}}
-			dag.Connections = []ir.ConnectionRef{{Name: "anthropic-main"}}
+			dag.Connections = []ir.ConnectionRef{{Name: "anthropic-main", Consumers: []string{"opencode"}}}
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
@@ -533,7 +533,7 @@ func TestQueueProcessorCLIConnectionRun(t *testing.T) {
 			f.dag.Steps[0].ExecutorConfig = ir.ExecutorConfig{Type: "harness", Config: map[string]any{
 				"provider": provider, "connection": "model-main", "model": "m",
 			}}
-			f.dag.Connections = []ir.ConnectionRef{{Name: "model-main"}}
+			f.dag.Connections = []ir.ConnectionRef{{Name: "model-main", Consumers: []string{provider}}}
 			f.enqueueRun("waiting-run", nil)
 			require.NoError(t, heartbeats.Upsert(f.ctx, dispatch.WorkerHeartbeatRecord{
 				WorkerID: "worker-1", LastHeartbeatAt: time.Now().UTC().UnixMilli(),
@@ -597,6 +597,40 @@ func TestQueueProcessorAgentRunWaitsForAgentRunWorker(t *testing.T) {
 	require.Equal(t, int32(1), dispatcher.callCount.Load())
 }
 
+// A run with a held step waits while only a worker of an earlier release, which
+// would run that step, is ready. It keeps no slot, so the run behind it starts.
+func TestQueueProcessorHeldRunWaitsForHoldWorker(t *testing.T) {
+	t.Parallel()
+
+	dispatcher := &queueConditionDispatcher{}
+	heartbeats := store.NewWorkerHeartbeatStore(file.NewCollection(filepath.Join(t.TempDir(), "heartbeats")))
+	f := newQueueConditionFixtureWithDispatcher(t, config.ExecutionModeDistributed, nil, dispatcher,
+		scheduler.WithWorkerHeartbeatStore(heartbeats))
+	f.enqueueRun("held-run", nil)
+	f.updateStatus("held-run", func(status *ir.DAGRunStatus) { status.Nodes[0].Hold = &ir.StepHold{By: "alice"} })
+	f.enqueueRun("next-run", nil)
+	require.NoError(t, heartbeats.Upsert(f.ctx, dispatch.WorkerHeartbeatRecord{
+		WorkerID: "worker-1", LastHeartbeatAt: time.Now().UTC().UnixMilli(), ConnectionTokens: true,
+		ConnectionConsumers: slices.DeleteFunc(spec.SupportedConnectionConsumers(), func(consumer string) bool {
+			return consumer == spec.ConnectionConsumerHold
+		}),
+	}))
+
+	f.processor.ProcessQueueItems(f.ctx, f.dag.Name)
+	require.Equal(t, []string{"next-run"}, dispatcher.dispatchedRunIDs())
+	conditions := f.readStatus("held-run").Conditions
+	require.NotEmpty(t, conditions)
+	require.Contains(t, conditions[0].Message, "one of its steps is on hold")
+
+	// The worker comes back upgraded under its ID.
+	require.NoError(t, heartbeats.Upsert(f.ctx, dispatch.WorkerHeartbeatRecord{
+		WorkerID: "worker-1", LastHeartbeatAt: time.Now().UTC().UnixMilli(), ConnectionTokens: true,
+		ConnectionConsumers: spec.SupportedConnectionConsumers(),
+	}))
+	f.processor.ProcessQueueItems(f.ctx, f.dag.Name)
+	require.Contains(t, dispatcher.dispatchedRunIDs(), "held-run")
+}
+
 func TestQueueProcessorWaitsForFreshWorkerBeforeDispatch(t *testing.T) {
 	t.Parallel()
 
@@ -621,6 +655,57 @@ func TestQueueProcessorWaitsForFreshWorkerBeforeDispatch(t *testing.T) {
 
 	requireQueuedConditions(t, f.readStatus("waiting-run"), noAvailableWorkerConditions()...)
 	require.Zero(t, dispatcher.callCount.Load())
+}
+
+// A run that waits for a worker does not go to one that stopped a moment ago,
+// which would keep its slot taken until another worker comes. A worker whose
+// heartbeats another clock records ends the wait once it sends one, and so does
+// the stopped worker when it returns.
+func TestQueueProcessorKeepsWaitingForStoppedWorker(t *testing.T) {
+	t.Parallel()
+
+	const checkedAgo = 15 * time.Second
+	for name, tc := range map[string]struct {
+		heartbeatAgo time.Duration
+		want         int32
+	}{
+		"Stopped":      {heartbeatAgo: 20 * time.Second},
+		"Beating":      {heartbeatAgo: time.Second, want: 1},
+		"BeatingSince": {heartbeatAgo: 10 * time.Second, want: 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+
+			dispatcher := &queueConditionDispatcher{}
+			heartbeatStore := store.NewWorkerHeartbeatStore(
+				file.NewCollection(filepath.Join(t.TempDir(), "worker-heartbeats")),
+			)
+			f := newQueueConditionFixtureWithDispatcher(
+				t, config.ExecutionModeDistributed, nil, dispatcher,
+				scheduler.WithWorkerHeartbeatStore(heartbeatStore),
+				scheduler.WithQueueFallbackIntervalForTest(20*time.Millisecond),
+			)
+			f.enqueueRun("waiting-run", ir.NoAvailableWorkerConditions(time.Now().Add(-checkedAgo)))
+			beat := func(ago time.Duration) {
+				require.NoError(t, heartbeatStore.Upsert(f.ctx, dispatch.WorkerHeartbeatRecord{
+					WorkerID: "worker-1", LastHeartbeatAt: time.Now().Add(-ago).UTC().UnixMilli(),
+				}))
+			}
+			beat(tc.heartbeatAgo)
+
+			f.processor.ProcessQueueItems(f.ctx, f.dag.Name)
+
+			require.Equal(t, tc.want, dispatcher.callCount.Load())
+			require.Equal(t, tc.want == 0, f.readStatus("waiting-run").WorkerWait() != nil)
+			if tc.want == 0 {
+				beat(0)
+				require.Eventually(t, func() bool {
+					f.processor.ProcessQueueItems(f.ctx, f.dag.Name)
+					return dispatcher.callCount.Load() == 1
+				}, 10*time.Second, 10*time.Millisecond)
+			}
+		})
+	}
 }
 
 func TestQueueProcessorUsesConfiguredWorkerHeartbeatFreshness(t *testing.T) {
@@ -1722,7 +1807,7 @@ func (s *queueConditionDispatchTaskStore) ListBundleDigests(context.Context) ([]
 	return nil, nil
 }
 
-func (s *queueConditionDispatchTaskStore) CountOutstandingByQueue(_ context.Context, _ dispatch.ProjectScope, queueName string, _ time.Duration) (int, error) {
+func (s *queueConditionDispatchTaskStore) CountOutstandingByQueue(_ context.Context, _ dispatch.NamespaceScope, queueName string, _ time.Duration) (int, error) {
 	if s.queueName == queueName && s.attemptKey != "" {
 		return 1, nil
 	}
@@ -1737,7 +1822,7 @@ func (s *queueConditionDispatchTaskStore) HasOutstandingAttemptUncached(ctx cont
 	return s.HasOutstandingAttempt(ctx, attemptKey, 0)
 }
 
-func (*queueConditionDispatchTaskStore) ProjectTask(context.Context, string) (*dispatch.DispatchTask, error) {
+func (*queueConditionDispatchTaskStore) NamespaceTask(context.Context, string) (*dispatch.DispatchTask, error) {
 	return nil, nil
 }
 

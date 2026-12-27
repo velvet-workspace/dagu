@@ -211,12 +211,14 @@ type testFixture struct {
 	coordinatorClient   coordinator.Client
 	workerMaxActiveRuns int
 	workers             []*worker.Worker
-	scheduler           *scheduler.Scheduler
-	schedulerCancel     context.CancelFunc
-	schedulerCtx        context.Context
-	schedulerErrCh      chan error
-	schedulerErr        error
-	schedulerErrSet     bool
+	// workerDataDirs are the data directories of the isolated workers.
+	workerDataDirs  []string
+	scheduler       *scheduler.Scheduler
+	schedulerCancel context.CancelFunc
+	schedulerCtx    context.Context
+	schedulerErrCh  chan error
+	schedulerErr    error
+	schedulerErrSet bool
 	// schedulerLog holds what the schedulers log, with withSchedulerLog.
 	schedulerLog *logBuffer
 }
@@ -335,6 +337,7 @@ func (f *testFixture) setupWorkerMode(
 		cfgCopy := *workerConfig
 		pathsCopy := cfgCopy.Paths
 		workerDataDir := filepath.Join(f.t.TempDir(), workerID)
+		f.workerDataDirs = append(f.workerDataDirs, workerDataDir)
 		pathsCopy.DataDir = workerDataDir
 		pathsCopy.LogDir = filepath.Join(workerDataDir, "logs")
 		pathsCopy.ArtifactDir = filepath.Join(workerDataDir, "artifacts")
@@ -453,7 +456,7 @@ func (f *testFixture) startSchedulerWithOptions(
 		WorkerHeartbeatStore: f.coord.WorkerHeartbeatStore,
 		WorkerStaleAfter:     f.coord.StaleHeartbeatThreshold,
 		LeaseStaleAfter:      f.coord.StaleLeaseThreshold,
-		Nodes:                f.projectNodes(),
+		Nodes:                f.namespaceNodes(),
 	})
 	require.NoError(f.t, err)
 	if clock != nil {
@@ -526,16 +529,16 @@ func (f *testFixture) startSchedulerWithOptions(
 	require.NoError(f.t, startErr)
 }
 
-// projectNodes returns the nodes of the installation: those of its
+// namespaceNodes returns the nodes of the installation: those of its
 // inventories and its worker nodes.
-func (f *testFixture) projectNodes() inventory.ProjectNodes {
+func (f *testFixture) namespaceNodes() inventory.NamespaceNodes {
 	f.t.Helper()
 	inventories, err := persiststore.NewInventoryStore(f.coord.Backend.Collection(persis.CollectionInventories),
 		f.coord.Backend.Lock(persis.CollectionInventories), nil)
 	require.NoError(f.t, err)
 	workers, err := persiststore.NewWorkerNodeStore(f.coord.Backend.Collection(persis.CollectionWorkerNodes), f.coord.WorkerHeartbeatStore)
 	require.NoError(f.t, err)
-	return inventory.NewProjectNodes(inventories, workers)
+	return inventory.NewNamespaceNodes(inventories, workers)
 }
 
 func (f *testFixture) enqueue() error {

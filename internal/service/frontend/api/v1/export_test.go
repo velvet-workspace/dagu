@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/service/frontend/extauthz"
+	"github.com/getkin/kin-openapi/openapi3"
 )
 
 // Test exports expose internal helpers to external-package tests.
@@ -29,6 +31,12 @@ const ArtifactTextPreviewMaxBytesForTest = artifactTextPreviewMaxBytes
 // NextRunProjectionForTest returns the API next-run projector for external-package tests.
 func NextRunProjectionForTest(ctx context.Context, a *API) func(*ir.DAG, time.Time) time.Time {
 	return a.nextRunProjection(ctx)
+}
+
+// WithSandboxEndWaitForTest sets how long a stop or a deletion of a
+// sandbox waits for its end before it answers that the end goes on.
+func WithSandboxEndWaitForTest(wait time.Duration) APIOption {
+	return func(a *API) { a.sandboxEndWait = wait }
 }
 
 // WithServiceDAGsClockForTest sets the clock that decides when the service
@@ -59,4 +67,18 @@ func WithRunSortDAGLimitForTest(limit int) APIOption {
 // request from this host that reached the server directly at origin.
 func WithLocalhostOrigin(ctx context.Context, origin string) context.Context {
 	return context.WithValue(context.WithValue(ctx, localhostOriginKey{}, origin), sameHostKey{}, true)
+}
+
+// ExternalActionsForTest returns the actions that the external authorization
+// policy is asked for operation, which swagger describes.
+func ExternalActionsForTest(swagger *openapi3.T, operation string) []extauthz.Action {
+	checks, listed := externalOperations[operation]
+	if !listed {
+		checks = derivedExternalChecks(swagger)[operation]
+	}
+	actions := make([]extauthz.Action, 0, len(checks))
+	for _, check := range checks {
+		actions = append(actions, check.action)
+	}
+	return actions
 }

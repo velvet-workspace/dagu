@@ -7,18 +7,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/dagucloud/dagu/v2/api/v1"
 	"github.com/dagucloud/dagu/v2/internal/audit"
 	"github.com/dagucloud/dagu/v2/internal/auth"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
-	"github.com/dagucloud/dagu/v2/internal/project"
+	"github.com/dagucloud/dagu/v2/internal/namespace"
 	"github.com/dagucloud/dagu/v2/internal/publicwebhook"
 	authservice "github.com/dagucloud/dagu/v2/internal/service/auth"
 )
@@ -186,7 +184,7 @@ func (a *API) DismissDAGWebhookPublicMissed(ctx context.Context, request api.Dis
 
 // publicWebhooks checks that the caller may manage webhooks and that the
 // server keeps public URLs, and returns the manager of the webhooks of the
-// API's project.
+// API's namespace.
 func (a *API) publicWebhooks(ctx context.Context) (webhookManager, error) {
 	hooks, err := a.webhookManagement(ctx)
 	if err != nil {
@@ -255,10 +253,10 @@ func (a *API) checkPublicWebhookLimit(ctx context.Context, hooks webhookManager,
 }
 
 // countPublicWebhooks returns how many webhooks have public URLs, which
-// one relay connection holds for every project: the default project's, and
-// while projects are on, those of each other project whose webhooks can be
-// read. A project whose webhooks cannot be read, as one missing for now, is
-// left out rather than keep every project from turning a URL on; the relay
+// one relay connection holds for every namespace: the default namespace's, and
+// while namespaces are on, those of each other namespace whose webhooks can be
+// read. A namespace whose webhooks cannot be read, as one missing for now, is
+// left out rather than keep every namespace from turning a URL on; the relay
 // then leaves out the newest URLs past the limit.
 func (a *API) countPublicWebhooks(ctx context.Context) (int, error) {
 	webhooks, err := a.authService.ListWebhooks(ctx)
@@ -266,19 +264,19 @@ func (a *API) countPublicWebhooks(ctx context.Context) (int, error) {
 		return 0, err
 	}
 	public := countPublic(webhooks)
-	if !a.ProjectsEnabled() || a.projectRequests == nil || a.webhookProjects == nil {
+	if !a.NamespacesEnabled() || a.namespaceRequests == nil || a.webhookNamespaces == nil {
 		return public, nil
 	}
-	projects, err := a.projectRequests.List(ctx, &auth.User{Role: auth.RoleAdmin})
+	namespaces, err := a.namespaceRequests.List(ctx, &auth.User{Role: auth.RoleAdmin})
 	if err != nil {
 		return 0, err
 	}
-	for _, access := range projects {
-		p := access.Project
-		if strings.EqualFold(p.Name, project.DefaultName) {
+	for _, access := range namespaces {
+		p := access.Namespace
+		if strings.EqualFold(p.Name, namespace.DefaultName) {
 			continue
 		}
-		target, err := a.webhookProjects.Get(ctx, p.Name)
+		target, err := a.webhookNamespaces.Get(ctx, p.Name)
 		if err == nil && target.Webhooks == nil {
 			continue
 		}
@@ -286,7 +284,7 @@ func (a *API) countPublicWebhooks(ctx context.Context) (int, error) {
 			webhooks, err = target.Webhooks.List(ctx)
 		}
 		if err != nil {
-			logger.Warn(ctx, "Left a project's public webhook URLs out of the plan's count", tag.Name(p.Name), tag.Error(err))
+			logger.Warn(ctx, "Left a namespace's public webhook URLs out of the plan's count", tag.Name(p.Name), tag.Error(err))
 			continue
 		}
 		public += countPublic(webhooks)
@@ -303,59 +301,6 @@ func countPublic(webhooks []*auth.Webhook) int {
 		}
 	}
 	return n
-}
-
-// webhookRestoreTimeout bounds moving a webhook back after a failed rename.
-// It outlasts the wait for a record lock left by a crashed process to be
-// recovered.
-const webhookRestoreTimeout = time.Minute
-
-// moveWebhookForRename moves a DAG's webhook to the DAG's new name before
-// the DAG itself moves, so a rename never succeeds with the webhook left
-// behind, where its local endpoint and public URL could no longer start the
-// DAG. It reports whether the DAG had a webhook to move.
-func (a *API) moveWebhookForRename(ctx context.Context, oldName, newName string) (bool, error) {
-	webhooks, err := a.dagWebhooks(ctx)
-	if err != nil {
-		return false, err
-	}
-	if webhooks == nil {
-		return false, nil
-	}
-	err = webhooks.RenameDAG(ctx, oldName, newName)
-	switch {
-	case err == nil:
-		return true, nil
-	case errors.Is(err, auth.ErrWebhookNotFound):
-		return false, nil
-	case errors.Is(err, auth.ErrWebhookAlreadyExists):
-		return false, &Error{
-			HTTPStatus: http.StatusConflict,
-			Code:       api.ErrorCodeAlreadyExists,
-			Message:    fmt.Sprintf("a webhook for DAG %s already exists; delete it before renaming", newName),
-		}
-	default:
-		return false, fmt.Errorf("failed to move webhook: %w", err)
-	}
-}
-
-// restoreWebhookAfterFailedRename moves a webhook back to its DAG's old name
-// when the DAG itself could not move. It runs even if the request was
-// cancelled, since the webhook would otherwise stay under the new name.
-func (a *API) restoreWebhookAfterFailedRename(ctx context.Context, oldName, newName string) {
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), webhookRestoreTimeout)
-	defer cancel()
-	webhooks, err := a.dagWebhooks(ctx)
-	if err == nil && webhooks != nil {
-		err = webhooks.RenameDAG(ctx, newName, oldName)
-	}
-	if err != nil {
-		logger.Error(ctx, "Failed to move webhook back after a failed rename",
-			tag.Error(err),
-			slog.String("old_name", oldName),
-			slog.String("new_name", newName),
-		)
-	}
 }
 
 func (a *API) deletePublicWebhookLog(ctx context.Context, webhook *auth.Webhook) {

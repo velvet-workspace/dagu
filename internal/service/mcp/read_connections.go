@@ -37,10 +37,10 @@ var withoutConnectionSchema = []textReplacement{
 // reference texts. A reference line that starts with one of
 // connectionLinePrefixes is dropped instead.
 var withoutConnectionText = []textReplacement{
-	{"node inventories, connections, and reference resources", "node inventories, and reference resources"},
-	{"nodes, node, inventories, connections, and connection.", "nodes, node, and inventories."},
+	{"node inventories, named sandboxes, connections, and reference resources", "node inventories, named sandboxes, and reference resources"},
+	{"nodes, node, inventories, sandboxes, connections, and connection.", "nodes, node, inventories, and sandboxes."},
 	{"DAG name, node name, connection name, or reference topic name. Required for dag, dag_spec, dag_profile, run, diagnose, run_logs, step_log, foreach_items, foreach_item, node, and connection.", "DAG name, node name, or reference topic name. Required for dag, dag_spec, dag_profile, run, diagnose, run_logs, step_log, foreach_items, foreach_item, and node."},
-	{"Forbidden for references, dags, runs, upgrade, nodes, inventories, and connections.", "Forbidden for references, dags, runs, upgrade, nodes, and inventories."},
+	{"Forbidden for references, dags, runs, upgrade, nodes, inventories, sandboxes, and connections.", "Forbidden for references, dags, runs, upgrade, nodes, inventories, and sandboxes."},
 	{"foreach_items, nodes, and connections.\n", "foreach_items, and nodes.\n"},
 	{" For connections and connection, global (when omitted; the connections of DAGs without a workspace label) or a workspace name; default is not accepted.", ""},
 }
@@ -54,14 +54,14 @@ func (svc *Service) connectionsEnabled() bool {
 }
 
 // referenceText returns ref's text, without its connection text while
-// connections are off, and with the project rules while projects are on.
+// connections are off, and with the namespace rules while namespaces are on.
 func (svc *Service) referenceText(ref referenceResource) string {
 	text := ref.text
 	if !svc.connectionsEnabled() {
 		text = withoutConnections(text)
 	}
-	if svc.projectsEnabled() && referencesTools(ref.topic) {
-		text += projectsReferenceText
+	if svc.namespacesEnabled() && referencesTools(ref.topic) {
+		text += namespacesReferenceText
 	}
 	return text
 }

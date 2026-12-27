@@ -27,6 +27,7 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/auth"
 	"github.com/dagucloud/dagu/v2/internal/backfill"
 	"github.com/dagucloud/dagu/v2/internal/cmn/config"
+	"github.com/dagucloud/dagu/v2/internal/cmn/fileutil"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/cmn/procutil"
@@ -169,13 +170,76 @@ func (a *API) ValidateDAGSpec(ctx context.Context, request api.ValidateDAGSpecRe
 	if request.Body.Name != nil {
 		name = *request.Body.Name
 	}
-	response, _, err := a.ValidateDAGSpecData(ctx, name, request.Body.Spec)
-	return response, err
+	response, dag, err := a.validateDAGSpecData(ctx, name, request.Body.Spec)
+	if err != nil {
+		return nil, err
+	}
+	// A DAG with errors can lack the defaults that decide the sandbox.
+	if response.Valid {
+		response.NewStepSandboxes = a.newStepSandboxes(ctx, dag)
+	}
+	return response, nil
 }
 
-// ValidateDAGSpecData validates a DAG spec and returns its canonical form. Only
-// a caller who may write DAGs in the spec's workspace has a spec validated.
+// ValidateDAGSpecData validates the spec of the DAG called name as dagu
+// validate does, and returns its canonical form. It refuses some specs that
+// the REST API and the web editor save. A rule of Spec 002 "Documents" that
+// the stored DAG breaks already gives a warning, as that DAG may be running.
+// Only a caller who may write DAGs in the spec's workspace has a spec
+// validated.
 func (a *API) ValidateDAGSpecData(ctx context.Context, name, source string) (*api.ValidateDAGSpec200JSONResponse, *ir.DAG, error) {
+	response, dag, err := a.validateDAGSpecData(ctx, name, source)
+	if err != nil {
+		return nil, nil, err
+	}
+	errs, warnings, err := a.validateDocuments(ctx, name, source)
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(errs) == 0 && response.Valid {
+		errs = a.missingModelConnections(dag)
+	}
+	if len(errs) > 0 {
+		response.Valid = false
+		response.Errors = errs.ToStringList()
+		response.Issues = buildValidationIssues(errs, nil, nil)
+		return response, dag, nil
+	}
+	if dag != nil && len(dag.Schedule) > 0 && a.isLibraryDAG(ctx, name) {
+		warnings = append(warnings, spec.LibraryScheduleWarning)
+	}
+	for _, warning := range warnings {
+		response.Warnings = append(response.Warnings, warning)
+		response.Issues = append(response.Issues, api.ValidationIssue{
+			Severity: api.ValidationIssueSeverityWarning,
+			Source:   api.ValidationIssueSourceWarning,
+			Message:  warning,
+		})
+	}
+	return response, dag, nil
+}
+
+// validateDocuments checks the documents of source, the next spec of the DAG
+// called name. A stored DAG that the caller may not see counts as none.
+func (a *API) validateDocuments(ctx context.Context, name, source string) (ir.ErrorList, []string, error) {
+	response, err := a.GetDAGSpec(ctx, api.GetDAGSpecRequestObject{FileName: name})
+	if apiErr, ok := errors.AsType[*Error](err); errors.Is(err, persis.ErrDAGNotFound) || ok && apiErr.Code == api.ErrorCodeNotFound {
+		return spec.ValidateDocuments([]byte(source)), nil, nil
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	stored, ok := response.(*api.GetDAGSpec200JSONResponse)
+	if !ok {
+		return nil, nil, fmt.Errorf("unexpected get DAG spec response %T", response)
+	}
+	errs, warnings := spec.ValidateDocumentsEdit([]byte(stored.Spec), []byte(source), fileutil.TrimYAMLFileExtension(name))
+	return errs, warnings, nil
+}
+
+// validateDAGSpecData is ValidateDAGSpecData with the rules that a save
+// through the REST API enforces.
+func (a *API) validateDAGSpecData(ctx context.Context, name, source string) (*api.ValidateDAGSpec200JSONResponse, *ir.DAG, error) {
 	// Loading a spec reads the files and the environment it names, as a DAG
 	// author does.
 	if err := a.requireWorkspaceWrite(ctx, workspaceNameFromSubmittedSpec(source)); err != nil {
@@ -200,6 +264,7 @@ func (a *API) ValidateDAGSpecData(ctx context.Context, name, source string) (*ap
 
 	details := toDAGDetails(dag)
 	a.redactDAGEnvValues(ctx, details)
+	a.setIdentityErrorCode(ctx, details)
 	if details != nil {
 		details.UpcomingRuns, details.ScheduleCoincidences = a.scheduleFires(ctx, name, dag)
 		details.UpcomingRunsHold = a.upcomingRunsHold(ctx, name, dag, details.UpcomingRuns)
@@ -406,6 +471,7 @@ func (a *API) GetDAGSpec(ctx context.Context, request api.GetDAGSpecRequestObjec
 
 	details := toDAGDetails(dag)
 	a.redactDAGEnvValues(ctx, details)
+	a.setIdentityErrorCode(ctx, details)
 	if details != nil {
 		projectionDAG := dag
 		if dag != nil {
@@ -608,18 +674,16 @@ func (a *API) RenameDAG(ctx context.Context, request api.RenameDAGRequestObject)
 		}
 	}
 
-	webhookMoved, err := a.moveWebhookForRename(ctx, request.FileName, request.Body.NewFileName)
-	if err != nil {
-		return nil, err
-	}
 	if err := a.dagRepository.Rename(ctx, request.FileName, request.Body.NewFileName); err != nil {
-		if webhookMoved {
-			a.restoreWebhookAfterFailedRename(ctx, request.FileName, request.Body.NewFileName)
+		if errors.Is(err, auth.ErrWebhookAlreadyExists) {
+			return nil, &Error{
+				HTTPStatus: http.StatusConflict,
+				Code:       api.ErrorCodeAlreadyExists,
+				Message:    fmt.Sprintf("a webhook for DAG %s already exists; delete it before renaming", request.Body.NewFileName),
+			}
 		}
 		return nil, fmt.Errorf("failed to move DAG: %w", err)
 	}
-	a.migrateDAGSettingsAfterRename(ctx, request.FileName, request.Body.NewFileName)
-	a.migrateDAGPinAfterRename(ctx, request.FileName, request.Body.NewFileName)
 
 	a.logAudit(ctx, audit.CategoryDAG, "dag_rename", map[string]any{
 		"old_name": request.FileName,
@@ -759,11 +823,14 @@ func (a *API) getDAGDetailsData(ctx context.Context, fileName string) (api.GetDA
 	}
 
 	localDAGs := make([]api.LocalDag, 0, len(dag.LocalDAGs))
+	ofFile := []*api.DAGDetails{details}
 	for _, localDAG := range dag.LocalDAGs {
 		local := toLocalDAG(localDAG)
 		a.redactDAGEnvValues(ctx, local.Dag)
 		localDAGs = append(localDAGs, local)
+		ofFile = append(ofFile, local.Dag)
 	}
+	a.setIdentityErrorCode(ctx, ofFile...)
 
 	sort.Slice(localDAGs, func(i, j int) bool {
 		return localDAGs[i].Name < localDAGs[j].Name
@@ -777,15 +844,16 @@ func (a *API) getDAGDetailsData(ctx context.Context, fileName string) (api.GetDA
 	a.resolveHumanTaskResumePending(ctx, dag, nil, &dagStatus, &latestRun)
 
 	return api.GetDAGDetails200JSONResponse{
-		Dag:          details,
-		LatestDAGRun: latestRun,
-		Suspended:    suspended,
-		Pinned:       a.isDAGPinned(ctx, fileName),
-		LocalDags:    localDAGs,
-		Errors:       extractBuildErrors(dag.BuildErrors),
-		Warnings:     dag.BuildWarnings,
-		Spec:         &yamlSpec,
-		EditorHints:  a.buildDAGEditorHints(ctx, dag, fileName),
+		Dag:            details,
+		LatestDAGRun:   latestRun,
+		Suspended:      suspended,
+		Pinned:         a.isDAGPinned(ctx, fileName),
+		LocalDags:      localDAGs,
+		Errors:         extractBuildErrors(dag.BuildErrors),
+		Warnings:       dag.BuildWarnings,
+		Spec:           &yamlSpec,
+		EditorHints:    a.buildDAGEditorHints(ctx, dag, fileName),
+		SandboxSignIns: len(a.signInUses(dag)) > 0,
 	}, nil
 }
 
@@ -1282,7 +1350,7 @@ func (a *API) ExecuteDAG(ctx context.Context, request api.ExecuteDAGRequestObjec
 	if dag, err = a.libraryDAGByLink(ctx, request.FileName, dag); err != nil {
 		return nil, err
 	}
-	if err := a.checkProjectDAGRun(ctx, request.FileName, dag); err != nil {
+	if err := a.checkNamespaceDAGRun(ctx, request.FileName, dag); err != nil {
 		return nil, err
 	}
 	if err := a.requireExecuteForWorkspace(ctx, dagWorkspaceName(dag)); err != nil {
@@ -1458,7 +1526,7 @@ func (a *API) ExecuteDAGSync(ctx context.Context, request api.ExecuteDAGSyncRequ
 			Message:    fmt.Sprintf("DAG %s not found", request.FileName),
 		}
 	}
-	if err := a.checkProjectDAGRun(ctx, request.FileName, dag); err != nil {
+	if err := a.checkNamespaceDAGRun(ctx, request.FileName, dag); err != nil {
 		return nil, err
 	}
 
@@ -1966,7 +2034,7 @@ func (a *API) dispatchStartToCoordinator(ctx context.Context, dag *ir.DAG, opts 
 	taskOpts = append(taskOpts, executor.WithTriggerType(opts.triggerType), executor.WithSkills(ir.SkillEntries(dag)))
 	taskOpts = append(taskOpts, executor.WithBaseConfig(executor.ResolveBaseConfig(dag.BaseConfigData, a.config.Paths.BaseConfig), dag.BaseConfigWorkspace))
 	if dag.SourceFile != "" {
-		taskOpts = append(taskOpts, executor.WithSourceFile(dag.SourceFile))
+		taskOpts = append(taskOpts, executor.WithSourceFile(dag.SourceFile, dag.IdentityFile))
 	}
 	task := executor.CreateTask(
 		dag.Name,
@@ -2038,7 +2106,7 @@ func (a *API) startDAGRunWithOptions(ctx context.Context, dag *ir.DAG, opts star
 		}
 	}
 
-	return a.startPreparedDAGRunWithOptions(ctx, dag, opts, opts.params)
+	return a.startPreparedDAGRunWithOptions(ctx, dag, opts, spec.StartParams(dag))
 }
 
 func (a *API) startPreparedDAGRunWithOptions(
@@ -2179,7 +2247,7 @@ func (a *API) EnqueueDAGDAGRun(ctx context.Context, request api.EnqueueDAGDAGRun
 			Message:    fmt.Sprintf("DAG %s not found", request.FileName),
 		}
 	}
-	if err := a.checkProjectDAGRun(ctx, request.FileName, dag); err != nil {
+	if err := a.checkNamespaceDAGRun(ctx, request.FileName, dag); err != nil {
 		return nil, err
 	}
 	if err := a.requireExecuteForWorkspace(ctx, dagWorkspaceName(dag)); err != nil {
@@ -2320,9 +2388,6 @@ type enqueueRequest struct {
 
 func (a *API) enqueueDAGRun(ctx context.Context, dag *ir.DAG, req enqueueRequest) error {
 	params, dagRunID := req.params, req.dagRunID
-	if err := launchParamsError(params); err != nil {
-		return err
-	}
 	resolvedDAG, err := spec.ResolveRuntimeParams(ctx, dag, params, spec.ResolveRuntimeParamsOptions{
 		BaseConfig:    a.config.Paths.BaseConfig,
 		DAGsDir:       a.config.Paths.DAGsDir,
@@ -2354,6 +2419,11 @@ func (a *API) enqueueDAGRun(ctx context.Context, dag *ir.DAG, req enqueueRequest
 		}
 	}
 
+	startParams := spec.StartParams(dag)
+	if err := launchParamsError(startParams); err != nil {
+		return err
+	}
+
 	// The checks read the queue resolved from the run's params.
 	if req.singleton {
 		if err := a.checkSingletonRunning(ctx, dag); err != nil {
@@ -2370,7 +2440,7 @@ func (a *API) enqueueDAGRun(ctx context.Context, dag *ir.DAG, req enqueueRequest
 		triggerTypeStr = req.triggerType.String()
 	}
 	opts := launcher.EnqueueOptions{
-		Params:         params,
+		Params:         startParams,
 		DAGRunID:       dagRunID,
 		NameOverride:   req.nameOverride,
 		TriggerType:    triggerTypeStr,

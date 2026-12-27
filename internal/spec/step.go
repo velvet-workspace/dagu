@@ -10,9 +10,11 @@ import (
 	"math"
 	"path"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -156,6 +158,10 @@ type step struct {
 	// Secrets lists the names of the DAG secrets that the step gets (Spec 103).
 	Secrets []string `yaml:"secrets,omitempty"`
 
+	// Identity names the workload identities that the step gets, or is false
+	// for none (Spec 116).
+	Identity any `yaml:"identity,omitempty"`
+
 	// Router configuration (type: router)
 	// Value is the expression to evaluate for routing
 	Value string `yaml:"value,omitempty"`
@@ -168,9 +174,12 @@ type step struct {
 	parsedOutputCached bool
 	outputsSet         bool
 	inputsSet          bool
-	// outputSchemaSet reports that the step has the key output_schema, null
-	// included.
-	outputSchemaSet bool
+	// Sandbox is the sandbox of the step, or false for none (Spec 117).
+	Sandbox any `yaml:"sandbox,omitempty"`
+	// sandboxSet reports that the step has the key sandbox, null included.
+	sandboxSet bool
+	// identitySet reports that the step has the key identity, null included.
+	identitySet bool
 	// stepDefaults holds the defaults applied to the step, or nil.
 	stepDefaults *defaults
 }
@@ -383,6 +392,9 @@ type llmConfig struct {
 	MCPServers any `yaml:"mcp_servers,omitempty"`
 	// Chat makes a chat.completion step a chat step (RFC 040).
 	Chat *bool `yaml:"chat,omitempty"`
+	// AskUser gives the model of a chat.completion step the tool ask_user
+	// (RFC 040).
+	AskUser *bool `yaml:"ask_user,omitempty"`
 	// Conversation is refused: a chat.completion step keeps its messages,
 	// which the chat.completion steps that depend on it inherit.
 	Conversation any `yaml:"conversation,omitempty"`
@@ -559,6 +571,7 @@ type stepActionStage []stepActionBuilder
 
 var stepExecutionTargetStage = stepActionStage{
 	{"container", buildStepContainer, false},
+	{sandboxKey, buildStepSandbox, false},
 	{"parallel", buildStepParallel, false},
 	{"foreach", nil, false},
 	{"subDAG", buildStepSubDAG, false},
@@ -691,13 +704,17 @@ func (s *step) build(ctx stepBuildContext) (*ir.Step, error) {
 	// Capabilities-based validators handle all execution type conflicts
 	errs = append(errs, runStepValidationStages(result)...)
 	errs = append(errs, buildStepTrust(s, result)...)
+	if err := buildStepIdentity(s, result); err != nil {
+		errs = append(errs, err)
+	}
 	errs = append(errs, checkHarnessConnections(ctx, result)...)
 
 	// Validate executor config against registered schema
 	// Only validate when config has actual values (not just initialized as empty map)
 	if len(result.ExecutorConfig.Config) > 0 {
 		if err := registry.ValidateExecutorConfig(result.ExecutorConfig.Type, result.ExecutorConfig.Config); err != nil {
-			errs = append(errs, wrapTransformError(s.executorConfigFieldName(), err))
+			field := s.executorConfigFieldName()
+			errs = append(errs, atLocation(within(ctx.location)(field), field, nil, err))
 		}
 	}
 
@@ -707,6 +724,12 @@ func (s *step) build(ctx stepBuildContext) (*ir.Step, error) {
 	}
 
 	deriveCapturedStepOutputs(result)
+
+	if policy := s.RepeatPolicy; policy != nil {
+		result.RepeatPolicyOff = policy.Repeat.IsOff()
+		result.RepeatPolicyIgnored = result.RepeatPolicy.RepeatMode == "" && !reflect.ValueOf(*policy).IsZero()
+	}
+	result.NegativePolicyValues = negativePolicyValues(s, result)
 
 	if len(errs) > 0 {
 		return nil, appendAgentRunNeeds(ctx, errs, agentRun)
@@ -1042,13 +1065,60 @@ func buildStepRetryPolicy(_ stepBuildContext, s *step) (ir.RetryPolicy, error) {
 
 	// Parse maxIntervalSec
 	if s.RetryPolicy.MaxIntervalSec > 0 {
-		result.MaxInterval = time.Second * time.Duration(s.RetryPolicy.MaxIntervalSec)
+		result.MaxInterval, err = ir.DurationFromSeconds(int64(s.RetryPolicy.MaxIntervalSec))
+		if err != nil {
+			return ir.RetryPolicy{}, ir.NewValidationError("retry_policy.max_interval_sec", s.RetryPolicy.MaxIntervalSec, err)
+		}
 	}
 
 	return result, nil
 }
 
+// negativePolicyValues describes each negative number in the retry and repeat
+// policies of s, which builds result. The build reads such a number as 0. A
+// repeat policy that never repeats the step is left out.
+func negativePolicyValues(s *step, result *ir.Step) []string {
+	var found []string
+	add := func(field string, value any, effect string) {
+		if isNegative(value) {
+			found = append(found, fmt.Sprintf("%s: %v is negative and counts as 0%s", field, value, effect))
+		}
+	}
+	if policy := s.RetryPolicy; policy != nil {
+		add("retry_policy.limit", policy.Limit, ", which means no retries")
+		add("retry_policy.interval_sec", policy.IntervalSec, "")
+		add("retry_policy.max_interval_sec", policy.MaxIntervalSec, "")
+	}
+	if policy := s.RepeatPolicy; policy != nil && result.RepeatPolicy.RepeatMode != "" {
+		add("repeat_policy.limit", policy.Limit.Int(), ", which means no limit")
+		add("repeat_policy.interval_sec", policy.IntervalSec.Int(), "")
+		add("repeat_policy.max_interval_sec", policy.MaxIntervalSec.Int(), "")
+	}
+	return found
+}
+
+// isNegative reports whether value is a negative integer or a string that is
+// written as one, even past the range of int. A reference such as ${N} is not.
+func isNegative(value any) bool {
+	switch v := value.(type) {
+	case int:
+		return v < 0
+	case int64:
+		return v < 0
+	case string:
+		// Atoi returns the nearest int for a number out of range, and 0 for
+		// text that is not a number.
+		n, _ := strconv.Atoi(v)
+		return n < 0
+	default:
+		return false
+	}
+}
+
 func parseStepRetryLimit(val any) (int, string, error) {
+	if isNegative(val) {
+		return 0, "", nil
+	}
 	switch v := val.(type) {
 	case int:
 		return v, "", nil
@@ -1069,16 +1139,19 @@ func parseStepRetryLimit(val any) (int, string, error) {
 }
 
 func parseStepRetryInterval(val any) (time.Duration, string, error) {
+	if isNegative(val) {
+		return 0, "", nil
+	}
+	var seconds int64
 	switch v := val.(type) {
 	case int:
-		return time.Second * time.Duration(v), "", nil
+		seconds = int64(v)
 	case int64:
-		return time.Second * time.Duration(v), "", nil
+		seconds = v
 	case uint64:
-		if v > math.MaxInt64 {
-			return 0, "", ir.NewValidationError("retry_policy.interval_sec", v, fmt.Errorf("value %d exceeds maximum int64", v))
-		}
-		return time.Second * time.Duration(v), "", nil
+		// A value past int64 is past a duration's range too, so saturating
+		// lets the range check below reject it.
+		seconds = int64(min(v, math.MaxInt64))
 	case string:
 		return 0, v, nil
 	case nil:
@@ -1086,6 +1159,12 @@ func parseStepRetryInterval(val any) (time.Duration, string, error) {
 	default:
 		return 0, "", ir.NewValidationError("retry_policy.interval_sec", v, fmt.Errorf("invalid type: %T", v))
 	}
+
+	interval, err := ir.DurationFromSeconds(seconds)
+	if err != nil {
+		return 0, "", ir.NewValidationError("retry_policy.interval_sec", val, err)
+	}
+	return interval, "", nil
 }
 
 // parseBackoffValue parses a backoff value from various types (bool, int, float64).
@@ -1176,7 +1255,7 @@ func buildStepRepeatPolicy(_ stepBuildContext, s *step) (ir.RepeatPolicy, error)
 	result.IntervalStr = rp.IntervalSec.Str()
 
 	// Read limit from typed field
-	result.Limit = rp.Limit.Int()
+	result.Limit = max(rp.Limit.Int(), 0)
 	result.LimitStr = rp.Limit.Str()
 
 	if rp.Condition != "" {
@@ -2290,6 +2369,13 @@ func buildStepExecutor(ctx stepBuildContext, s *step, result *ir.Step) error {
 				return err
 			}
 		}
+		var err error
+		if stepConfig, err = takeHarnessChat(s, stepConfig, result); err != nil {
+			return err
+		}
+		if stepConfig, err = takeHarnessConversation(s, stepConfig, result); err != nil {
+			return err
+		}
 		if raw, ok := stepConfig["prompt_files"]; ok {
 			files, err := parseHarnessPromptFiles(raw)
 			if err != nil {
@@ -2372,19 +2458,17 @@ func buildStepExecutor(ctx stepBuildContext, s *step, result *ir.Step) error {
 		result.ExecutorConfig.Config = mergeKubernetesExecutorConfig(ctx.dag.Kubernetes, result.ExecutorConfig.Config)
 	}
 	if result.ExecutorConfig.Type != "" && !isBuiltinStepTypeName(result.ExecutorConfig.Type) {
-		return ir.NewValidationError(
-			"type",
-			result.ExecutorConfig.Type,
-			fmt.Errorf("unknown action %q", result.ExecutorConfig.Type),
-		)
+		return atLocation(ctx.location, "type", result.ExecutorConfig.Type,
+			unknownType(result.ExecutorConfig.Type, ctx.customStepTypes))
 	}
 	if result.ExecutorConfig.Type == "harness" {
 		var defs ir.HarnessDefinitions
 		if ctx.dag != nil {
 			defs = ctx.dag.Harnesses
 		}
+		field := s.executorConfigFieldName()
 		if err := validateHarnessProviderConfig(defs, result.ExecutorConfig.Config); err != nil {
-			return err
+			return atLocation(within(ctx.location)(field), field, nil, err)
 		}
 		fallbacks, err := extractHarnessFallback(cloneMap(result.ExecutorConfig.Config))
 		if err != nil {
@@ -2392,7 +2476,8 @@ func buildStepExecutor(ctx stepBuildContext, s *step, result *ir.Step) error {
 		}
 		for i := range fallbacks {
 			if err := validateHarnessProviderConfig(defs, fallbacks[i]); err != nil {
-				return fmt.Errorf("harness: invalid fallback[%d]: %w", i, err)
+				path := fmt.Sprintf("%s.fallback[%d]", field, i)
+				return atLocation(within(ctx.location)(path), path, nil, err)
 			}
 		}
 	}
@@ -2588,7 +2673,7 @@ func isRedisZeroValue(v any) bool {
 }
 
 // buildStepParallel parses the parallel field in the step definition.
-func buildStepParallel(_ stepBuildContext, s *step, result *ir.Step) error {
+func buildStepParallel(ctx stepBuildContext, s *step, result *ir.Step) error {
 	if s.Parallel == nil {
 		return nil
 	}
@@ -2656,7 +2741,8 @@ func buildStepParallel(_ stepBuildContext, s *step, result *ir.Step) error {
 					return ir.NewValidationError("parallel.max_concurrent", val, fmt.Errorf("parallel.max_concurrent must be an integer, got %T", val))
 				}
 			default:
-				return ir.NewValidationError("parallel", v, fmt.Errorf("unknown parallel field %q", key))
+				return unknownStepKey(within(ctx.location)("parallel"), "parallel", key, v,
+					[]string{"items", "separator", "max_concurrent"})
 			}
 		}
 
@@ -2691,9 +2777,9 @@ func buildStepForeach(ctx stepBuildContext, s *step, result *ir.Step) error {
 
 func validateForeachExecutionTarget(s *step) error {
 	targets := map[string]bool{
-		"run":      s.Run != nil,
+		// Both run and the deprecated command arrive as the command.
+		"run":      s.Run != nil || s.Command != nil,
 		"action":   s.Action != "",
-		"command":  s.Command != nil,
 		"exec":     s.Exec != nil,
 		"script":   s.Script != "",
 		"call":     s.Call != "",
@@ -2769,8 +2855,8 @@ func parseForeachConfig(ctx stepBuildContext, raw any, defs *defaults) (*ir.Fore
 			}
 			cfg.Collect = collect
 		default:
-			return nil, ir.NewValidationError("foreach", raw,
-				fmt.Errorf("unknown foreach field %q", key))
+			return nil, unknownStepKey(within(ctx.location)("foreach"), "foreach", key, obj,
+				[]string{"items", "as", "key", "max_concurrent", "steps", "collect"})
 		}
 	}
 
@@ -2847,12 +2933,19 @@ func parseForeachSteps(ctx stepBuildContext, value any, defs *defaults) ([]ir.St
 			return nil, ir.NewValidationError("foreach.steps", rawStep,
 				fmt.Errorf("foreach.steps[%d] must be an object, got %T", idx, rawStep))
 		}
-		if err := rejectStepTrustKeys(fmt.Sprintf("foreach.steps[%d]", idx), stepMap, "a step of foreach.steps", ""); err != nil {
+		if err := rejectStepTrustKeys(fmt.Sprintf("foreach.steps[%d]", idx), stepMap, "a step of foreach.steps", foreachTrustHints); err != nil {
 			return nil, err
 		}
 		builtStep, err := buildStepFromRaw(ctx, idx, stepMap, names, defs)
 		if err != nil {
-			return nil, ir.NewValidationError("foreach.steps", rawStep, err)
+			parent, body := within(ctx.location)("foreach"), stepLocation(stepMap, idx)
+			return nil, mapErrors(err, func(e error) error {
+				location := parent
+				if !strings.Contains(e.Error(), body) {
+					location += ": " + body
+				}
+				return atLocation(location, "foreach.steps", nil, e)
+			})
 		}
 		steps = append(steps, *builtStep)
 	}
@@ -2961,7 +3054,7 @@ func buildStepLLM(ctx stepBuildContext, s *step, result *ir.Step) error {
 }
 
 // buildStepChat makes a chat.completion step whose with sets chat a chat
-// step (RFC 040).
+// step, and one whose with sets ask_user an ask_user step (RFC 040).
 func buildStepChat(s *step, result *ir.Step) error {
 	if s.LLM == nil {
 		return nil
@@ -2969,23 +3062,20 @@ func buildStepChat(s *step, result *ir.Step) error {
 	if s.LLM.Conversation != nil {
 		return ir.NewValidationError("llm.conversation", nil, errChatCompletionConversation)
 	}
-	if s.LLM.Chat == nil || !*s.LLM.Chat {
-		return nil
-	}
+	chat := s.LLM.Chat != nil && *s.LLM.Chat
+	askUser := s.LLM.AskUser != nil && *s.LLM.AskUser
 	if result.ExecutorConfig.Type != ir.ExecutorTypeChat {
-		return ir.NewValidationError("llm.chat", true,
-			fmt.Errorf("chat works only on a chat.completion step, under with"))
+		for _, key := range []struct {
+			name string
+			set  bool
+		}{{ir.HarnessChatKey, chat}, {ir.HarnessAskUserKey, askUser}} {
+			if key.set {
+				return ir.NewValidationError("llm."+key.name, true,
+					fmt.Errorf("%s works only on a chat.completion step, under with", key.name))
+			}
+		}
 	}
-	if s.OutputSchema != nil {
-		return ir.NewValidationError(outputSchemaKey, nil,
-			fmt.Errorf("output_schema is not valid in a chat step; the step ends with the outputs of its last turn"))
-	}
-	if s.RepeatPolicy != nil {
-		return ir.NewValidationError("repeat_policy", nil,
-			fmt.Errorf("repeat_policy is not valid in a chat step; each turn waits for a message"))
-	}
-	result.Chat = true
-	return nil
+	return setConversationKeys(s, "llm.", chat, askUser, result)
 }
 
 // errChatCompletionConversation refuses with.conversation, which a

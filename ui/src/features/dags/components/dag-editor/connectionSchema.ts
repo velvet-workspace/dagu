@@ -3,6 +3,7 @@
 
 import type { JSONSchema } from '@/lib/schema-utils';
 import { ConnectionProviderName, type components } from '@/api/v1/schema';
+import { isIdentityProvider } from '@/features/identities/settings';
 
 type Connection = components['schemas']['Connection'];
 export type ConnectionToolServer =
@@ -37,7 +38,7 @@ export interface EditorConnectionHint extends Connection {
 }
 
 /**
- * The connections of the DAG's workspace, or of its project while projects
+ * The connections of the DAG's workspace, or of its namespace while namespaces
  * are on, as the editor reads them. `unavailable` while connections are
  * off, before the DAG is read, and for a DAG of a remote node, whose
  * connections this server does not serve. `workspace` is the workspace
@@ -120,12 +121,16 @@ export function connectionFieldUse(
  * Whether a field of use can name a connection of provider, as the server
  * admits it. A model connection holds a model key, which only model steps
  * use, and a model step takes no token. An mcp connection's token is
- * issued for its MCP server alone, so only mcp.call takes it.
+ * issued for its MCP server alone, so only mcp.call takes it. An identity
+ * connection serves only the key `identity`, which is no such field.
  */
 export function connectionFits(
   use: ConnectionUse,
   provider: ConnectionProviderName
 ): boolean {
+  if (isIdentityProvider(provider)) {
+    return false;
+  }
   switch (use) {
     case 'model':
       return provider === ConnectionProviderName.model;

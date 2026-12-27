@@ -24,12 +24,14 @@ import { downloadFile } from '@/lib/download';
 import { useSimpleToast } from '@/components/ui/simple-toast';
 import { useConfig } from '../../../../contexts/ConfigContext';
 import { useRemoteNode } from '../../../../contexts/RemoteNodeContext';
-import { useRequestProject } from '../../../../contexts/ProjectContext';
+import { useRequestNamespace } from '../../../../contexts/NamespaceContext';
+import { NAMESPACE_PARAM } from '@/lib/namespace';
 import { useUserPreferences } from '../../../../contexts/UserPreference';
 import { useQuery } from '../../../../hooks/api';
 import { whenEnabled } from '../../../../hooks/queryUtils';
 import { useDAGRunLogsSSE } from '../../../../hooks/useDAGRunLogsSSE';
 import { AnsiLine } from '@/lib/ansi';
+import { getQueryErrorMessage } from '@/lib/queryErrors';
 import { parseSchedulerLogLine } from '@/lib/scheduler-log';
 import LoadingIndicator from '@/components/ui/loading-indicator';
 import { ActivityLine } from './ActivityLine';
@@ -40,19 +42,17 @@ import { useI18n } from '@/i18n/I18nProvider';
 import { LogChunks } from './LogChunks';
 import {
   awayKeys,
-  distanceFromLiveEnd,
   lineAt,
   LogOrderToggle,
   useLogOrder,
 } from './LogOrderToggle';
 import { LogViewModeSwitch, type LogViewMode } from './LogViewModeSwitch';
+import { useLiveEnd } from './useLiveEnd';
 import { ToggleButton, ToggleGroup } from '@/components/ui/toggle-group';
 
 // Largest tail size streamed over SSE; larger page sizes fall back to REST
 // polling so a live stream does not push very large payloads on every update.
 const MAX_SSE_TAIL_LINES = 10000;
-/** Distance from the bottom, in pixels, that still counts as following. */
-const TAIL_THRESHOLD_PX = 4;
 
 // Extended Log type with pagination fields
 interface LogWithPagination {
@@ -105,7 +105,7 @@ function ExecutionLog({
 }: Props) {
   const { ts } = useI18n();
   const remoteNode = useRemoteNode();
-  const project = useRequestProject();
+  const namespace = useRequestNamespace();
   const config = useConfig();
   const { showToast } = useSimpleToast();
   const { preferences, updatePreference } = useUserPreferences();
@@ -160,7 +160,6 @@ function ExecutionLog({
   // Refs to track component state
   const isInitialLoad = useRef(true);
   const navigationTimeoutRef = useRef<NodeJS.Timeout | null>(null);
-  const logContainerRef = useRef<HTMLDivElement>(null);
 
   // Determine if this is a sub dagRun - check both rootDAGRunId AND rootDAGRunName
   const isSubDAGRun =
@@ -255,15 +254,6 @@ function ExecutionLog({
   const sseLogData: LogWithPagination | null =
     useSSE && sseResult.data ? sseResult.data.schedulerLog : null;
 
-  // The live end of the log: the bottom when the oldest line is at the top,
-  // the top when the newest line is.
-  const scrollToLiveEnd = useCallback(() => {
-    const container = logContainerRef.current;
-    if (container) {
-      container.scrollTop = newestFirst ? 0 : container.scrollHeight;
-    }
-  }, [newestFirst]);
-
   const latestData = (sseLogData || data || cachedData) as
     | LogWithPagination
     | null
@@ -293,18 +283,15 @@ function ExecutionLog({
   // newest lines and keeps following them until its reader moves.
   const followedDisplayMode = canFollow ? displayMode : undefined;
   const keepsReaderPlace = !isLiveMode && readerAwayRange === range;
-  useLayoutEffect(() => {
-    if (following && viewMode === 'tail' && !keepsReaderPlace) {
-      scrollToLiveEnd();
-    }
-  }, [
-    latestData?.content,
-    followedDisplayMode,
-    following,
-    keepsReaderPlace,
-    viewMode,
+  const pinned = following && viewMode === 'tail' && !keepsReaderPlace;
+  const {
+    container: logContainerRef,
     scrollToLiveEnd,
-  ]);
+    onScroll,
+  } = useLiveEnd({ pinned, newestFirst, onLeave: pauseFollowing });
+  useLayoutEffect(() => {
+    if (pinned) scrollToLiveEnd();
+  }, [latestData?.content, followedDisplayMode, pinned, scrollToLiveEnd]);
 
   // Handle data loading and navigation state
   useEffect(() => {
@@ -401,6 +388,14 @@ function ExecutionLog({
     }, 500);
   }
 
+  const showDownloadError = useCallback(
+    (err: unknown) =>
+      showToast(getQueryErrorMessage(err, ts('Could not request download')), {
+        variant: 'error',
+      }),
+    [showToast, ts]
+  );
+
   const handleDownload = useCallback(async () => {
     const endpoint = isSubDAGRun
       ? `${config.apiURL}/dag-runs/${dagRun?.rootDAGRunName}/${dagRun?.rootDAGRunId}/sub-dag-runs/${dagRun?.dagRunId}/log/download`
@@ -408,14 +403,23 @@ function ExecutionLog({
 
     const url = new URL(endpoint, window.location.origin);
     url.searchParams.set('remoteNode', remoteNode);
-    if (project) url.searchParams.set('project', project);
+    if (namespace) url.searchParams.set(NAMESPACE_PARAM, namespace);
 
     try {
       await downloadFile(url.toString(), `${name}-${dagRunId}-scheduler.log`);
     } catch (err) {
-      console.error('Download failed:', err);
+      showDownloadError(err);
     }
-  }, [config.apiURL, name, dagRunId, dagRun, isSubDAGRun, project, remoteNode]);
+  }, [
+    config.apiURL,
+    name,
+    dagRunId,
+    dagRun,
+    isSubDAGRun,
+    namespace,
+    remoteNode,
+    showDownloadError,
+  ]);
 
   const handleDownloadStepLogs = useCallback(
     async (event: React.MouseEvent<HTMLButtonElement>) => {
@@ -427,7 +431,7 @@ function ExecutionLog({
           : `${config.apiURL}/dag-runs/${name}/${dagRunId}/steps/log/download`;
         const url = new URL(endpoint, window.location.origin);
         url.searchParams.set('remoteNode', remoteNode);
-        if (project) url.searchParams.set('project', project);
+        if (namespace) url.searchParams.set(NAMESPACE_PARAM, namespace);
         const outcome = await downloadFile(
           url.toString(),
           `${name}-${dagRunId}-steps.zip`,
@@ -440,10 +444,7 @@ function ExecutionLog({
           });
         }
       } catch (err) {
-        showToast(
-          err instanceof Error ? err.message : 'Could not request download',
-          { variant: 'error' }
-        );
+        showDownloadError(err);
       } finally {
         button.disabled = false;
       }
@@ -454,9 +455,10 @@ function ExecutionLog({
       dagRunId,
       dagRun,
       isSubDAGRun,
-      project,
+      namespace,
       remoteNode,
       showToast,
+      showDownloadError,
     ]
   );
 
@@ -503,7 +505,7 @@ function ExecutionLog({
 
   // API may count trailing newline as extra line; use lines.length if within 1
   const effectiveTotalLines =
-    totalLines - lines.length <= 1 ? lines.length : totalLines;
+    !hasMore && totalLines - lines.length <= 1 ? lines.length : totalLines;
 
   const totalPages = calculateTotalPages(effectiveTotalLines, pageSize);
   const showNavigation = effectiveTotalLines > lines.length || hasMore;
@@ -804,14 +806,7 @@ function ExecutionLog({
             pauseFollowing();
           }
         }}
-        onScroll={(event) => {
-          if (
-            distanceFromLiveEnd(event.currentTarget, newestFirst) >
-            TAIL_THRESHOLD_PX
-          ) {
-            pauseFollowing();
-          }
-        }}
+        onScroll={onScroll}
         className={`relative min-h-0 flex-1 overflow-auto rounded-lg ${displayMode === 'raw' ? `bg-muted pb-4 pr-4 pt-4 ${preferences.logWrap ? '' : 'overflow-x-auto'}` : 'border border-border bg-card'}`}
       >
         {isNavigating && (

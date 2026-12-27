@@ -5,6 +5,7 @@ package api
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -30,6 +31,31 @@ type mockSyncService struct {
 	deleteAllMissing func(ctx context.Context, message string) ([]string, error)
 	moveFn           func(ctx context.Context, oldID, newID, message string, force bool) error
 	getSyncItemDiff  func(ctx context.Context, itemID string) (*gitsync.SyncItemDiff, error)
+	publishChanges   func(ctx context.Context, changes gitsync.ChangeSet) (*gitsync.ChangeResult, error)
+	discardErr       error
+}
+
+func (m *mockSyncService) Items(context.Context, []gitsync.ItemSelector) ([]gitsync.ItemView, error) {
+	return nil, nil
+}
+
+func (m *mockSyncService) PlanChanges(context.Context, gitsync.ChangeSet) (*gitsync.ChangePlan, error) {
+	return &gitsync.ChangePlan{}, nil
+}
+
+func (m *mockSyncService) PublishChanges(ctx context.Context, changes gitsync.ChangeSet) (*gitsync.ChangeResult, error) {
+	if m.publishChanges != nil {
+		return m.publishChanges(ctx, changes)
+	}
+	return &gitsync.ChangeResult{}, nil
+}
+
+func (m *mockSyncService) DiscardItems(context.Context, []gitsync.ItemRevision, bool) ([]gitsync.PlannedItem, error) {
+	return nil, nil
+}
+
+func (m *mockSyncService) PreviewPull(context.Context) (*gitsync.PullPreview, error) {
+	return &gitsync.PullPreview{}, nil
 }
 
 func (m *mockSyncService) Pull(_ context.Context) (*gitsync.SyncResult, error) {
@@ -50,7 +76,7 @@ func (m *mockSyncService) PublishAll(ctx context.Context, message string, itemID
 	return m.publishAllFn(ctx, message, itemIDs)
 }
 
-func (m *mockSyncService) Discard(_ context.Context, _ string) error { return nil }
+func (m *mockSyncService) Discard(context.Context, string) error { return m.discardErr }
 
 func (m *mockSyncService) Forget(ctx context.Context, itemIDs []string) ([]string, error) {
 	if m.forgetFn != nil {
@@ -87,11 +113,13 @@ func (m *mockSyncService) DeleteAllMissing(ctx context.Context, message string) 
 	return nil, nil
 }
 
-func (m *mockSyncService) Move(ctx context.Context, oldID, newID, message string, force bool) error {
+func (m *mockSyncService) Move(ctx context.Context, oldID, newID, message string, force bool) (*gitsync.SyncResult, error) {
 	if m.moveFn != nil {
-		return m.moveFn(ctx, oldID, newID, message, force)
+		if err := m.moveFn(ctx, oldID, newID, message, force); err != nil {
+			return nil, err
+		}
 	}
-	return nil
+	return &gitsync.SyncResult{Message: "moved " + oldID}, nil
 }
 
 func (m *mockSyncService) GetStatus(ctx context.Context) (*gitsync.OverallStatus, error) {
@@ -378,6 +406,52 @@ func TestSyncPublishAll_Validation(t *testing.T) {
 		assert.Equal(t, []string{"alpha", "zeta"}, gotIDs)
 	})
 
+	t.Run("missing item IDs with no publishable items", func(t *testing.T) {
+		t.Parallel()
+
+		for _, tc := range []struct {
+			name    string
+			status  *gitsync.OverallStatus
+			code    int
+			message string
+		}{
+			{
+				name: "status not read",
+				status: &gitsync.OverallStatus{
+					Summary:   gitsync.SummaryError,
+					LastError: ptrOf("cannot read wiki directory"),
+				},
+				code:    http.StatusInternalServerError,
+				message: "cannot read wiki directory",
+			},
+			{
+				name: "status read with a saved error",
+				status: &gitsync.OverallStatus{
+					Summary:   gitsync.SummaryError,
+					LastError: ptrOf("last pull failed"),
+					Items:     map[string]*gitsync.SyncItemState{},
+				},
+				code:    http.StatusBadRequest,
+				message: "No modified or untracked",
+			},
+		} {
+			a := newSyncAPIForTest(&mockSyncService{
+				getStatusFn: func(context.Context) (*gitsync.OverallStatus, error) {
+					return tc.status, nil
+				},
+			})
+
+			_, err := a.SyncPublishAll(context.Background(), apigen.SyncPublishAllRequestObject{
+				Body: &apigen.SyncPublishAllRequest{},
+			})
+
+			var apiErr *Error
+			require.ErrorAs(t, err, &apiErr, tc.name)
+			assert.Equal(t, tc.code, apiErr.HTTPStatus, tc.name)
+			assert.Contains(t, apiErr.Message, tc.message, tc.name)
+		}
+	})
+
 	t.Run("maps validation error from service to 400", func(t *testing.T) {
 		t.Parallel()
 
@@ -401,6 +475,27 @@ func TestSyncPublishAll_Validation(t *testing.T) {
 		require.ErrorAs(t, err, &apiErr)
 		assert.Equal(t, http.StatusBadRequest, apiErr.HTTPStatus)
 		assert.Contains(t, apiErr.Message, "not tracked")
+	})
+
+	// A namespace's git sync that is off answers with its own message, and is
+	// also gitsync.ErrNotEnabled.
+	t.Run("keeps a namespace's answer for its git sync being off", func(t *testing.T) {
+		t.Parallel()
+
+		off := &Error{Code: apigen.ErrorCodeInternalError, Message: "git sync is off for namespace ops", HTTPStatus: http.StatusServiceUnavailable}
+		a := newSyncAPIForTest(&mockSyncService{
+			publishAllFn: func(_ context.Context, _ string, _ []string) (*gitsync.SyncResult, error) {
+				return nil, errors.Join(off, gitsync.ErrNotEnabled)
+			},
+		})
+
+		_, err := a.SyncPublishAll(context.Background(), apigen.SyncPublishAllRequestObject{
+			Body: &apigen.SyncPublishAllRequest{ItemIds: ptrOf([]string{"etl"})},
+		})
+
+		var apiErr *Error
+		require.ErrorAs(t, err, &apiErr)
+		assert.Equal(t, off, apiErr)
 	})
 
 	t.Run("maps invalid DAG ID error from service to 400", func(t *testing.T) {
@@ -934,8 +1029,7 @@ func TestMoveSyncItem(t *testing.T) {
 			},
 		})
 		require.NoError(t, err)
-		_, ok := resp.(apigen.MoveSyncItem200JSONResponse)
-		assert.True(t, ok)
+		assert.Equal(t, apigen.MoveSyncItem200JSONResponse{Message: "moved old-dag"}, resp)
 		assert.Equal(t, "old-dag", gotOld)
 		assert.Equal(t, "new-dag", gotNew)
 		assert.Equal(t, "rename workflow", gotMsg)
@@ -1059,6 +1153,19 @@ func TestToAPISyncResultIncludesDeletedItems(t *testing.T) {
 	assert.Equal(t, []string{"scripts/run.sh"}, *result.Deleted)
 }
 
+func TestToAPISyncResultNamesWhatRenamesLeave(t *testing.T) {
+	t.Parallel()
+
+	result := toAPISyncResult(&gitsync.SyncResult{
+		NotSuspended: []string{"team/report"},
+		LeftWebhooks: []gitsync.LeftWebhook{{From: "etl", To: "nightly"}},
+	})
+
+	assert.Equal(t, &[]string{"team/report"}, result.NotSuspended)
+	assert.Equal(t, &[]apigen.SyncLeftWebhook{{From: "etl", To: "nightly"}}, result.LeftWebhooks)
+	assert.Nil(t, toAPISyncResult(&gitsync.SyncResult{}).LeftWebhooks)
+}
+
 // configSyncService keeps the settings that UpdateConfig saves, and
 // returns warnings with them.
 type configSyncService struct {
@@ -1114,7 +1221,7 @@ func TestSyncConfigUpdateWarnings(t *testing.T) {
 	require.NoError(t, err)
 	assert.Nil(t, resp.(apigen.UpdateSyncConfig200JSONResponse).Warnings)
 
-	const warning = "the settings are saved, but these files that git_sync synced to the default project could not be removed: ops/etl.yaml (permission denied); delete them, or retry: the next git_sync pull removes them"
+	const warning = "the settings are saved, but these files that git_sync synced to the default namespace could not be removed: ops/etl.yaml (permission denied); delete them, or retry: the next git_sync pull removes them"
 	svc.warnings = []string{warning}
 	resp, err = a.UpdateSyncConfig(t.Context(), update)
 	require.NoError(t, err)
@@ -1194,7 +1301,7 @@ func TestSyncConfigHidesURLCredentials(t *testing.T) {
 func TestSyncWritesWaitForPathPull(t *testing.T) {
 	t.Parallel()
 	pending := fmt.Errorf("the sync path changed to %q and a pull of it is running; retry once it finishes: %w",
-		"ops", gitsync.ErrPathPullPending)
+		"ops", gitsync.ErrPullPending)
 	a := newSyncAPIForTest(&mockSyncService{
 		publishFn: func(context.Context, string) (*gitsync.SyncResult, error) { return nil, pending },
 		publishAllFn: func(context.Context, string, []string) (*gitsync.SyncResult, error) {
@@ -1206,9 +1313,14 @@ func TestSyncWritesWaitForPathPull(t *testing.T) {
 		},
 		deleteAllMissing: func(context.Context, string) ([]string, error) { return nil, pending },
 		moveFn:           func(context.Context, string, string, string, bool) error { return pending },
+		discardErr:       pending,
 	})
 	ctx := context.Background()
 
+	_, err := a.DiscardSyncItemChanges(ctx, apigen.DiscardSyncItemChangesRequestObject{ItemId: "etl"})
+	discard, ok := errors.AsType[*Error](err)
+	require.True(t, ok, "error = %v", err)
+	assert.Equal(t, &Error{Code: apigen.ErrorCodeConflict, Message: pending.Error(), HTTPStatus: http.StatusConflict}, discard)
 	publish, err := a.PublishSyncItem(ctx, apigen.PublishSyncItemRequestObject{ItemId: "etl"})
 	require.NoError(t, err)
 	assert.Equal(t, apigen.PublishSyncItem409JSONResponse{ItemId: "etl", Message: pending.Error()}, publish)

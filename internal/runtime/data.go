@@ -57,6 +57,13 @@ type NodeState struct {
 	FinishedAt time.Time
 	// RetryCount is the number of retries happened based on the retry policy.
 	RetryCount int
+	// Epoch is the number of the node's execution in the attempt once the node
+	// ran again on request, and 0 before.
+	Epoch int
+	// RetryQueued reports that the node has ended and waits to run again.
+	RetryQueued bool
+	// Hold keeps the node from starting until a person releases or retries it.
+	Hold *ir.StepHold
 	// RetriedAt is the time when the node was retried last time.
 	RetriedAt time.Time
 	// DoneCount is the number of times the node was executed.
@@ -83,7 +90,8 @@ type NodeState struct {
 	// Error is the error that the executor encountered.
 	Error error
 	// Unsettled records that Error came from an attempt that may have changed
-	// something outside Dagu without confirming it.
+	// something outside Dagu without confirming it, or whose child run a person
+	// rejected.
 	Unsettled bool
 	// PreconditionResults records the latest precondition evaluation.
 	PreconditionResults []ir.ConditionResult
@@ -96,6 +104,9 @@ type NodeState struct {
 	// ExitCode is the exit code that the command exited with.
 	// It only makes sense when the node is a command executor.
 	ExitCode int
+	// ContinueOnMatched records whether the failed step matched the exit_code
+	// or output conditions of its continue_on. It is nil until that is decided.
+	ContinueOnMatched *bool
 	// Parallel contains the evaluated parallel execution state for the node.
 	// This is populated when a step has parallel configuration and tracks
 	// all the items that need to be executed in parallel.
@@ -140,6 +151,9 @@ type NodeState struct {
 	ModelUsage *ir.StepModelUsage
 	// Connection is the connection the step's latest attempt used.
 	Connection *ir.NodeConnection
+	// Identities are the workload identities of the step's latest attempt
+	// that got a token.
+	Identities []ir.NodeIdentity
 	// ConnectionCause names the connections that caused the failure of the
 	// sub-DAG runs of the step's latest attempt.
 	ConnectionCause []string
@@ -151,6 +165,8 @@ type NodeState struct {
 	// MCPRefused counts the calls of the latest attempt that the MCP gateway
 	// did not send to a server.
 	MCPRefused int
+	// Sandbox is the sandbox of the step's latest attempt.
+	Sandbox *ir.NodeSandbox
 	// ApprovalInputs stores key-value parameters provided during approval.
 	// These are available as environment variables in subsequent steps.
 	ApprovalInputs map[string]string
@@ -177,6 +193,9 @@ type NodeState struct {
 	// PushBackPreviousStdout stores the stdout log path from the execution that
 	// was reset by the latest push-back.
 	PushBackPreviousStdout string
+	// ReplacedSubRuns tells that a push-back made the step start its child runs
+	// over, and which ones it had before.
+	ReplacedSubRuns *ir.ReplacedSubRuns
 	// Chat is the state of a chat step between its turns.
 	Chat *ir.NodeChat
 }
@@ -241,6 +260,7 @@ func (d *Data) ResetError() {
 	d.inner.State.Error = nil
 	d.inner.State.Unsettled = false
 	d.inner.State.ExitCode = 0
+	d.inner.State.ContinueOnMatched = nil
 }
 
 func (d *Data) SetExecutorConfig(cfg ir.ExecutorConfig) {
@@ -364,6 +384,15 @@ func (d *Data) AddSubRunsRepeated(subRun ...SubDAGRun) {
 	d.inner.State.SubRunsRepeated = append(d.inner.State.SubRunsRepeated, subRun...)
 }
 
+// clearSubRuns drops the sub DAG runs of the node, the repeated ones included.
+func (d *Data) clearSubRuns() {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.inner.State.SubRuns = nil
+	d.inner.State.SubRunsRepeated = nil
+}
+
 func (d *Data) Setup(ctx context.Context, logFile string, startedAt time.Time) error {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -428,6 +457,13 @@ func (d *Data) State() NodeState {
 	defer d.mu.RUnlock()
 
 	return d.inner.State
+}
+
+func (d *Data) setState(state NodeState) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.inner.State = state
 }
 
 func (d *Data) Status() ir.NodeStatus {
@@ -906,6 +942,16 @@ func (d *Data) GetExitCode() int {
 	return d.inner.State.ExitCode
 }
 
+// cacheContinueOnDecision records decision for the current attempt and returns
+// it.
+func (d *Data) cacheContinueOnDecision(decision bool) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+
+	d.inner.State.ContinueOnMatched = &decision
+	return decision
+}
+
 func (d *Data) SetExitCode(exitCode int) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -922,32 +968,35 @@ func (d *Data) SetWorkingDir(workingDir string) {
 }
 
 // ClearState resets the step for another execution. It keeps what the
-// step's earlier attempts spent on models, which the run still spent.
+// step's earlier attempts spent on models, which the run still spent, and
+// the child runs that push-backs replaced.
 func (d *Data) ClearState(s ir.Step) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
-	d.inner.State = NodeState{ModelUsage: d.inner.State.ModelUsage}
+	d.inner.State = NodeState{ModelUsage: d.inner.State.ModelUsage, ReplacedSubRuns: d.inner.State.ReplacedSubRuns}
 
 	// Reset the state of the step
 	d.inner.Step = s
 }
 
 // clearStateForRetry resets the step for another execution but keeps its
-// push-back context. A retry re-runs the step within the same push-back cycle,
-// so the reviewer feedback still applies. What the earlier attempts spent on
-// models stays, as the run still spent it, and a step with nodes keeps the
-// records of the nodes it ran on.
+// push-back context and its hold. A retry re-runs the step within the same
+// push-back cycle, so the reviewer feedback still applies. What the earlier
+// attempts spent on models stays, as the run still spent it, and a step with
+// nodes keeps the records of the nodes it ran on.
 func (d *Data) clearStateForRetry(s ir.Step) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 
 	previous := d.inner.State
 	d.inner.State = NodeState{
+		Hold:                   previous.Hold,
 		ApprovalIteration:      previous.ApprovalIteration,
 		PushBackInputs:         previous.PushBackInputs,
 		PushBackHistory:        previous.PushBackHistory,
 		PushBackPreviousStdout: previous.PushBackPreviousStdout,
+		ReplacedSubRuns:        previous.ReplacedSubRuns,
 		ModelUsage:             previous.ModelUsage,
 		RetryNodeRunsDir:       nodeRunsToRetry(d.inner.Step, previous),
 		Chat:                   chatToRetry(previous.Chat),
@@ -970,6 +1019,26 @@ func (d *Data) finishChatTurn() {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.inner.State.Chat = nil
+}
+
+// endConversation records that the agent of an ask_user step ended its
+// conversation at at, with a turn that asked nothing.
+func (d *Data) endConversation(at time.Time) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.Chat = &ir.NodeChat{EndedAt: stringutil.FormatTime(at)}
+}
+
+func (d *Data) setHold(hold *ir.StepHold) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.Hold = hold
+}
+
+func (d *Data) setEpoch(epoch int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.Epoch = epoch
 }
 
 func (d *Data) MarkError(err error) {
@@ -1062,12 +1131,26 @@ func (d *Data) SetConnection(conn *ir.NodeConnection) {
 	d.inner.State.Connection = conn.Clone()
 }
 
+// setIdentities records the workload identities that the step's attempt uses.
+func (d *Data) setIdentities(identities []ir.NodeIdentity) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.Identities = slices.Clone(identities)
+}
+
 // SetConnectionCause records the connections that caused the failure of
 // the sub-DAG runs of the step's attempt.
 func (d *Data) SetConnectionCause(names []string) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	d.inner.State.ConnectionCause = slices.Clone(names)
+}
+
+// SetSandbox records the sandbox of the step's attempt.
+func (d *Data) SetSandbox(sb *ir.NodeSandbox) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.inner.State.Sandbox = sb.Clone()
 }
 
 // SetMCPUse records how the step's attempt used the MCP gateway.

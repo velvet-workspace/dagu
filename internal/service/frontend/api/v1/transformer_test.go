@@ -664,6 +664,33 @@ func TestToDAGRunDetailsIncludesLifecycleHandlers(t *testing.T) {
 	require.NotNil(t, details.OnExit)
 }
 
+// A chat step's node tells that a message waits and who ended the chat,
+// never the text of the message, and an ask_user step's tells it asks.
+func TestToNodeChat(t *testing.T) {
+	t.Parallel()
+	pending := toNode(&ir.Node{
+		Step: ir.Step{Name: "plan", Chat: true},
+		Chat: &ir.NodeChat{Message: &ir.ChatMessage{Content: "use token s3cr3t", By: "alice"}},
+	})
+	require.NotNil(t, pending.Step.Chat)
+	assert.True(t, *pending.Step.Chat)
+	require.NotNil(t, pending.Chat)
+	assert.Equal(t, openapi.NodeChat{MessagePending: new(true)}, *pending.Chat)
+	data, err := json.Marshal(pending)
+	require.NoError(t, err)
+	assert.NotContains(t, string(data), "s3cr3t")
+
+	ended := toNode(&ir.Node{
+		Step: ir.Step{Name: "plan", Chat: true},
+		Chat: &ir.NodeChat{EndedAt: "2026-12-20T00:00:00Z", EndedBy: "alice"},
+	})
+	assert.Equal(t, openapi.NodeChat{EndedAt: new("2026-12-20T00:00:00Z"), EndedBy: new("alice")}, *ended.Chat)
+
+	asking := toNode(&ir.Node{Step: ir.Step{Name: "fix", AskUser: true}})
+	require.NotNil(t, asking.Step.AskUser)
+	assert.True(t, *asking.Step.AskUser)
+}
+
 func TestToNodeIncludesNormalizedPushBackHistory(t *testing.T) {
 	t.Parallel()
 	node := &ir.Node{
@@ -901,6 +928,7 @@ func TestToDAGRunDetailsIncludesBuildMetadata(t *testing.T) {
 	assert.Equal(t, "/data/artifact.txt", *(*details.Nodes[0].Step.Outputs)[0].Path)
 }
 
+// Only a hold gives a step the status on_hold, so a person cannot set it.
 func TestNodeStatusMappingIsExhaustive(t *testing.T) {
 	t.Parallel()
 

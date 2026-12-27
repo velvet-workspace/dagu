@@ -9,11 +9,13 @@ import (
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger"
 	"github.com/dagucloud/dagu/v2/internal/cmn/logger/tag"
 	"github.com/dagucloud/dagu/v2/internal/connection/broker"
+	"github.com/dagucloud/dagu/v2/internal/connection/identity"
 	"github.com/dagucloud/dagu/v2/internal/connection/mailauth"
 	"github.com/dagucloud/dagu/v2/internal/connection/statusevent"
 	"github.com/dagucloud/dagu/v2/internal/eventstore"
 	"github.com/dagucloud/dagu/v2/internal/inventory"
 	"github.com/dagucloud/dagu/v2/internal/ir"
+	"github.com/dagucloud/dagu/v2/internal/persis"
 	fileaudit "github.com/dagucloud/dagu/v2/internal/persis/file/audit"
 	"github.com/dagucloud/dagu/v2/internal/persis/store"
 	"github.com/dagucloud/dagu/v2/internal/profile"
@@ -27,8 +29,8 @@ type executionStores struct {
 	SecretStore  secret.Store
 	ProfileStore profile.Store
 	// SecretResolver and ProfileResolver resolve a run's secrets and
-	// profiles in the command's project alone while projects are on. Both
-	// are nil while projects are off, and a run then adds the layers of the
+	// profiles in the command's namespace alone while namespaces are on. Both
+	// are nil while namespaces are off, and a run then adds the layers of the
 	// workspace its DAG's label names.
 	SecretResolver       providers.ReferenceResolver
 	ProfileResolver      profile.RuntimeResolver
@@ -39,6 +41,8 @@ type executionStores struct {
 	// the worker nodes. It is nil without inventories.
 	Nodes    runtime.NodeSelector
 	HostKeys inventory.HostKeyStore
+	// NewIdentitySource makes the source of a run's identity tokens.
+	NewIdentitySource func(identity.Run) identity.Source
 }
 
 // runtimeStores creates the runtime store bundle for this command context.
@@ -47,12 +51,12 @@ func (c *Context) runtimeStores() executionStores {
 	stores := executionStores{
 		SecretStore:          c.settings.SecretStore(c),
 		ProfileStore:         c.settings.ProfileStore(c),
-		MaterializationStore: c.projectStores.MaterializationStore,
+		MaterializationStore: c.namespaceStores.MaterializationStore,
 		Inventory:            inventories,
 		HostKeys:             c.runtimeHostKeyStore(),
 	}
 	if inventories != nil {
-		stores.Nodes = inventory.NewProjectNodes(inventories, c.runtimeWorkerNodeStore())
+		stores.Nodes = inventory.NewNamespaceNodes(inventories, c.runtimeWorkerNodeStore())
 	}
 	switch {
 	case !c.Config.ConnectionsEnabled:
@@ -62,12 +66,15 @@ func (c *Context) runtimeStores() executionStores {
 		stores.Connections = agent.NewStoreConnectionChecker(c.serverStores.ConnectionStore, c.serverStores.ConnectionLocks(),
 			c.serverStores.ConnectionCatalogLocks(), recorder.Record)
 	}
-	if c.Config.ProjectsEnabled {
+	if c.namespaceStores != nil {
+		stores.NewIdentitySource = c.namespaceStores.IdentitySigner().Source
+	}
+	if c.Config.NamespacesEnabled {
 		if stores.SecretStore != nil {
-			stores.SecretResolver = secret.NewProjectReferenceResolver(stores.SecretStore)
+			stores.SecretResolver = secret.NewNamespaceReferenceResolver(stores.SecretStore)
 		}
 		if stores.ProfileStore != nil {
-			stores.ProfileResolver = profile.NewProjectResolver(stores.ProfileStore, stores.SecretStore)
+			stores.ProfileResolver = profile.NewNamespaceResolver(stores.ProfileStore, stores.SecretStore)
 		}
 	}
 	return stores
@@ -136,6 +143,26 @@ func (s executionStores) subDAGConnections(workerID string) func(*ir.DAG) agent.
 	return func(*ir.DAG) agent.ConnectionChecker { return checker }
 }
 
+// newIdentitySourceFor returns what makes the source of the identity tokens of
+// a run that workerID executes, or nil for a run on a worker, which signs no
+// token.
+func (s executionStores) newIdentitySourceFor(workerID string) func(identity.Run) identity.Source {
+	if workerID != "local" {
+		return nil
+	}
+	return s.NewIdentitySource
+}
+
+// identitySource returns the source of the identity tokens of run, which
+// workerID executes, or nil when it has none.
+func (s executionStores) identitySource(workerID string, run identity.Run) identity.Source {
+	newSource := s.newIdentitySourceFor(workerID)
+	if newSource == nil {
+		return nil
+	}
+	return newSource(run)
+}
+
 // subDAGSecretResolver returns the resolver a sub-DAG run uses for its
 // secrets, or nil when the run builds its own.
 func (s executionStores) subDAGSecretResolver() func(*ir.DAG) providers.ReferenceResolver {
@@ -191,6 +218,17 @@ func (c *Context) hostKeyStore() (*store.HostKeyStore, error) {
 // workerNodeStore opens the worker nodes of this installation.
 func (c *Context) workerNodeStore() (*store.WorkerNodeStore, error) {
 	return c.serverStores.WorkerNodeStore()
+}
+
+// workerCertificateStore returns the records of worker certificates, or nil
+// when the backend cannot hold them.
+func (c *Context) workerCertificateStore() persis.WorkerCertificateStore {
+	certificates, err := c.serverStores.WorkerCertificateStore()
+	if err != nil {
+		logger.Warn(c, "Worker certificates are unavailable", tag.Error(err))
+		return nil
+	}
+	return certificates
 }
 
 // runtimeWorkerNodeStore returns the worker nodes for runs, or nil when the

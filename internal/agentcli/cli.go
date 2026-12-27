@@ -33,6 +33,9 @@ type CLI struct {
 	// Telemetry reads the usage of the CLI on its own sign-in, or is nil
 	// when Dagu reads none (Spec 093 "Runs").
 	Telemetry *Telemetry
+	// Live shows what the agent does while harness.run runs the CLI, or is
+	// nil when Dagu reads no events of the CLI there.
+	Live *Live
 	// MCP gives the CLI loopback MCP servers, or is nil when it takes none.
 	MCP *MCP
 	// Agent drives the CLI as the agent of an agent.run step, or is nil
@@ -41,6 +44,9 @@ type CLI struct {
 	// Conversation keeps a conversation of the CLI across turns, or is nil
 	// when the CLI cannot hold one.
 	Conversation *Conversation
+	// Sandbox is how harness.run runs the CLI in a sandbox, or nil when the
+	// CLI needs nothing there that differs from the host.
+	Sandbox *Sandbox
 }
 
 // SkillAgent is the agent of a CLI in the pinned skills installer.
@@ -50,6 +56,9 @@ type SkillAgent struct {
 	// Root is the project folder where the installer puts the skills of the
 	// agent, or "" for .agents, the folder that most agents read.
 	Root string
+	// DirOption is the option of the CLI that names another folder than the
+	// working directory from whose Root it reads skills, or "" for none.
+	DirOption string
 }
 
 // registry holds every defined CLI by name.
@@ -68,6 +77,9 @@ func define(c CLI) {
 	if t := c.Telemetry; t != nil && (t.Usage == nil || t.Environ == nil && t.Args == nil) {
 		panic(fmt.Sprintf("agentcli: the telemetry of CLI %q is incomplete", c.Name))
 	}
+	if l := c.Live; l != nil && (len(l.Args) == 0 || len(l.Format) == 0 || l.Activities == nil || l.Text == nil) {
+		panic(fmt.Sprintf("agentcli: the live progress of CLI %q is incomplete", c.Name))
+	}
 	if m := c.MCP; m != nil && (m.Prefix == nil || m.MaxToolName <= 0 ||
 		m.Harness != nil && (m.Deliver == nil || m.Harness.Approve == nil)) {
 		panic(fmt.Sprintf("agentcli: the MCP of CLI %q is incomplete", c.Name))
@@ -81,10 +93,29 @@ func define(c CLI) {
 		len(v.Refused) == 0 || v.Args == nil && c.Agent == nil) {
 		panic(fmt.Sprintf("agentcli: the conversation adapter of CLI %q is incomplete", c.Name))
 	}
+	if s := c.Sandbox; s != nil && (len(s.Unattended) > 0) != (len(s.Permission) > 0) {
+		panic(fmt.Sprintf("agentcli: the sandbox of CLI %q has unattended options without the options that they replace, or the reverse", c.Name))
+	}
+	if s := c.Sandbox; s != nil && (s.NotSignedIn == "") != (s.KeyEnv == "") {
+		panic(fmt.Sprintf("agentcli: the sandbox of CLI %q tells when the CLI has no sign-in without the variable of its key, or the reverse", c.Name))
+	}
+	if s := c.Sandbox; s != nil && s.SignIn != nil && !signInComplete(s) {
+		panic(fmt.Sprintf("agentcli: the sign-in of CLI %q is incomplete", c.Name))
+	}
 	if _, dup := registry[c.Name]; dup {
 		panic(fmt.Sprintf("agentcli: duplicate CLI %q", c.Name))
 	}
 	registry[c.Name] = &c
+}
+
+// signInComplete reports whether the sign-in of s names the files of the
+// credential, how a person signs in, and one way to the credential, and
+// whether s tells when the CLI has none and has a build that Dagu adds to
+// the image of a sign-in.
+func signInComplete(s *Sandbox) bool {
+	in := s.SignIn
+	oneWay := in.Env != "" && in.Home == "" && in.HomeDir == "" || in.Env == "" && in.Home != "" && in.HomeDir != ""
+	return s.NotSignedIn != "" && s.Release != nil && len(in.Files) > 0 && len(in.Args) > 0 && oneWay
 }
 
 // relayTurnsComplete reports whether the driver of c, when it counts turns
